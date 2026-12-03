@@ -131,6 +131,12 @@ fn opener_close(tc: &mut TestAppContext, outcome: &str) {
     if outcome == "generation" {
         workspace.update(cx, |w, _| w.test_torrent_owner(1, 99));
     }
+    if outcome == "core_generation" {
+        workspace.read_with(cx, |_, _| {
+            assert_eq!(f.core.generation(), 0);
+            assert_ne!(f.core.begin_login_intent(), 0);
+        });
+    }
     if outcome == "cancel_close" {
         workspace.update_in(cx, |w, win, cx| w.test_cancel_torrent_close(win, cx));
         cx.run_until_parked();
@@ -244,6 +250,7 @@ opener_case!(opener_error_releases_close, "error");
 opener_case!(canceled_opener_releases_close, "canceled");
 opener_case!(stale_account_releases_close, "account");
 opener_case!(stale_generation_releases_close, "generation");
+opener_case!(stale_core_generation_releases_close, "core_generation");
 opener_case!(seen_error_preserves_existing_close_behavior, "seen_error");
 opener_case!(itemless_link_does_not_hold_close, "itemless");
 

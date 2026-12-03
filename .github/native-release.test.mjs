@@ -552,7 +552,10 @@ test("publication handles a large release history and uploads verified native as
   const drafts = Array.from({ length: 100 }, (_, index) => ({
     tag_name: `v2.0.${index}`, draft: true, prerelease: false, body: "x".repeat(20_000),
   }));
-  writeFileSync(join(fixture.directory, "releases.json"), JSON.stringify([drafts, []]));
+  const history = ["v1.0.65535", "8.0.0", "v65536.0.0"].map((tag_name, index) => ({
+    id: index + 1, tag_name, draft: false, prerelease: false,
+  }));
+  writeFileSync(join(fixture.directory, "releases.json"), JSON.stringify([drafts, history]));
   const result = fixture.execute({ RELEASE_COMMIT: sourceCommit, KURISU_TEST_ANNOTATED_TAG: "1" });
   assert.equal(result.status, 0, result.stderr);
   const published = JSON.parse(readFileSync(join(fixture.directory, "draft.json")));
@@ -588,6 +591,7 @@ test("publication rejects newer stable releases and existing draft tags on later
   const page1 = Array.from({ length: 100 }, (_, index) => ({ tag_name: `v1.0.0.${index + 1}`, draft: true, prerelease: false }));
   for (const [tag_name, draft, expected] of [
     ["v1.2.0", false, /higher version is already published/],
+    ["v1.1.0.0", false, /higher version is already published/],
     ["v1.1.0", true, /Release already exists/],
   ]) {
     writeFileSync(join(fixture.directory, "releases.json"), JSON.stringify([page1, [{ tag_name, draft, prerelease: false }]]));

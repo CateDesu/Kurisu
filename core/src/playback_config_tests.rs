@@ -116,6 +116,8 @@ impl Fixture {
             title: "Controlled series 02".into(),
             length_us: 100_000_000,
             position_us: 90_000_000,
+            rate: None,
+            recognition_conflict: false,
             media_id: Some(1),
             matched_title: Some("Controlled series".into()),
             episode: Some(2),
@@ -210,6 +212,988 @@ fn tracking_events(events: &mut tokio::sync::broadcast::Receiver<crate::Event>) 
             )
         })
         .collect()
+}
+
+async fn mock_progress_advance(f: &Fixture) -> tokio::sync::mpsc::UnboundedReceiver<Value> {
+    let remote = |progress| json!({"id":22,"mediaId":1,"status":"CURRENT","progress":progress,"repeat":0,"score":0});
+    let (mut api, requests) = crate::anilist::mock_api(vec![
+        (
+            200,
+            json!({"data":{"Media":{"id":1,"mediaListEntry":remote(1)}}}),
+        ),
+        (200, json!({"data":{"SaveMediaListEntry":remote(2)}})),
+    ])
+    .await;
+    api.record_viewer(7);
+    *f.core.state().anilist.lock() = api;
+    requests
+}
+
+fn assert_progress_requests(
+    requests: &mut tokio::sync::mpsc::UnboundedReceiver<Value>,
+    sent: bool,
+) {
+    if sent {
+        let lookup = requests.try_recv().unwrap();
+        assert_eq!(lookup["variables"]["mediaId"], 1);
+        let write = requests.try_recv().unwrap();
+        assert!(write["query"]
+            .as_str()
+            .unwrap()
+            .contains("SaveMediaListEntry"));
+        assert_eq!(write["variables"]["id"], 22);
+        assert_eq!(write["variables"]["progress"], 2);
+    }
+    assert!(requests.try_recv().is_err());
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn paired_mpris_keeps_ipc_conflicts_and_fills_in_missing_recognition() {
+    check_paired_mpris_recognition(
+        "Controlled series - 02",
+        &[
+            (
+                "episode02.mkv",
+                "",
+                false,
+                (None, false),
+                (Some(1), Some(2)),
+            ),
+            (
+                "Controlled series - 02.mkv",
+                "Controlled series - 02",
+                false,
+                (Some(1), false),
+                (Some(1), Some(2)),
+            ),
+            (
+                "Actual series - 02.mkv",
+                "Controlled series - 02",
+                true,
+                (None, true),
+                (None, None),
+            ),
+            (
+                "Actual series - 02.mkv",
+                "Controlled series - 02",
+                false,
+                (None, true),
+                (None, None),
+            ),
+        ],
+    )
+    .await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn title_only_mpris_reconciles_the_ipc_filename_episode() {
+    check_paired_mpris_recognition(
+        "Controlled series - Episode 02",
+        &[
+            ("Episode 01.mkv", "", false, (None, false), (Some(1), None)),
+            (
+                "Episode 02.mkv",
+                "",
+                false,
+                (None, false),
+                (Some(1), Some(2)),
+            ),
+        ],
+    )
+    .await;
+    check_paired_mpris_recognition(
+        "Controlled series",
+        &[(
+            "Episode 02.mkv",
+            "",
+            false,
+            (None, false),
+            (Some(1), Some(2)),
+        )],
+    )
+    .await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn title_only_mpris_reconciles_the_ipc_filename_season() {
+    check_paired_mpris_recognition(
+        "Controlled series S01E02",
+        &[
+            ("S02E02.mkv", "", false, (None, false), (None, None)),
+            ("S01E02.mkv", "", false, (None, false), (Some(1), Some(2))),
+        ],
+    )
+    .await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn paired_url_mpris_reconciles_episodes_when_ipc_recognizes_the_series() {
+    check_paired_mpris_recognition(
+        "Controlled series - Episode 02",
+        &[
+            (
+                "Controlled series.mkv",
+                "Controlled series",
+                true,
+                (Some(1), false),
+                (Some(1), Some(2)),
+            ),
+            (
+                "clip.mkv",
+                "Controlled series - Episode 01",
+                true,
+                (Some(1), false),
+                (Some(1), None),
+            ),
+            (
+                "clip.mkv",
+                "Controlled series - NCOP 01",
+                true,
+                (Some(1), false),
+                (Some(1), None),
+            ),
+        ],
+    )
+    .await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn paired_url_mpris_distinguishes_excluded_episodes_from_a_plain_title() {
+    for (title, episode) in [
+        ("Controlled series - NCOP 01", None),
+        ("Controlled series - NCED 01", None),
+        ("Controlled series - Special 01", None),
+        ("Controlled series - Episode 01 and Episode 03", None),
+        ("Controlled series", Some(2)),
+    ] {
+        check_paired_mpris_recognition(
+            title,
+            &[(
+                "clip.mkv",
+                "Controlled series - Episode 02",
+                true,
+                (Some(1), false),
+                (Some(1), episode),
+            )],
+        )
+        .await;
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn url_mpris_reconciles_differently_named_ipc_aliases() {
+    use std::os::unix::fs::symlink;
+
+    for (mpris_title, target_name, alias_name, expected, expected_title) in [
+        (
+            "",
+            "Controlled series - Episode 02.mkv",
+            "Episode 01.mkv",
+            (Some(1), None),
+            "Episode 01.mkv",
+        ),
+        (
+            "Controlled series - Episode 02",
+            "Controlled series - Episode 02.mkv",
+            "Episode 01.mkv",
+            (Some(1), None),
+            "Controlled series - Episode 02",
+        ),
+        (
+            "Controlled series",
+            "Controlled series - Episode 02.mkv",
+            "Episode 01.mkv",
+            (Some(1), None),
+            "Controlled series",
+        ),
+        (
+            "",
+            "Controlled series - Episode 02.mkv",
+            "NCOP 01.mkv",
+            (Some(1), None),
+            "NCOP 01.mkv",
+        ),
+        (
+            "",
+            "Controlled series S01E02.mkv",
+            "S02E02.mkv",
+            (None, None),
+            "S02E02.mkv",
+        ),
+        (
+            "Controlled series",
+            "S01E02.mkv",
+            "S02E02.mkv",
+            (None, None),
+            "S02E02.mkv",
+        ),
+        (
+            "",
+            "Controlled series - Episode 02.mkv",
+            "clip.mkv",
+            (Some(1), Some(2)),
+            "clip.mkv",
+        ),
+        (
+            "",
+            "Controlled series - Episode 02.mkv",
+            "Episode 02.mkv",
+            (Some(1), Some(2)),
+            "Episode 02.mkv",
+        ),
+        (
+            "",
+            "Controlled series S01E02.mkv",
+            "S01E02.mkv",
+            (Some(1), Some(2)),
+            "S01E02.mkv",
+        ),
+        (
+            "",
+            "Controlled series.mkv",
+            "Episode 02.mkv",
+            (Some(1), Some(2)),
+            "Episode 02.mkv",
+        ),
+        (
+            "Controlled series",
+            "Season 2.mkv",
+            "Episode 02.mkv",
+            (Some(3), Some(2)),
+            "Controlled series",
+        ),
+        (
+            "",
+            "Controlled series - Episode 02.mkv",
+            "S02E01.mkv",
+            (Some(3), None),
+            "S02E01.mkv",
+        ),
+        (
+            "Controlled series - Episode 02",
+            "Season 2.mkv",
+            "Episode 01.mkv",
+            (Some(3), None),
+            "Controlled series - Episode 02",
+        ),
+        (
+            "",
+            "Controlled series - Episode 02.mkv",
+            "S02E02.mkv",
+            (Some(3), Some(2)),
+            "S02E02.mkv",
+        ),
+    ] {
+        let f = Fixture::new();
+        let state = f.core.state();
+        state
+            .db
+            .upsert_media(&Media {
+                id: 3,
+                title_english: Some("Controlled series Season 2".into()),
+                episodes: Some(12),
+                ..Default::default()
+            })
+            .unwrap();
+        state
+            .db
+            .upsert_entry(&ListEntry {
+                id: Some(24),
+                media_id: 3,
+                progress: 1,
+                status: "CURRENT".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let matchers = Arc::new(crate::recognize::build_matchers(&state.db));
+        let storage = f.profile.0.join("storage");
+        let watch = f.profile.0.join("watch");
+        std::fs::create_dir(&storage).unwrap();
+        std::fs::create_dir(&watch).unwrap();
+        let target = storage.join(target_name);
+        let alias = watch.join(alias_name);
+        std::fs::write(&target, []).unwrap();
+        symlink(&target, &alias).unwrap();
+        let url = reqwest::Url::from_file_path(&target).unwrap();
+        let (target_media, target_entry) = if expected.0 == Some(3) {
+            (3, 24)
+        } else {
+            (1, 22)
+        };
+        let remote = |progress| {
+            json!({
+                "id": target_entry,
+                "mediaId": target_media,
+                "status": "CURRENT",
+                "progress": progress,
+                "repeat": 0,
+                "score": 0,
+            })
+        };
+        let (mut api, mut requests) = crate::anilist::mock_api(vec![
+            (
+                200,
+                json!({"data":{"Media":{"id":target_media,"mediaListEntry":remote(1)}}}),
+            ),
+            (200, json!({"data":{"SaveMediaListEntry":remote(2)}})),
+        ])
+        .await;
+        api.record_viewer(7);
+        *state.anilist.lock() = api;
+        original("auto").save(&state.db).unwrap();
+
+        let work = PlaybackWork::default();
+        let mut active: Option<ActiveTrack> = None;
+        let mut cache = RecognitionCache::default();
+        let mut last_title = String::new();
+        for position in [60, 65, 70, 75, 80, 85, 90] {
+            if let Some(track) = &mut active {
+                track.last_tick = Instant::now() - TICK;
+            }
+            let matches = PlaybackMatches::new(&state.db, &matchers, &mut cache);
+            let mut session = f.sample();
+            session.title = mpris_title.into();
+            session.player_id = Some("org.mpris.MediaPlayer2.mpv :1.8".into());
+            session.process_id = Some(8);
+            session.location = url.to_string();
+            let recognition = matches.match_playing(&session.title, &session.location);
+            session.recognition_conflict = recognition.is_err();
+            let matched = recognition.ok().flatten();
+            session.media_id = matched.map(|(m, _)| m.media_id);
+            session.matched_title = matched.map(|(m, _)| m.display.clone());
+            session.episode = matched.and_then(|(m, binding)| {
+                playing_episode(m, &session.title, &basename(&session.location), binding)
+            });
+            let ipc = mpv_snapshot_info(
+                &matches,
+                &mpvipc::MpvSnapshot {
+                    endpoint: Some("fixture-socket".into()),
+                    process_id: Some(8),
+                    playlist_entry_id: Some(1),
+                    playing: true,
+                    eof_reached: false,
+                    path: alias.to_str().unwrap().into(),
+                    media_title: String::new(),
+                    filename: alias_name.into(),
+                    duration_us: 100_000_000,
+                    position_us: position * 1_000_000,
+                    rate: Some(1.0),
+                },
+            );
+            assert_eq!((ipc.media_id, ipc.recognition_conflict), (None, false));
+            let selected =
+                preferred_linux_source(vec![session], vec![ipc], &matches, None).unwrap();
+            last_title = selected.title.clone();
+            f.tick_sample(&work, &mut active, Some(selected))
+                .await
+                .unwrap();
+        }
+        tokio::time::timeout(Duration::from_secs(5), work.wait_idle())
+            .await
+            .unwrap();
+        let track = active.unwrap();
+        let observed = (track.key.media_id, track.key.episode);
+        assert_eq!(
+            observed, expected,
+            "{mpris_title}, {target_name}, {alias_name}"
+        );
+        assert_eq!(
+            last_title, expected_title,
+            "{mpris_title}, {target_name}, {alias_name}"
+        );
+        assert_eq!(
+            cache.recognitions, 3,
+            "{mpris_title}, {target_name}, {alias_name}"
+        );
+        let track_progress = expected.1.is_some();
+        if track_progress {
+            let lookup = requests.try_recv().unwrap();
+            assert_eq!(lookup["variables"]["mediaId"], target_media);
+            let write = requests.try_recv().unwrap();
+            assert_eq!(write["variables"]["id"], target_entry);
+            assert_eq!(write["variables"]["progress"], 2);
+        }
+        assert!(requests.try_recv().is_err());
+        assert_eq!(
+            state.db.get_entry(1).unwrap().unwrap().progress,
+            if track_progress && target_media == 1 {
+                2
+            } else {
+                1
+            }
+        );
+        assert_eq!(
+            state.db.get_entry(3).unwrap().unwrap().progress,
+            if track_progress && target_media == 3 {
+                2
+            } else {
+                1
+            }
+        );
+        let history = state.db.watch_history(7, 10, None).unwrap();
+        assert_eq!(history.len(), usize::from(track_progress));
+        if let Some(item) = history.first() {
+            assert_eq!(
+                (item.media_id, item.episode, item.path.as_str()),
+                (target_media, 2, alias.to_str().unwrap())
+            );
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn paired_mpris_reconciles_ipc_media_title() {
+    use std::os::unix::fs::symlink;
+
+    for (mode, mpris_title, target_name, ipc_title, expected, expected_title) in [
+        (
+            "same_url",
+            "Alternate Title",
+            "clip.mkv",
+            "S02E02",
+            (Some(3), Some(2)),
+            "Alternate Title",
+        ),
+        (
+            "title_only",
+            "Alternate Title",
+            "S02E02.mkv",
+            "",
+            (Some(3), Some(2)),
+            "Alternate Title",
+        ),
+        (
+            "symlink",
+            "",
+            "Alternate Title.mkv",
+            "S02E02",
+            (Some(3), Some(2)),
+            "S02E02",
+        ),
+        (
+            "same_url",
+            "Controlled series - Episode 02",
+            "clip.mkv",
+            "Episode 01",
+            (Some(1), None),
+            "Controlled series - Episode 02",
+        ),
+        (
+            "same_url",
+            "Controlled series S01E02",
+            "clip.mkv",
+            "S02E02",
+            (None, None),
+            "S02E02",
+        ),
+        (
+            "same_url",
+            "Controlled series - Episode 02",
+            "clip.mkv",
+            "NCOP 01",
+            (Some(1), None),
+            "Controlled series - Episode 02",
+        ),
+        (
+            "same_url",
+            "Controlled series",
+            "clip.mkv",
+            "Episode 02",
+            (Some(1), Some(2)),
+            "Controlled series",
+        ),
+        (
+            "same_url",
+            "Controlled series",
+            "clip.mkv",
+            "Season 2 - Episode 02",
+            (Some(3), Some(2)),
+            "Controlled series",
+        ),
+        (
+            "same_url",
+            "Controlled series - Episode 02",
+            "clip.mkv",
+            "S02E01",
+            (Some(3), None),
+            "Controlled series - Episode 02",
+        ),
+        (
+            "same_url",
+            "Controlled series - Episode 02",
+            "clip.mkv",
+            "The Journey Begins",
+            (Some(1), Some(2)),
+            "Controlled series - Episode 02",
+        ),
+        (
+            "title_only",
+            "Controlled series - Episode 02",
+            "clip.mkv",
+            "Episode 01",
+            (Some(1), None),
+            "Controlled series - Episode 02",
+        ),
+        (
+            "title_only",
+            "Controlled series S01E02",
+            "clip.mkv",
+            "S02E02",
+            (None, None),
+            "S02E02",
+        ),
+        (
+            "title_only",
+            "Controlled series - Episode 02",
+            "clip.mkv",
+            "NCOP 01",
+            (Some(1), None),
+            "Controlled series - Episode 02",
+        ),
+        (
+            "title_only",
+            "Controlled series",
+            "clip.mkv",
+            "Episode 02",
+            (Some(1), Some(2)),
+            "Controlled series",
+        ),
+        (
+            "symlink",
+            "",
+            "Controlled series - Episode 02.mkv",
+            "Episode 01",
+            (Some(1), None),
+            "Episode 01",
+        ),
+        (
+            "symlink",
+            "",
+            "Controlled series - Episode 02.mkv",
+            "S02E01",
+            (Some(3), None),
+            "S02E01",
+        ),
+        (
+            "symlink",
+            "",
+            "Controlled series - Episode 02.mkv",
+            "NCOP 01",
+            (Some(1), None),
+            "NCOP 01",
+        ),
+        (
+            "symlink",
+            "",
+            "Controlled series - Episode 02.mkv",
+            "The Journey Begins",
+            (Some(1), Some(2)),
+            "The Journey Begins",
+        ),
+    ] {
+        let f = Fixture::new();
+        let state = f.core.state();
+        state
+            .db
+            .upsert_media(&Media {
+                id: 3,
+                title_english: Some("Controlled series Season 2".into()),
+                title_romaji: Some("Alternate Title Season 2".into()),
+                episodes: Some(12),
+                ..Default::default()
+            })
+            .unwrap();
+        state
+            .db
+            .upsert_entry(&ListEntry {
+                id: Some(24),
+                media_id: 3,
+                progress: 1,
+                status: "CURRENT".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let matchers = Arc::new(crate::recognize::build_matchers(&state.db));
+        let storage = f.profile.0.join("storage");
+        let watch = f.profile.0.join("watch");
+        std::fs::create_dir(&storage).unwrap();
+        std::fs::create_dir(&watch).unwrap();
+        let target = storage.join(target_name);
+        std::fs::write(&target, []).unwrap();
+        let (session_location, ipc_path) = match mode {
+            "same_url" => (
+                reqwest::Url::from_file_path(&target).unwrap().to_string(),
+                target.clone(),
+            ),
+            "title_only" => (String::new(), target.clone()),
+            "symlink" => {
+                let alias = watch.join("clip.mkv");
+                symlink(&target, &alias).unwrap();
+                (
+                    reqwest::Url::from_file_path(&target).unwrap().to_string(),
+                    alias,
+                )
+            }
+            _ => unreachable!(),
+        };
+        let (target_media, target_entry) = if expected.0 == Some(3) {
+            (3, 24)
+        } else {
+            (1, 22)
+        };
+        let remote = |progress| {
+            json!({
+                "id": target_entry,
+                "mediaId": target_media,
+                "status": "CURRENT",
+                "progress": progress,
+                "repeat": 0,
+                "score": 0,
+            })
+        };
+        let (mut api, mut requests) = crate::anilist::mock_api(vec![
+            (
+                200,
+                json!({"data":{"Media":{"id":target_media,"mediaListEntry":remote(1)}}}),
+            ),
+            (200, json!({"data":{"SaveMediaListEntry":remote(2)}})),
+        ])
+        .await;
+        api.record_viewer(7);
+        *state.anilist.lock() = api;
+        original("auto").save(&state.db).unwrap();
+
+        let work = PlaybackWork::default();
+        let mut active: Option<ActiveTrack> = None;
+        let mut cache = RecognitionCache::default();
+        let mut last_title = String::new();
+        for position in [60, 65, 70, 75, 80, 85, 90] {
+            if let Some(track) = &mut active {
+                track.last_tick = Instant::now() - TICK;
+            }
+            let matches = PlaybackMatches::new(&state.db, &matchers, &mut cache);
+            let mut session = f.sample();
+            session.title = mpris_title.into();
+            session.player_id = Some("org.mpris.MediaPlayer2.mpv :1.8".into());
+            session.process_id = Some(8);
+            session.location = session_location.clone();
+            let recognition = matches.match_playing(&session.title, &session.location);
+            session.recognition_conflict = recognition.is_err();
+            let matched = recognition.ok().flatten();
+            if mpris_title == "Alternate Title" || target_name == "Alternate Title.mkv" {
+                assert!(matched.is_none() && !session.recognition_conflict);
+            }
+            session.media_id = matched.map(|(m, _)| m.media_id);
+            session.matched_title = matched.map(|(m, _)| m.display.clone());
+            session.episode = matched.and_then(|(m, binding)| {
+                playing_episode(m, &session.title, &basename(&session.location), binding)
+            });
+            let ipc = mpv_snapshot_info(
+                &matches,
+                &mpvipc::MpvSnapshot {
+                    endpoint: Some("fixture-socket".into()),
+                    process_id: Some(8),
+                    playlist_entry_id: Some(1),
+                    playing: true,
+                    eof_reached: false,
+                    path: ipc_path.to_str().unwrap().into(),
+                    media_title: ipc_title.into(),
+                    filename: ipc_path.file_name().unwrap().to_str().unwrap().into(),
+                    duration_us: 100_000_000,
+                    position_us: position * 1_000_000,
+                    rate: Some(1.0),
+                },
+            );
+            assert_eq!((ipc.media_id, ipc.recognition_conflict), (None, false));
+            let selected =
+                preferred_linux_source(vec![session], vec![ipc], &matches, None).unwrap();
+            last_title = selected.title.clone();
+            f.tick_sample(&work, &mut active, Some(selected))
+                .await
+                .unwrap();
+        }
+        tokio::time::timeout(Duration::from_secs(5), work.wait_idle())
+            .await
+            .unwrap();
+        let track = active.unwrap();
+        let observed = (track.key.media_id, track.key.episode);
+        assert_eq!(
+            observed, expected,
+            "{mode}, {mpris_title}, {target_name}, {ipc_title}"
+        );
+        assert_eq!(
+            last_title, expected_title,
+            "{mode}, {mpris_title}, {target_name}, {ipc_title}"
+        );
+        assert_eq!(
+            cache.recognitions, 3,
+            "{mode}, {mpris_title}, {target_name}, {ipc_title}"
+        );
+        let track_progress = expected.1.is_some();
+        if track_progress {
+            let lookup = requests.try_recv().unwrap();
+            assert_eq!(lookup["variables"]["mediaId"], target_media);
+            let write = requests.try_recv().unwrap();
+            assert_eq!(write["variables"]["id"], target_entry);
+            assert_eq!(write["variables"]["progress"], 2);
+        }
+        assert!(requests.try_recv().is_err());
+        assert_eq!(
+            state.db.get_entry(1).unwrap().unwrap().progress,
+            if track_progress && target_media == 1 {
+                2
+            } else {
+                1
+            }
+        );
+        assert_eq!(
+            state.db.get_entry(3).unwrap().unwrap().progress,
+            if track_progress && target_media == 3 {
+                2
+            } else {
+                1
+            }
+        );
+        let history = state.db.watch_history(7, 10, None).unwrap();
+        assert_eq!(history.len(), usize::from(track_progress));
+        if let Some(item) = history.first() {
+            assert_eq!(
+                (item.media_id, item.episode, item.path.as_str()),
+                (target_media, 2, ipc_path.to_str().unwrap())
+            );
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+type PairedSample<'a> = (
+    &'a str,
+    &'a str,
+    bool,
+    (Option<i64>, bool),
+    (Option<i64>, Option<i64>),
+);
+
+#[cfg(target_os = "linux")]
+async fn check_paired_mpris_recognition(mpris_title: &str, cases: &[PairedSample<'_>]) {
+    for &(filename, ipc_title, session_has_url, ipc_match, expected) in cases {
+        let f = Fixture::new();
+        let state = f.core.state();
+        state
+            .db
+            .upsert_media(&Media {
+                id: 2,
+                title_english: Some("Actual series".into()),
+                episodes: Some(12),
+                ..Default::default()
+            })
+            .unwrap();
+        state
+            .db
+            .upsert_entry(&ListEntry {
+                id: Some(23),
+                media_id: 2,
+                progress: 1,
+                status: "CURRENT".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let matchers = Arc::new(crate::recognize::build_matchers(&state.db));
+        let path = f.profile.0.join(filename);
+        std::fs::write(&path, []).unwrap();
+        let url = reqwest::Url::from_file_path(&path).unwrap();
+        let mut requests = mock_progress_advance(&f).await;
+        original("auto").save(&state.db).unwrap();
+
+        let work = PlaybackWork::default();
+        let mut active: Option<ActiveTrack> = None;
+        let mut cache = RecognitionCache::default();
+        for position in [60, 65, 70, 75, 80, 85, 90] {
+            if let Some(track) = &mut active {
+                track.last_tick = Instant::now() - TICK;
+            }
+            let matches = PlaybackMatches::new(&state.db, &matchers, &mut cache);
+            let mut session = f.sample();
+            session.title = mpris_title.into();
+            session.player_id = Some("org.mpris.MediaPlayer2.mpv :1.8".into());
+            session.process_id = Some(8);
+            session.location = if session_has_url {
+                url.to_string()
+            } else {
+                String::new()
+            };
+            let matched = matches
+                .match_playing(&session.title, &session.location)
+                .ok()
+                .flatten();
+            session.media_id = matched.map(|(m, _)| m.media_id);
+            session.matched_title = matched.map(|(m, _)| m.display.clone());
+            session.episode = matched.and_then(|(m, binding)| {
+                playing_episode(m, &session.title, &basename(&session.location), binding)
+            });
+            let ipc = mpv_snapshot_info(
+                &matches,
+                &mpvipc::MpvSnapshot {
+                    endpoint: Some("fixture-socket".into()),
+                    process_id: Some(8),
+                    playlist_entry_id: Some(1),
+                    playing: true,
+                    eof_reached: false,
+                    path: path.to_str().unwrap().into(),
+                    media_title: ipc_title.into(),
+                    filename: filename.into(),
+                    duration_us: 100_000_000,
+                    position_us: position * 1_000_000,
+                    rate: Some(1.0),
+                },
+            );
+            assert_eq!((ipc.media_id, ipc.recognition_conflict), ipc_match);
+            let selected =
+                preferred_linux_source(vec![session], vec![ipc], &matches, None).unwrap();
+            f.tick_sample(&work, &mut active, Some(selected))
+                .await
+                .unwrap();
+        }
+        let reconciled = !session_has_url && ipc_match == (None, false);
+        assert_eq!(cache.recognitions, if reconciled { 3 } else { 2 });
+        tokio::time::timeout(Duration::from_secs(5), work.wait_idle())
+            .await
+            .unwrap();
+        let track = active.unwrap();
+        let observed = (track.key.media_id, track.key.episode);
+        let progress = state.db.get_entry(1).unwrap().unwrap().progress;
+        let history = state.db.watch_history(7, 10, None).unwrap();
+        assert_eq!(observed, expected, "{mpris_title}, {filename}");
+        let track_progress = expected.1.is_some();
+        assert_progress_requests(&mut requests, track_progress);
+        assert_eq!(progress, if track_progress { 2 } else { 1 });
+        assert_eq!(state.db.get_entry(2).unwrap().unwrap().progress, 1);
+        assert_eq!(history.len(), usize::from(track_progress));
+        if let Some(item) = history.first() {
+            assert_eq!(
+                (item.media_id, item.episode, item.path.as_str()),
+                (1, 2, path.to_str().unwrap())
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn watch_credit_resumes_from_the_first_restored_position() {
+    let stationary = [Some(90), None, None, None, None, None, Some(90)];
+    let advances = [
+        Some(60),
+        Some(65),
+        Some(70),
+        None,
+        Some(80),
+        Some(85),
+        Some(90),
+        Some(95),
+    ];
+    for already_watched in [false, true] {
+        let f = Fixture::new();
+        let db = &f.core.state().db;
+        if already_watched {
+            let mut entry = db.get_entry(1).unwrap().unwrap();
+            entry.progress = 2;
+            db.upsert_entry(&entry).unwrap();
+        }
+        let start_progress = if already_watched { 2 } else { 1 };
+        let mut requests = mock_progress_advance(&f).await;
+        original("auto").save(db).unwrap();
+        let work = PlaybackWork::default();
+        let mut sample = f.sample();
+        std::fs::write(&sample.location, []).unwrap();
+        for (positions, qualifies) in [(stationary.as_slice(), false), (advances.as_slice(), true)]
+        {
+            let mut active: Option<ActiveTrack> = None;
+            for (index, position) in positions.iter().enumerate() {
+                if let Some(track) = &mut active {
+                    track.last_tick = Instant::now() - TICK;
+                }
+                sample.length_us = if position.is_some() { 100_000_000 } else { 0 };
+                sample.position_us = position.unwrap_or_default() * 1_000_000;
+                f.tick_sample(&work, &mut active, Some(sample.clone()))
+                    .await
+                    .unwrap();
+                if !qualifies || index + 1 < positions.len() {
+                    assert!(active.as_ref().unwrap().push.is_none());
+                    assert!(db.watch_history(7, 10, None).unwrap().is_empty());
+                }
+            }
+            tokio::time::timeout(Duration::from_secs(5), work.wait_idle())
+                .await
+                .unwrap();
+            assert_progress_requests(&mut requests, qualifies && !already_watched);
+            assert_eq!(
+                db.get_entry(1).unwrap().unwrap().progress,
+                if qualifies { 2 } else { start_progress }
+            );
+            let history = db.watch_history(7, 10, None).unwrap();
+            assert_eq!(history.len(), usize::from(qualifies));
+            if let Some(item) = history.first() {
+                assert_eq!(
+                    (item.media_id, item.episode, item.path.as_str()),
+                    (1, 2, sample.location.as_str())
+                );
+            }
+            assert_eq!(
+                active.as_ref().unwrap().accumulated,
+                Duration::from_secs(if qualifies { 25 } else { 0 })
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn library_scans_use_native_filenames_from_each_root_form() {
+    let f = Fixture::new();
+    let db = &f.core.state().db;
+    for (id, title) in [(2, "Some Show"), (3, "Show")] {
+        db.upsert_media(&Media {
+            id,
+            title_english: Some(title.into()),
+            episodes: Some(12),
+            ..Default::default()
+        })
+        .unwrap();
+        db.upsert_entry(&ListEntry {
+            media_id: id,
+            status: "CURRENT".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    }
+    let matchers = Arc::new(crate::recognize::build_matchers(db));
+    let relative = Path::new(f.profile.0.file_name().unwrap());
+    let dir = std::env::current_dir().unwrap().join(relative);
+    std::fs::create_dir(&dir).unwrap();
+    let owned_dir = Profile(dir);
+    let filename = r"Some\Show - 03.MKV";
+    let file = owned_dir.0.join(filename);
+    std::fs::write(&file, []).unwrap();
+    let url = reqwest::Url::from_directory_path(&owned_dir.0).unwrap();
+    let mut cache = library::ScanCache::default();
+    for (root, expected) in [
+        (relative.to_str().unwrap(), relative.join(filename)),
+        (owned_dir.0.to_str().unwrap(), file.clone()),
+        (url.as_str(), file),
+    ] {
+        let scan = cache.scan(&[root.into()], &matchers, &Default::default());
+        assert_eq!(scan.files.len(), 1, "{root}");
+        let row = &scan.files[0];
+        assert_eq!(Path::new(&row.path), expected);
+        assert_eq!((row.media_id, row.episode), (Some(2), Some(3)), "{root}");
+    }
 }
 
 #[tokio::test]
@@ -360,6 +1344,7 @@ async fn failed_tracking_read_defers_new_writes_but_preserves_accepted_write() {
     let work = PlaybackWork::default();
     let mut track = ActiveTrack::new(f.sample().key(state.anilist.lock().token()), work.clone());
     track.was_playing = true;
+    track.last_position = Some(f.sample().position_us);
     track.accumulated = Duration::from_secs(60);
     let mut active = Some(track);
     f.fail_read();
@@ -514,7 +1499,12 @@ async fn an_independent_player_cannot_finish_watch_history_for_mpv() {
 
 #[tokio::test]
 async fn mpv_eof_can_finish_at_100_percent_without_adding_watch_time() {
-    for (earned, same_player, expected_progress) in [(24, true, 1), (25, false, 1), (25, true, 2)] {
+    for (earned, same_player, position, expected_progress) in [
+        (24, true, 98_750_000, 1),
+        (25, false, 98_750_000, 1),
+        (25, true, 79_000_000, 1),
+        (25, true, 98_750_000, 2),
+    ] {
         let f = Fixture::new();
         std::fs::write(f.sample().location, []).unwrap();
         let state = f.core.state();
@@ -539,13 +1529,13 @@ async fn mpv_eof_can_finish_at_100_percent_without_adding_watch_time() {
         let work = PlaybackWork::default();
         let mut active = None;
         let mut sample = f.sample();
-        let endpoint = "fixture-socket".to_string();
+        let endpoint = PathBuf::from("fixture-socket");
         sample.mpv_endpoint = Some(if same_player {
             endpoint.clone()
         } else {
             "independent-socket".into()
         });
-        sample.position_us = 79_000_000;
+        sample.position_us = position;
         f.tick_sample(&work, &mut active, Some(sample.clone()))
             .await
             .unwrap();
@@ -611,7 +1601,7 @@ async fn an_mpv_eof_retry_keeps_earned_watch_time_without_opening_a_prompt() {
     let mut active = None;
     let mut sample = f.sample();
     sample.mpv_endpoint = Some("fixture-socket".into());
-    sample.position_us = 79_000_000;
+    sample.position_us = 98_750_000;
     f.tick_sample(&work, &mut active, Some(sample.clone()))
         .await
         .unwrap();
@@ -627,6 +1617,7 @@ async fn an_mpv_eof_retry_keeps_earned_watch_time_without_opening_a_prompt() {
         .unwrap();
     let track = active.as_mut().unwrap();
     assert!(track.push.is_none());
+    assert!(track.eof_after_playing);
     track.retry_at = Some(Instant::now());
     track.last_tick -= TICK;
     f.tick_sample(&work, &mut active, Some(sample))
@@ -988,6 +1979,286 @@ async fn short_prompt_delay_suppresses_later_auto_ask_and_keeps_confirmation_val
     assert_eq!(second["variables"]["progress"], 2);
     assert!(state.db.pending(7).unwrap().is_empty());
     assert_eq!(state.db.get_entry(1).unwrap().unwrap().progress, 2);
+}
+
+async fn check_automatic_progress_after_seek(
+    withheld: impl IntoIterator<Item = (bool, Option<i64>)>,
+    earned_seconds: u64,
+    resumed: &[i64],
+    already_watched: bool,
+) {
+    let f = Fixture::new();
+    let state = f.core.state();
+    let start_progress = if already_watched { 2 } else { 1 };
+    if already_watched {
+        let mut entry = state.db.get_entry(1).unwrap().unwrap();
+        entry.progress = start_progress;
+        state.db.upsert_entry(&entry).unwrap();
+    }
+    let mut requests = mock_progress_advance(&f).await;
+    TrackingConfig {
+        mode: "auto".into(),
+        auto_percent: 80,
+        ..TrackingConfig::default()
+    }
+    .save(&state.db)
+    .unwrap();
+    let work = PlaybackWork::default();
+    let mut active: Option<ActiveTrack> = None;
+    let mut sample = f.sample();
+    std::fs::write(&sample.location, []).unwrap();
+    for (playing, position) in withheld {
+        if let Some(track) = &mut active {
+            track.last_tick = Instant::now() - TICK;
+        }
+        sample.playing = playing;
+        sample.length_us = if position.is_some() { 100_000_000 } else { 0 };
+        sample.position_us = position.unwrap_or_default() * 1_000_000;
+        f.tick_sample(&work, &mut active, Some(sample.clone()))
+            .await
+            .unwrap();
+    }
+    tokio::time::timeout(Duration::from_secs(5), work.wait_idle())
+        .await
+        .unwrap();
+    assert_eq!(
+        active.as_ref().unwrap().accumulated,
+        Duration::from_secs(earned_seconds)
+    );
+    let progress = state.db.get_entry(1).unwrap().unwrap().progress;
+    let history = state.db.watch_history(7, 10, None).unwrap();
+    assert!(requests.try_recv().is_err());
+    assert_eq!(progress, start_progress);
+    assert!(history.is_empty());
+
+    for &position in resumed {
+        active.as_mut().unwrap().last_tick = Instant::now() - TICK;
+        sample.playing = true;
+        sample.position_us = position * 1_000_000;
+        f.tick_sample(&work, &mut active, Some(sample.clone()))
+            .await
+            .unwrap();
+    }
+    tokio::time::timeout(Duration::from_secs(5), work.wait_idle())
+        .await
+        .unwrap();
+    assert_progress_requests(&mut requests, !already_watched);
+    assert_eq!(state.db.get_entry(1).unwrap().unwrap().progress, 2);
+    let history = state.db.watch_history(7, 10, None).unwrap();
+    assert_eq!(history.len(), 1);
+    assert_eq!(
+        (
+            history[0].media_id,
+            history[0].episode,
+            history[0].path.as_str()
+        ),
+        (1, 2, sample.location.as_str())
+    );
+}
+
+#[tokio::test]
+async fn stationary_playback_and_seeks_do_not_qualify_for_automatic_progress() {
+    let positions = [90; 8].into_iter().chain([10, 90, 90]);
+    check_automatic_progress_after_seek(
+        positions.map(|pos| (true, Some(pos))),
+        0,
+        &[55, 60, 65, 70, 75, 80],
+        false,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_paused_seek_requires_forward_playback_after_resuming() {
+    let playing = (0..=6).map(|poll| (true, Some(poll * 5)));
+    let paused_seek = [(false, 30), (false, 90), (true, 90), (true, 90)]
+        .map(|(playing, pos)| (playing, Some(pos)));
+    check_automatic_progress_after_seek(playing.chain(paused_seek), 30, &[95], false).await;
+}
+
+async fn check_seek_during_position_gap(already_watched: bool) {
+    let positions = (0..=6)
+        .map(|poll| Some(poll * 5))
+        .chain([None, Some(90), Some(90), Some(90)]);
+    check_automatic_progress_after_seek(
+        positions.map(|pos| (true, pos)),
+        30,
+        &[95],
+        already_watched,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_seek_during_a_position_gap_cannot_advance_progress_before_forward_playback() {
+    check_seek_during_position_gap(false).await;
+}
+
+#[tokio::test]
+async fn a_seek_during_a_position_gap_cannot_record_history_before_forward_playback() {
+    check_seek_during_position_gap(true).await;
+}
+
+#[tokio::test]
+async fn mpv_eof_finishes_after_pausing_near_end_and_rejects_stationary_eof_after_seek() {
+    for (samples, expected_progress) in [
+        (
+            vec![
+                (true, false, 95),
+                (false, false, 96),
+                (true, false, 97),
+                (false, true, 100),
+            ],
+            2,
+        ),
+        (
+            vec![
+                (true, false, 30),
+                (false, false, 30),
+                (false, false, 100),
+                (true, false, 100),
+                (false, true, 100),
+            ],
+            1,
+        ),
+    ] {
+        let f = Fixture::new();
+        std::fs::write(f.sample().location, []).unwrap();
+        let state = f.core.state();
+        let remote = |progress| json!({"id":22,"mediaId":1,"status":"CURRENT","progress":progress,"repeat":0,"score":0});
+        let (mut api, mut requests) = crate::anilist::mock_api(vec![
+            (
+                200,
+                json!({"data":{"Media":{"id":1,"mediaListEntry":remote(1)}}}),
+            ),
+            (200, json!({"data":{"SaveMediaListEntry":remote(2)}})),
+        ])
+        .await;
+        api.record_viewer(7);
+        *state.anilist.lock() = api;
+        TrackingConfig {
+            auto_percent: 100,
+            ..original("auto")
+        }
+        .save(&state.db)
+        .unwrap();
+
+        let work = PlaybackWork::default();
+        let mut active: Option<ActiveTrack> = None;
+        let mut sample = f.sample();
+        sample.mpv_endpoint = Some("fixture-socket".into());
+        for (index, (playing, eof_reached, position)) in samples.into_iter().enumerate() {
+            if let Some(track) = &mut active {
+                track.last_tick = Instant::now() - TICK;
+            }
+            sample.playing = playing;
+            sample.eof_reached = eof_reached;
+            sample.position_us = position * 1_000_000;
+            f.tick_sample(&work, &mut active, Some(sample.clone()))
+                .await
+                .unwrap();
+            if index == 0 {
+                active.as_mut().unwrap().accumulated = Duration::from_secs(30);
+            }
+        }
+        tokio::time::timeout(Duration::from_secs(5), work.wait_idle())
+            .await
+            .unwrap();
+        assert_eq!(
+            state.db.get_entry(1).unwrap().unwrap().progress,
+            expected_progress
+        );
+        let advanced = expected_progress == 2;
+        assert_eq!(
+            state.db.watch_history(7, 10, None).unwrap().len(),
+            usize::from(advanced)
+        );
+        assert_eq!(
+            std::iter::from_fn(|| requests.try_recv().ok()).count(),
+            if advanced { 2 } else { 0 }
+        );
+    }
+}
+
+#[tokio::test]
+async fn coarse_timestamps_credit_the_bounded_interval_since_the_last_change() {
+    let f = Fixture::new();
+    let mut sample = f.sample();
+    let mut track = ActiveTrack::new(sample.key(None), PlaybackWork::default());
+    for position in [0, 0, 0, 15, 15, 15, 30] {
+        track.last_tick = Instant::now() - TICK;
+        sample.position_us = position * 1_000_000;
+        track.credit_sample(&sample, false);
+        track.was_playing = true;
+    }
+    assert_eq!(track.accumulated, Duration::from_secs(30));
+    for _ in 0..20 {
+        track.last_tick = Instant::now() - TICK;
+        track.credit_sample(&sample, false);
+    }
+    track.last_tick = Instant::now() - TICK;
+    sample.position_us = 90_000_000;
+    assert!(!track.credit_sample(&sample, false));
+    assert_eq!(track.accumulated, Duration::from_secs(30));
+}
+
+#[tokio::test]
+async fn fast_playback_credits_elapsed_time_and_still_rejects_seeks() {
+    let f = Fixture::new();
+    let mut sample = f.sample();
+    let mut track = ActiveTrack::new(sample.key(None), PlaybackWork::default());
+    sample.rate = Some(3.0);
+    sample.position_us = 0;
+    track.credit_sample(&sample, false);
+    track.was_playing = true;
+
+    for position in [15_000_000, 30_000_000, 45_000_000] {
+        track.last_tick = Instant::now() - TICK;
+        sample.position_us = position;
+        assert!(track.credit_sample(&sample, false));
+    }
+    assert_eq!(track.accumulated.as_secs(), 15);
+
+    track.last_tick = Instant::now() - TICK;
+    sample.position_us = 90_000_000;
+    assert!(!track.credit_sample(&sample, false));
+    assert_eq!(track.accumulated.as_secs(), 15);
+
+    track.last_tick = Instant::now() - TICK;
+    sample.position_us = 95_000_000;
+    sample.rate = Some(1.0);
+    assert!(track.credit_sample(&sample, false));
+    assert_eq!(track.accumulated.as_secs(), 20);
+}
+
+#[tokio::test]
+async fn playback_without_a_timeline_can_still_offer_a_timed_prompt() {
+    for positions in [[None; 4], [Some(30), None, Some(90), None]] {
+        let f = Fixture::new();
+        TrackingConfig {
+            prompt_seconds: 15,
+            ..original("prompt")
+        }
+        .save(&f.core.state().db)
+        .unwrap();
+        let work = PlaybackWork::default();
+        let mut active: Option<ActiveTrack> = None;
+        let mut sample = f.sample();
+        for (index, position) in positions.into_iter().enumerate() {
+            if let Some(track) = &mut active {
+                track.last_tick = Instant::now() - TICK;
+            }
+            sample.length_us = if position.is_some() { 100_000_000 } else { 0 };
+            sample.position_us = position.unwrap_or_default() * 1_000_000;
+            f.tick_sample(&work, &mut active, Some(sample.clone()))
+                .await
+                .unwrap();
+            assert_eq!(
+                f.core.state().retained_tracking_prompt().is_some(),
+                index + 1 == positions.len()
+            );
+        }
+    }
 }
 
 #[tokio::test]

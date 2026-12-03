@@ -657,6 +657,7 @@ impl Workspace {
     fn refresh_library_data(&mut self, window: &Window, cx: &mut Context<Self>) {
         if self.stopping
             || self.writes_fenced()
+            || self.core.generation() != self.generation
             || self.profile.is_none()
             || self.library_screen.scanning
         {
@@ -684,9 +685,7 @@ impl Workspace {
         cx.spawn_in(window, async move |this, cx| {
             let result = job.await.map_err(|error| error.to_string());
             let _ = this.update_in(cx, |this, window, cx| {
-                if this.stopping
-                    || this.generation != generation
-                    || this.profile.as_ref().map(|user| user.id) != account
+                if !this.read_scope_current(generation, account)
                     || this.library_screen.data_request != request
                 {
                     return;
@@ -802,11 +801,13 @@ impl Workspace {
                 match selected {
                     Ok(Ok(Some(paths))) => {
                         if let Some(path) = paths.into_iter().next() {
-                            this.add_library_folder(
-                                path.to_string_lossy().into_owned(),
-                                window,
-                                cx,
-                            );
+                            match path.into_os_string().into_string() {
+                                Ok(path) => this.add_library_folder(path, window, cx),
+                                Err(_) => {
+                                    this.library_screen.action_error =
+                                        "Choose a folder whose path is valid Unicode.".into();
+                                }
+                            }
                         }
                     }
                     Ok(Ok(None)) => {}
@@ -2447,7 +2448,11 @@ fn group_library_rows(
 }
 
 fn basename(path: &str) -> String {
-    path.rsplit(['/', '\\']).next().unwrap_or(path).to_string()
+    Path::new(path)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(path)
+        .to_owned()
 }
 fn status_order(status: &str) -> usize {
     [
@@ -2984,6 +2989,40 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[gpui::test]
+    fn folder_picker_rejects_a_path_with_a_lossy_sibling(cx: &mut gpui::TestAppContext) {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let (core, _runtime, dir) = super::super::workspace_tests::fixture();
+        let chosen = dir.0.join(OsStr::from_bytes(b"selected-\xff"));
+        let sibling = dir.0.join("selected-\u{fffd}");
+        std::fs::create_dir(&chosen).unwrap();
+        std::fs::create_dir(&sibling).unwrap();
+        std::fs::write(sibling.join("Wrong Show - 01.mkv"), []).unwrap();
+
+        let (workspace, cx) = cx.add_window_view(|window, cx| {
+            Workspace::new_with_session_restore(core, window, cx, false)
+        });
+        workspace.update_in(cx, |w, window, cx| {
+            w.profile = Some(kurisu_core::User {
+                id: 47,
+                ..Default::default()
+            });
+            w.route = Route::Library;
+            w.pick_library_folder(window, cx);
+        });
+        cx.simulate_path_prompt_response(|_| Some(vec![chosen]));
+        cx.run_until_parked();
+        workspace.read_with(cx, |w, _| {
+            assert!(w.library_screen.action_error.contains("valid Unicode"));
+            assert!(w.library_screen.folders.is_empty());
+            assert!(!w.library_screen.busy);
+            assert!(!w.library_screen.picking);
+        });
+    }
+
     #[gpui::test]
     fn library_next_file_stays_bound_to_the_pressed_path(cx: &mut gpui::TestAppContext) {
         let (core, _runtime, _dir) = super::super::workspace_tests::fixture();
@@ -3035,12 +3074,10 @@ mod tests {
 
     #[gpui::test]
     fn history_refresh_reconciles_loaded_pages_after_pagination(cx: &mut gpui::TestAppContext) {
-        use super::super::workspace_tests::{TestPlatform, fixture};
+        use super::super::workspace_tests::database_fixture;
         use std::time::{Duration, Instant};
 
-        let (initial, runtime, dir) = fixture();
-        drop(initial);
-        let db = kurisu_core::Db::open(&dir.0.join("kurisu.db")).unwrap();
+        let (dir, runtime, db) = database_fixture();
         let profile = kurisu_core::User {
             id: 7,
             offline: true,
@@ -3050,12 +3087,7 @@ mod tests {
         for episode in 1..=125 {
             db.record_watch(7, "/fixture/show.mkv", 9, episode).unwrap();
         }
-        let core = kurisu_core::Core::open(
-            dir.0.clone(),
-            runtime.handle().clone(),
-            Arc::new(TestPlatform),
-        )
-        .unwrap();
+        let core = dir.open_core(&runtime);
         let (view, cx) = cx.add_window_view(|window, cx| {
             Workspace::new_with_session_restore(core, window, cx, false)
         });
@@ -3162,23 +3194,16 @@ mod tests {
 
     #[gpui::test]
     fn history_rejects_core_account_change_before_workspace_updates(cx: &mut gpui::TestAppContext) {
-        use super::super::workspace_tests::{TestPlatform, fixture};
+        use super::super::workspace_tests::database_fixture;
 
-        let (initial, runtime, dir) = fixture();
-        drop(initial);
-        let db = kurisu_core::Db::open(&dir.0.join("kurisu.db")).unwrap();
+        let (dir, runtime, db) = database_fixture();
         let profile = kurisu_core::User {
             id: 7,
             offline: true,
             ..Default::default()
         };
         db.replace_account("synthetic-token", &profile).unwrap();
-        let core = kurisu_core::Core::open(
-            dir.0.clone(),
-            runtime.handle().clone(),
-            Arc::new(TestPlatform),
-        )
-        .unwrap();
+        let core = dir.open_core(&runtime);
         let (view, cx) = cx.add_window_view(|window, cx| {
             Workspace::new_with_session_restore(core.clone(), window, cx, false)
         });
@@ -4570,8 +4595,9 @@ mod tests {
             "kurisu-library-fenced-scan-{}-{nonce}",
             std::process::id()
         ));
+        crate::platform::create_private_test_dir(&root);
         let anime_dir = root.join("anime");
-        std::fs::create_dir_all(&anime_dir).unwrap();
+        std::fs::create_dir(&anime_dir).unwrap();
         std::fs::write(anime_dir.join("Show - 01.mkv"), b"").unwrap();
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -4717,7 +4743,7 @@ mod tests {
 
 #[cfg(test)]
 mod modal_regressions {
-    use super::super::workspace_tests::{TestPlatform, fixture, settle};
+    use super::super::workspace_tests::{TestPlatform, database_fixture, fixture, settle};
     use super::*;
     use gpui::accesskit::{Action, ActionRequest, TreeId};
     use kurisu_core::{Core, Db, User};
@@ -4834,9 +4860,7 @@ mod modal_regressions {
         if super::super::workspace_tests::prompt_restore_tests::fixture_server("route").is_none() {
             return;
         }
-        let (initial, runtime, dir) = fixture();
-        drop(initial);
-        let db = Db::open(&dir.0.join("kurisu.db")).unwrap();
+        let (dir, runtime, db) = database_fixture();
         let user = User {
             id: 7,
             offline: true,
@@ -4855,12 +4879,7 @@ mod modal_regressions {
             ..Default::default()
         })
         .unwrap();
-        let core = Core::open(
-            dir.0.clone(),
-            runtime.handle().clone(),
-            Arc::new(TestPlatform),
-        )
-        .unwrap();
+        let core = dir.open_core(&runtime);
         let folder = dir.0.join("shows");
         let show_folder = folder.join("Show");
         std::fs::create_dir_all(&show_folder).unwrap();
@@ -5018,7 +5037,8 @@ mod modal_regressions {
             w.route = Route::MyList;
             w.request_close(super::super::CloseIntent::Window, win, cx);
             assert!(w.close_ready);
-            w.set_profile_at(Some(user.clone()), w.generation + 1, win, cx);
+            let next_generation = w.core.begin_login_intent();
+            w.set_profile_at(Some(user.clone()), next_generation, win, cx);
             assert!(w.route_entry_deferred);
             assert!(w.library_screen.refresh_after_scan);
             assert!(!w.library_screen.scanning);
@@ -5064,9 +5084,7 @@ mod modal_regressions {
     ) {
         use gpui::EntityInputHandler;
 
-        let (initial, runtime, dir) = fixture();
-        drop(initial);
-        let db = Db::open(&dir.0.join("kurisu.db")).unwrap();
+        let (dir, runtime, db) = database_fixture();
         let user = User {
             id: 7,
             offline: true,
@@ -5085,12 +5103,7 @@ mod modal_regressions {
             ..Default::default()
         })
         .unwrap();
-        let core = Core::open(
-            dir.0.clone(),
-            runtime.handle().clone(),
-            Arc::new(TestPlatform),
-        )
-        .unwrap();
+        let core = dir.open_core(&runtime);
         let folder = dir.0.join("shows");
         std::fs::create_dir_all(&folder).unwrap();
         let file = folder.join("Show - 03.mkv");
@@ -5131,7 +5144,8 @@ mod modal_regressions {
         };
 
         view.update_in(cx, |w, win, cx| {
-            w.set_profile_at(Some(user.clone()), w.generation + 1, win, cx);
+            let next_generation = w.core.begin_login_intent();
+            w.set_profile_at(Some(user.clone()), next_generation, win, cx);
             open_ready_bind(w, win, cx, path.clone());
             w.save_library_bind(9, win, cx);
             assert_eq!(w.active_writes, 1);
@@ -5147,7 +5161,8 @@ mod modal_regressions {
             assert!(!w.has_inactive_drafts());
             assert!(w.close_ready);
             w.resume_after_close(win, cx);
-            w.set_profile_at(Some(user.clone()), w.generation + 1, win, cx);
+            let next_generation = w.core.begin_login_intent();
+            w.set_profile_at(Some(user.clone()), next_generation, win, cx);
             assert!(w.library_screen.pending_draft.is_none());
             assert!(w.library_screen.bind.is_none());
         });
@@ -5155,7 +5170,8 @@ mod modal_regressions {
         view.update_in(cx, |w, win, cx| {
             open_ready_bind(w, win, cx, path.clone());
             w.save_library_bind(9, win, cx);
-            w.set_profile_at(Some(user.clone()), w.generation + 1, win, cx);
+            let next_generation = w.core.begin_login_intent();
+            w.set_profile_at(Some(user.clone()), next_generation, win, cx);
             assert!(w.library_screen.bind.as_ref().is_some_and(|b| b.restored));
         });
         wait_writes(cx);
@@ -5167,7 +5183,8 @@ mod modal_regressions {
         view.update_in(cx, |w, win, cx| {
             open_ready_bind(w, win, cx, path.clone());
             w.save_library_bind(9, win, cx);
-            w.set_profile_at(Some(user.clone()), w.generation + 1, win, cx);
+            let next_generation = w.core.begin_login_intent();
+            w.set_profile_at(Some(user.clone()), next_generation, win, cx);
             w.cancel_reads("library-binding");
             let bind = w.library_screen.bind.as_mut().unwrap();
             bind.loading = false;
@@ -5212,9 +5229,7 @@ mod modal_regressions {
     fn link_mode_ignores_currently_linked_show_and_history_refresh_gates_loading(
         cx: &mut gpui::TestAppContext,
     ) {
-        let (initial, runtime, dir) = fixture();
-        drop(initial);
-        let db = Db::open(&dir.0.join("kurisu.db")).unwrap();
+        let (dir, runtime, db) = database_fixture();
         let user = User {
             id: 7,
             offline: true,
@@ -5233,12 +5248,7 @@ mod modal_regressions {
             ..Default::default()
         })
         .unwrap();
-        let core = Core::open(
-            dir.0.clone(),
-            runtime.handle().clone(),
-            Arc::new(TestPlatform),
-        )
-        .unwrap();
+        let core = dir.open_core(&runtime);
         let folder = dir.0.join("shows");
         std::fs::create_dir_all(&folder).unwrap();
         let file = folder.join("Show - 13.mkv");

@@ -1,61 +1,9 @@
 use super::covers::CoverOwner;
 use super::*;
 use gpui::{Entity, TestAppContext, VisualTestContext, WindowVisibility, px, size};
-use kurisu_core::Platform;
 use kurisu_core::models::ListEntry;
-use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 
-struct TestPlatform;
-
-impl Platform for TestPlatform {
-    fn open_url(&self, _: &str) -> Result<(), String> {
-        Ok(())
-    }
-    fn open_path(&self, _: &Path) -> Result<(), String> {
-        Ok(())
-    }
-    fn reveal_path(&self, _: &Path) -> Result<(), String> {
-        Ok(())
-    }
-}
-
-struct FixtureDir(PathBuf);
-
-impl Drop for FixtureDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-fn fixture() -> (Core, tokio::runtime::Runtime, FixtureDir) {
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let path = std::env::temp_dir().join(format!(
-        "kurisu-cover-layout-{}-{nonce}",
-        std::process::id()
-    ));
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    let core = Core::open(
-        path.clone(),
-        runtime.handle().clone(),
-        Arc::new(TestPlatform),
-    )
-    .unwrap();
-    (core, runtime, FixtureDir(path))
-}
-
-fn settle(cx: &mut TestAppContext, runtime: &tokio::runtime::Runtime) {
-    for _ in 0..16 {
-        cx.run_until_parked();
-        runtime.block_on(async { tokio::task::yield_now().await });
-    }
-}
+use crate::screens::workspace_tests::{fixture, settle};
 
 fn stage05_entries(count: i64) -> Vec<ListEntry> {
     (1..=count)

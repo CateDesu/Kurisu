@@ -116,7 +116,7 @@ impl Fixture {
             "kurisu-tracking-save-{}-{seq}-{nonce}",
             std::process::id()
         ));
-        std::fs::create_dir(&path).unwrap();
+        crate::platform::create_private_test_dir(&path);
         let profile = Profile {
             path,
             app: tc.clone(),

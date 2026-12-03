@@ -1,4 +1,5 @@
 use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
 #[cfg(unix)]
 use std::time::Duration;
 
@@ -20,7 +21,8 @@ const IDX_WORKING_DIR: usize = 7;
 const IDX_EOF: usize = 8;
 const IDX_PLAYLIST: usize = 9;
 const IDX_FINAL_PATH: usize = 10;
-const PROPS: [(&str, usize); 10] = [
+const IDX_SPEED: usize = 11;
+const PROPS: [(&str, usize); 11] = [
     ("pause", IDX_PAUSE),
     ("path", IDX_PATH),
     ("media-title", IDX_TITLE),
@@ -30,11 +32,12 @@ const PROPS: [(&str, usize); 10] = [
     ("working-directory", IDX_WORKING_DIR),
     ("eof-reached", IDX_EOF),
     ("playlist", IDX_PLAYLIST),
+    ("speed", IDX_SPEED),
     ("path", IDX_FINAL_PATH),
 ];
 
 pub(crate) struct MpvSnapshot {
-    pub endpoint: Option<String>,
+    pub endpoint: Option<PathBuf>,
     pub process_id: Option<u32>,
     pub playlist_entry_id: Option<u64>,
     pub playing: bool,
@@ -44,9 +47,10 @@ pub(crate) struct MpvSnapshot {
     pub filename: String,
     pub duration_us: i64,
     pub position_us: i64,
+    pub rate: Option<f64>,
 }
 
-pub(crate) fn probe(paths: &[String]) -> Vec<MpvSnapshot> {
+pub(crate) fn probe(paths: &[PathBuf]) -> Vec<MpvSnapshot> {
     let mut snapshots = Vec::new();
     for p in paths {
         #[cfg(unix)]
@@ -62,7 +66,7 @@ pub(crate) fn probe(paths: &[String]) -> Vec<MpvSnapshot> {
 }
 
 #[cfg(unix)]
-fn probe_one(path: &str) -> Option<MpvSnapshot> {
+fn probe_one(path: &Path) -> Option<MpvSnapshot> {
     use socket2::{Domain, SockAddr, Socket, Type};
     use std::os::unix::net::UnixStream;
     let socket = Socket::new(Domain::UNIX, Type::STREAM, None).ok()?;
@@ -109,7 +113,7 @@ fn probe_one(path: &str) -> Option<MpvSnapshot> {
 }
 
 #[cfg(windows)]
-fn probe_one(path: &str) -> Option<MpvSnapshot> {
+fn probe_one(path: &Path) -> Option<MpvSnapshot> {
     use std::io;
     use tokio::io::Interest;
     use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeClient};
@@ -160,10 +164,27 @@ fn probe_one(path: &str) -> Option<MpvSnapshot> {
 
     let runtime = probe_runtime()?;
     let deadline = std::time::Instant::now() + QUERY_DEADLINE;
-    let socket = {
-        let _guard = runtime.handle().enter();
-        ClientOptions::new().open(path).ok()?
-    };
+    let open_deadline = tokio::time::Instant::from_std(
+        std::time::Instant::now() + std::time::Duration::from_millis(250),
+    );
+    let socket = runtime
+        .block_on(async {
+            const ERROR_PIPE_BUSY: i32 = 231;
+            tokio::time::timeout_at(open_deadline, async {
+                loop {
+                    match ClientOptions::new().open(path) {
+                        Ok(socket) => return Ok(socket),
+                        Err(error) if error.raw_os_error() == Some(ERROR_PIPE_BUSY) => {
+                            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
+            })
+            .await
+            .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
+        })
+        .ok()?;
     // Dropping overlapped I/O closes a stalled pipe so the next probe can retry.
     let pipe = Pipe {
         socket,
@@ -181,6 +202,7 @@ enum ProbeRuntime {
 
 #[cfg(any(windows, test))]
 impl ProbeRuntime {
+    #[cfg(test)]
     fn handle(&self) -> &tokio::runtime::Handle {
         match self {
             Self::Shared(handle) => handle,
@@ -346,27 +368,47 @@ fn build_snapshot(vals: &[Option<serde_json::Value>; PROPS.len() + 1]) -> Option
         filename: str_at(IDX_FILENAME),
         duration_us: position.and_then(|_| secs_to_us(IDX_DURATION)).unwrap_or(0),
         position_us: position.unwrap_or(0),
+        rate: vals[IDX_SPEED].as_ref().and_then(|v| v.as_f64()),
     })
 }
 
-pub(crate) fn default_socket_paths() -> Vec<String> {
-    let mut v: Vec<String> = Vec::new();
+pub(crate) fn default_socket_paths() -> Vec<PathBuf> {
     #[cfg(unix)]
     {
-        v.push("/tmp/mpvsocket".into());
-        if let Some(xdg) = std::env::var_os("XDG_RUNTIME_DIR") {
-            v.push(format!("{}/mpv.sock", xdg.to_string_lossy()));
-        }
-        if let Some(home) = std::env::var_os("HOME") {
-            let home = home.to_string_lossy();
-            v.push(format!("{home}/.cache/mpv/socket"));
-            v.push(format!("{home}/.config/mpv/socket"));
-        }
+        default_socket_paths_from_env(
+            std::env::var_os("XDG_RUNTIME_DIR").as_deref(),
+            std::env::var_os("HOME").as_deref(),
+        )
     }
     #[cfg(windows)]
     {
-        v.push(r"\\.\pipe\mpvsocket".into());
-        v.push(r"\\.\pipe\mpv-socket".into());
+        vec![
+            PathBuf::from(r"\\.\pipe\mpvsocket"),
+            PathBuf::from(r"\\.\pipe\mpv-socket"),
+        ]
+    }
+}
+
+#[cfg(unix)]
+fn default_socket_paths_from_env(
+    xdg: Option<&std::ffi::OsStr>,
+    home: Option<&std::ffi::OsStr>,
+) -> Vec<PathBuf> {
+    let mut v = vec![PathBuf::from("/tmp/mpvsocket")];
+    if let Some(xdg) = xdg
+        .filter(|value| !value.is_empty())
+        .map(Path::new)
+        .filter(|path| path.is_absolute())
+    {
+        v.push(xdg.join("mpv.sock"));
+    }
+    if let Some(home) = home
+        .filter(|value| !value.is_empty())
+        .map(Path::new)
+        .filter(|path| path.is_absolute())
+    {
+        v.push(home.join(".cache/mpv/socket"));
+        v.push(home.join(".config/mpv/socket"));
     }
     v
 }
@@ -439,10 +481,14 @@ mod tests {
         use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
         use tokio::net::windows::named_pipe::ServerOptions;
 
-        let path = format!(
+        let path = PathBuf::from(format!(
             r"\\.\pipe\kurisu-mpv-recovery-{}-{shared}",
             std::process::id()
-        );
+        ));
+        let missing = PathBuf::from(format!(
+            r"\\.\pipe\kurisu-mpv-recovery-{}-{shared}-missing",
+            std::process::id()
+        ));
         let server_path = path.clone();
         let (ready, wait) = std::sync::mpsc::channel();
         let server = std::thread::spawn(move || {
@@ -517,7 +563,7 @@ mod tests {
         wait.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(probe(std::slice::from_ref(&path)).is_empty());
         wait.recv_timeout(Duration::from_secs(5)).unwrap();
-        let recovered = probe(&[format!("{path}-missing"), path]);
+        let recovered = probe(&[missing, path]);
         let closed = server.join().unwrap();
         assert!(closed, "the timed out probe left its pipe open");
         assert_eq!(
@@ -528,6 +574,186 @@ mod tests {
         assert_eq!(recovered[0].position_us, 1_100_000_000);
         assert_eq!(recovered[0].duration_us, 1_200_000_000);
         assert!(recovered[0].playing);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_transiently_busy_windows_pipe_retries_and_reads_snapshot() {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
+        use tokio::net::windows::named_pipe::{ClientOptions, ServerOptions};
+
+        let path = PathBuf::from(format!(r"\\.\pipe\kurisu-mpv-busy-{}", std::process::id()));
+        let server_path = path.clone();
+        let (ready, wait) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async move {
+                    let pipe = ServerOptions::new()
+                        .first_pipe_instance(true)
+                        .create(&server_path)
+                        .unwrap();
+                    let occupier = ClientOptions::new().open(&server_path).unwrap();
+                    pipe.connect().await.unwrap();
+                    ready.send(()).unwrap();
+                    tokio::time::sleep(Duration::from_millis(60)).await;
+                    let mut next = ServerOptions::new().create(&server_path).unwrap();
+                    if matches!(
+                        tokio::time::timeout(Duration::from_secs(2), next.connect()).await,
+                        Ok(Ok(()))
+                    ) {
+                        drop(occupier);
+                        drop(pipe);
+                        let mut reader = tokio::io::BufReader::new(&mut next);
+                        for _ in PROPS {
+                            tokio::time::timeout(
+                                Duration::from_secs(2),
+                                reader.read_line(&mut String::new()),
+                            )
+                            .await
+                            .unwrap()
+                            .unwrap();
+                        }
+                        let reply = [
+                            ok(IDX_PAUSE, "false"),
+                            ok(IDX_PATH, r#""C:\\Anime\\Some Show - 04.mkv""#),
+                            ok(IDX_TITLE, r#""Some Show - 04""#),
+                            ok(IDX_FILENAME, r#""Some Show - 04.mkv""#),
+                            ok(IDX_DURATION, "1200"),
+                            ok(IDX_POSITION, "600"),
+                        ]
+                        .concat();
+                        next.write_all(reply.as_bytes()).await.unwrap();
+                        let _ = tokio::time::timeout(Duration::from_secs(2), next.read_u8()).await;
+                    }
+                })
+        });
+        wait.recv_timeout(Duration::from_secs(5)).unwrap();
+        let snapshots = probe(std::slice::from_ref(&path));
+        server.join().unwrap();
+        assert_eq!(
+            snapshots.len(),
+            1,
+            "transiently busy MPV pipe should retry and return a snapshot"
+        );
+        assert_eq!(snapshots[0].position_us, 600_000_000);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn empty_or_relative_env_dirs_are_skipped_by_default_socket_paths() {
+        use std::ffi::OsStr;
+        assert_eq!(
+            default_socket_paths_from_env(Some(OsStr::new("")), Some(OsStr::new(""))),
+            vec![PathBuf::from("/tmp/mpvsocket")]
+        );
+        assert_eq!(
+            default_socket_paths_from_env(Some(OsStr::new("relative")), Some(OsStr::new("home"))),
+            vec![PathBuf::from("/tmp/mpvsocket")]
+        );
+        assert_eq!(
+            default_socket_paths_from_env(
+                Some(OsStr::new("/run/user/1000/")),
+                Some(OsStr::new("/home/user/"))
+            ),
+            vec![
+                PathBuf::from("/tmp/mpvsocket"),
+                PathBuf::from("/run/user/1000/mpv.sock"),
+                PathBuf::from("/home/user/.cache/mpv/socket"),
+                PathBuf::from("/home/user/.config/mpv/socket"),
+            ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_unix_env_dirs_preserve_raw_bytes_without_replacement() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let xdg = OsStr::from_bytes(b"/run/user/\xff");
+        let home = OsStr::from_bytes(b"/home/\xfe");
+        let paths = default_socket_paths_from_env(Some(xdg), Some(home));
+        let raw: Vec<&[u8]> = paths.iter().map(|p| p.as_os_str().as_bytes()).collect();
+        assert_eq!(
+            raw,
+            vec![
+                b"/tmp/mpvsocket".as_slice(),
+                b"/run/user/\xff/mpv.sock".as_slice(),
+                b"/home/\xfe/.cache/mpv/socket".as_slice(),
+                b"/home/\xfe/.config/mpv/socket".as_slice(),
+            ]
+        );
+        for bytes in raw {
+            assert!(!bytes.windows(3).any(|w| w == b"\xef\xbf\xbd"));
+        }
+
+        let relative = default_socket_paths_from_env(
+            Some(OsStr::from_bytes(b"rel/\xff")),
+            Some(OsStr::from_bytes(b"home/\xfe")),
+        );
+        assert_eq!(relative, vec![PathBuf::from("/tmp/mpvsocket")]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probe_connects_to_non_utf8_unix_socket_path() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::net::UnixListener;
+
+        let dir_name = format!("kurisu-mpv-nonutf8-{}", std::process::id());
+        let mut raw_dir = dir_name.into_bytes();
+        raw_dir.push(0xFF);
+        let dir = std::env::temp_dir().join(OsStr::from_bytes(&raw_dir));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("mpv.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        listener.set_nonblocking(true).unwrap();
+
+        let server = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            let stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        if std::time::Instant::now() >= deadline {
+                            return;
+                        }
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(error) => panic!("{error}"),
+                }
+            };
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            for _ in PROPS {
+                reader.read_line(&mut String::new()).unwrap();
+            }
+            let lines = [
+                ok(IDX_PAUSE, "false"),
+                ok(IDX_PATH, "\"/f.mkv\""),
+                ok(IDX_TITLE, "\"f\""),
+                ok(IDX_FILENAME, "\"f.mkv\""),
+                ok(IDX_DURATION, "60"),
+                ok(IDX_POSITION, "10"),
+            ]
+            .concat();
+            (&stream).write_all(lines.as_bytes()).unwrap();
+        });
+
+        let discovered = default_socket_paths_from_env(Some(dir.as_os_str()), None);
+        assert!(discovered.contains(&sock));
+        let snapshots = probe(std::slice::from_ref(&sock));
+        server.join().unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+        assert_eq!(snapshots.len(), 1);
+        assert_eq!(snapshots[0].endpoint.as_ref(), Some(&sock));
     }
 
     fn query_lines(lines: &str) -> (Option<MpvSnapshot>, String) {
@@ -640,7 +866,7 @@ mod tests {
             drop(listener);
         });
         let started = std::time::Instant::now();
-        assert!(probe_one(path.to_str().unwrap()).is_none());
+        assert!(probe_one(&path).is_none());
         let elapsed = started.elapsed();
         let _ = release.send(());
         closer.join().unwrap();
@@ -663,6 +889,7 @@ mod tests {
             ok(IDX_FILENAME, "\"[Group] Frieren - 05 [1080p].mkv\""),
             ok(IDX_DURATION, "1440.5"),
             ok(IDX_POSITION, "0.25"),
+            ok(IDX_SPEED, "3.0"),
         ]
         .concat();
         let (snap, sent) = query_lines(&lines);
@@ -672,6 +899,7 @@ mod tests {
         assert_eq!(s.media_title, "[Group] Frieren - 05");
         assert_eq!(s.duration_us, 1_440_500_000);
         assert_eq!(s.position_us, 250_000);
+        assert_eq!(s.rate, Some(3.0));
         for (prop, id) in PROPS {
             assert!(
                 sent.contains(&format!(
@@ -858,7 +1086,7 @@ mod tests {
             ));
             let listener = UnixListener::bind(&path).unwrap();
             listener.set_nonblocking(true).unwrap();
-            paths.push(path.to_str().unwrap().to_string());
+            paths.push(path);
             let filename = filename.to_string();
             servers.push(std::thread::spawn(move || {
                 let deadline = std::time::Instant::now() + Duration::from_secs(2);
@@ -929,7 +1157,7 @@ mod tests {
                 .join(format!("kurisu-mpv-choice-{}-{paused}", std::process::id()));
             let listener = UnixListener::bind(&path).unwrap();
             listener.set_nonblocking(true).unwrap();
-            paths.push(path.to_str().unwrap().to_string());
+            paths.push(path.clone());
             sockets.push(SocketPath(path));
             servers.push(std::thread::spawn(move || {
                 let deadline = std::time::Instant::now() + Duration::from_secs(2);
@@ -1026,6 +1254,7 @@ mod tests {
             .arg("--no-resume-playback")
             .arg("--vo=null")
             .arg("--ao=null")
+            .arg("--speed=3")
             .arg("--loop-file=inf")
             .arg(&ipc_arg)
             .arg(&wav);
@@ -1045,7 +1274,7 @@ mod tests {
                 player.child.try_wait().unwrap().is_none(),
                 "MPV exited before playback started"
             );
-            if let Some(snap) = probe_one(sock.to_str().unwrap()) {
+            if let Some(snap) = probe_one(&sock) {
                 if snap.position_us > 0 {
                     break snap;
                 }
@@ -1060,6 +1289,7 @@ mod tests {
         assert!(snap.playing);
         assert!(snap.path.ends_with("t.wav"));
         assert_eq!(snap.duration_us, 5_000_000);
+        assert_eq!(snap.rate, Some(3.0));
         #[cfg(target_os = "linux")]
         assert_eq!(snap.process_id, Some(player.child.id()));
 
@@ -1073,7 +1303,7 @@ mod tests {
         .unwrap();
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         loop {
-            if let Some(reloaded) = probe_one(sock.to_str().unwrap()) {
+            if let Some(reloaded) = probe_one(&sock) {
                 if reloaded
                     .playlist_entry_id
                     .is_some_and(|id| id != first_entry)

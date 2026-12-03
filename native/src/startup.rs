@@ -262,6 +262,7 @@ impl Render for Startup {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::platform::create_private_test_dir;
     use kurisu_core::Db;
     #[cfg(target_os = "linux")]
     use std::time::Duration;
@@ -413,7 +414,7 @@ mod tests {
         {
             for recovery in ["retry", "restart"] {
                 let profile = sandbox.0.join(format!("fault-{index}-{recovery}"));
-                std::fs::create_dir(&profile).unwrap();
+                create_private_test_dir(&profile);
                 std::fs::write(profile.join("unrelated"), b"keep user data").unwrap();
                 let arm = sandbox.0.join(format!("arm-{index}"));
                 std::fs::write(&arm, []).unwrap();
@@ -700,7 +701,7 @@ mod tests {
             command
         };
         let profile = sandbox.0.join("fresh");
-        std::fs::create_dir(&profile).unwrap();
+        create_private_test_dir(&profile);
         std::fs::write(profile.join("unrelated"), b"preserve").unwrap();
         Process(command(&profile).spawn().unwrap()).success();
         Process(command(&profile).spawn().unwrap()).success();
@@ -858,7 +859,7 @@ mod tests {
         );
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
     fn linux_update_fixture(sandbox: &recovery::Sandbox) -> PathBuf {
         // The updater copies and syncs this executable several times per case.
         let fixture = sandbox.0.join("fixture");
@@ -873,7 +874,7 @@ mod tests {
         fixture
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
     #[test]
     fn linux_update_reports_install_directory_sync_failures() {
         use kurisu_core::updater::{
@@ -958,7 +959,7 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
     #[test]
     fn live_linux_update_survives_other_profile_startup_cleanup() {
         use kurisu_core::updater::{apply_linux_update, init_install_path, sweep_install_dir};
@@ -1104,7 +1105,7 @@ mod tests {
             waiting.success();
             assert!(backup.is_file());
 
-            let abandoned = dir.join(".kurisu-new-abandoned");
+            let abandoned = dir.join(".kurisu-new-123-0");
             let only_copy = dir.join("missing.kurisu-old");
             std::fs::write(&abandoned, b"abandoned stage").unwrap();
             std::fs::write(&only_copy, b"last working copy").unwrap();
@@ -1205,7 +1206,7 @@ mod tests {
     fn initialization_preserves_unmarked_data_and_unrelated_stages() {
         let paths = TestPaths::new();
         let profile = paths.0.join("unmarked");
-        std::fs::create_dir(&profile).unwrap();
+        create_private_test_dir(&profile);
         for name in [
             "kurisu.db",
             "kurisu.db-wal",
@@ -1310,6 +1311,152 @@ mod tests {
         assert!(platform::has_native_profile(&result).unwrap());
         let db = Db::open(&result.join("kurisu.db")).unwrap();
         assert_eq!(db.get_setting("anilist_token").unwrap(), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shared_unmarked_directory_is_rejected_without_changes() {
+        use std::os::unix::fs::PermissionsExt;
+        let paths = TestPaths::new();
+        for initial_mode in [0o2770, 0o755] {
+            let shared = paths.0.join(format!("shared-{initial_mode:o}"));
+            std::fs::create_dir(&shared).unwrap();
+            std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(initial_mode))
+                .unwrap();
+            for (name, directory) in [
+                ("notes.txt", false),
+                (".kurisu-native-init-1-0", false),
+                (".kurisu-native-init-01-0", true),
+                (".kurisu-validate-1-00", true),
+            ] {
+                let item = shared.join(name);
+                if directory {
+                    std::fs::create_dir(&item).unwrap();
+                } else {
+                    std::fs::write(&item, b"shared notes").unwrap();
+                }
+                let error = platform::data_dir(Some(shared.clone())).unwrap_err();
+                assert!(
+                    error.contains("Choose an empty directory"),
+                    "{initial_mode:o} {name}: {error}"
+                );
+                assert_eq!(
+                    std::fs::metadata(&shared).unwrap().permissions().mode() & 0o7777,
+                    initial_mode
+                );
+                assert_eq!(std::fs::read_dir(&shared).unwrap().count(), 1);
+                if directory {
+                    std::fs::remove_dir(item).unwrap();
+                } else {
+                    assert_eq!(std::fs::read(&item).unwrap(), b"shared notes");
+                    std::fs::remove_file(item).unwrap();
+                }
+            }
+
+            assert_eq!(platform::data_dir(Some(shared.clone())).unwrap(), shared);
+            assert_eq!(
+                std::fs::metadata(&shared).unwrap().permissions().mode() & 0o7777,
+                0o700
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn unmarked_profile_waits_for_mode_rollback() {
+        use std::fs::{self, File, Permissions};
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        use std::{thread, time::Instant};
+
+        let paths = TestPaths::new();
+        let profile = paths.0.join("shared");
+        fs::create_dir(&profile).unwrap();
+        fs::set_permissions(&profile, Permissions::from_mode(0o775)).unwrap();
+        let directory = File::open(&profile).unwrap();
+        assert_eq!(
+            unsafe { libc::flock(directory.as_raw_fd(), libc::LOCK_EX) },
+            0
+        );
+        directory
+            .set_permissions(Permissions::from_mode(0o700))
+            .unwrap();
+        let notes = profile.join("notes.txt");
+        fs::write(&notes, b"keep these notes").unwrap();
+
+        let metadata = directory.metadata().unwrap();
+        let identity = format!(
+            "{:02x}:{:02x}:{}",
+            libc::major(metadata.dev()),
+            libc::minor(metadata.dev()),
+            metadata.ino()
+        );
+        let error = thread::scope(|scope| {
+            let contender = scope.spawn(|| platform::data_dir(Some(profile.clone())));
+            let deadline = Instant::now() + Duration::from_secs(5);
+            // Observe the kernel waiter before restoring permissions.
+            while !fs::read_to_string("/proc/locks")
+                .unwrap()
+                .lines()
+                .any(|line| {
+                    line.contains(" -> FLOCK ")
+                        && line.split_ascii_whitespace().any(|field| field == identity)
+                })
+            {
+                assert!(
+                    !contender.is_finished(),
+                    "profile check skipped the directory lock"
+                );
+                assert!(
+                    Instant::now() < deadline,
+                    "profile check did not wait on the directory lock"
+                );
+                thread::sleep(Duration::from_millis(5));
+            }
+            directory
+                .set_permissions(Permissions::from_mode(0o775))
+                .unwrap();
+            drop(directory);
+            contender.join().unwrap().unwrap_err()
+        });
+
+        assert!(error.contains("Choose an empty directory"), "{error}");
+        assert_eq!(fs::metadata(&profile).unwrap().mode() & 0o7777, 0o775);
+        assert_eq!(fs::read(&notes).unwrap(), b"keep these notes");
+        assert_eq!(fs::read_dir(&profile).unwrap().count(), 1);
+        assert!(!profile.join("kurisu.db").exists());
+        assert!(!profile.join(".kurisu-native-profile").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn marked_profile_is_private_before_initialization() {
+        use std::os::unix::fs::PermissionsExt;
+        let paths = TestPaths::new();
+        let native = platform::data_dir(Some(paths.0.join("isolated"))).unwrap();
+        let lock = native.join(".kurisu-native-init.lock");
+        let mode =
+            |path: &std::path::Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o7777;
+        let parent_mode = mode(&paths.0);
+
+        std::fs::remove_file(&lock).unwrap();
+        std::fs::set_permissions(&native, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(platform::has_native_profile(&native).unwrap());
+        assert_eq!(mode(&native), 0o700);
+        assert!(lock.exists());
+        assert_eq!(mode(&paths.0), parent_mode);
+
+        std::fs::remove_file(&lock).unwrap();
+        std::fs::set_permissions(&native, std::fs::Permissions::from_mode(0o775)).unwrap();
+        for result in [
+            platform::has_native_profile(&native).map(|_| ()),
+            platform::data_dir(Some(native.clone())).map(|_| ()),
+        ] {
+            assert!(result.unwrap_err().contains("writable by other users"));
+        }
+        assert_eq!(mode(&native), 0o775);
+        assert!(!lock.exists());
+        assert_eq!(mode(&paths.0), parent_mode);
     }
 
     #[cfg(unix)]
@@ -1421,7 +1568,7 @@ mod tests {
     fn missing_or_damaged_native_database_does_not_create_empty_profile() {
         let paths = TestPaths::new();
         let native = paths.defaults().native;
-        std::fs::create_dir(&native).unwrap();
+        create_private_test_dir(&native);
         std::fs::write(native.join(".kurisu-native-profile"), b"kurisu-native-v1\n").unwrap();
         let error = prepare_default(paths.defaults()).unwrap_err();
         assert!(error.contains("missing"), "{error}");

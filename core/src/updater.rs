@@ -40,11 +40,21 @@ pub fn init_install_path() -> Result<(), String> {
 }
 
 fn sane_exe_path(exe: PathBuf) -> Result<PathBuf, String> {
-    let name = exe.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    let name = exe
+        .file_name()
+        .map(|n| n.to_string_lossy())
+        .unwrap_or_default();
     if name.ends_with(".kurisu-old") || name.contains(" (deleted)") {
         return Err(format!("refusing to update the install at {name}"));
     }
     Ok(exe)
+}
+
+#[cfg(target_os = "linux")]
+fn backup_exe_path(exe: &Path) -> Option<PathBuf> {
+    let mut name = exe.file_name()?.to_os_string();
+    name.push(".kurisu-old");
+    Some(exe.with_file_name(name))
 }
 
 fn install_exe() -> Option<PathBuf> {
@@ -159,9 +169,16 @@ pub fn platform_asset(rel: &Release) -> Option<&str> {
 }
 
 fn native_asset(rel: &Release) -> Option<&str> {
+    let payload = native_payload(rel)?;
+    rel.assets
+        .contains_key(&format!("{payload}.sha256"))
+        .then_some(payload)
+}
+
+fn native_payload(rel: &Release) -> Option<&str> {
     #[cfg(target_os = "linux")]
     {
-        if std::env::consts::ARCH != "x86_64" {
+        if !LINUX_UPDATE_SUPPORTED {
             return None;
         }
         rel.assets
@@ -170,10 +187,7 @@ fn native_asset(rel: &Release) -> Option<&str> {
     }
     #[cfg(target_os = "windows")]
     {
-        if std::env::consts::ARCH != "x86_64" {
-            return None;
-        }
-        native_windows_installer(rel.assets.keys(), std::env::consts::ARCH)
+        native_windows_installer(rel.assets.keys(), std::env::consts::ARCH, &rel.version)
     }
     #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     {
@@ -181,6 +195,9 @@ fn native_asset(rel: &Release) -> Option<&str> {
         None
     }
 }
+
+#[cfg(target_os = "linux")]
+const LINUX_UPDATE_SUPPORTED: bool = cfg!(all(target_arch = "x86_64", target_env = "gnu"));
 
 pub fn update_info(rel: &Release) -> crate::models::UpdateInfo {
     let can_install = platform_asset(rel).is_some();
@@ -439,6 +456,14 @@ fn pick_latest_release(data: &Value) -> Option<Release> {
     pick_release(data, |rel| native_asset(rel).is_some())
 }
 
+fn valid_release_version(version: &str) -> bool {
+    let parts = version.split('.');
+    (3..=4).contains(&parts.clone().count())
+        && parts.into_iter().all(|part| {
+            part.bytes().all(|byte| byte.is_ascii_digit()) && part.parse::<u16>().is_ok()
+        })
+}
+
 fn pick_release(data: &Value, accepts: impl Fn(&Release) -> bool) -> Option<Release> {
     let arr = data.as_array()?;
     let mut best: Option<Release> = None;
@@ -451,7 +476,7 @@ fn pick_release(data: &Value, accepts: impl Fn(&Release) -> bool) -> Option<Rele
             continue;
         }
         let rel = parse_release(entry);
-        if !accepts(&rel) {
+        if !rel.tag.strip_prefix('v').is_some_and(valid_release_version) || !accepts(&rel) {
             continue;
         }
         let key = version_key(&rel.version);
@@ -511,6 +536,7 @@ pub fn update_applied() -> bool {
 fn native_windows_installer<'a>(
     names: impl Iterator<Item = &'a String>,
     arch: &str,
+    version: &str,
 ) -> Option<&'a str> {
     if arch != "x86_64" {
         return None;
@@ -518,7 +544,9 @@ fn native_windows_installer<'a>(
     let mut hits = names
         .filter(|name| name.starts_with("Kurisu-Native_") && name.ends_with("_x64-install.exe"));
     match (hits.next(), hits.next()) {
-        (Some(name), None) => Some(name.as_str()),
+        (Some(name), None) if *name == format!("Kurisu-Native_{version}_x64-install.exe") => {
+            Some(name.as_str())
+        }
         _ => None,
     }
 }
@@ -724,6 +752,9 @@ pub fn verify_and_open(path: &Path, sidecar_text: &str) -> io::Result<Option<std
 #[cfg(target_os = "linux")]
 pub fn apply_linux_update(new_bin: &mut std::fs::File) -> Result<(), String> {
     use std::os::unix::fs::PermissionsExt;
+    if !LINUX_UPDATE_SUPPORTED {
+        return Err("automatic updates are available only for x86_64 GNU/Linux builds".into());
+    }
     if UPDATE_APPLIED.load(Ordering::SeqCst) {
         return Err("an update was already installed; restart Kurisu to finish it".to_string());
     }
@@ -749,16 +780,12 @@ pub fn apply_linux_update(new_bin: &mut std::fs::File) -> Result<(), String> {
         UPDATE_APPLIED.store(true, Ordering::SeqCst);
         return Err("the installed executable has changed; restart Kurisu before updating".into());
     }
-    let name = exe
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or("cannot locate install dir")?;
+    let backup = backup_exe_path(&exe).ok_or("cannot locate install dir")?;
     let staging = dir.join(format!(
         ".kurisu-new-{}-{}",
         std::process::id(),
         scratch_suffix()
     ));
-    let backup = dir.join(format!("{name}.kurisu-old"));
     let mut created = false;
     let result = (|| {
         let install_error = |error| format!("could not install the update: {error}");
@@ -879,10 +906,8 @@ fn elf_file_matches_arch(file: &mut std::fs::File) -> io::Result<bool> {
 pub fn sweep_update_leftovers(dir: &Path) {
     if let Ok(entries) = std::fs::read_dir(dir) {
         for entry in entries.flatten() {
-            if !entry
-                .file_name()
-                .to_string_lossy()
-                .starts_with(".kurisu-update-")
+            if !entry.file_name().to_str().is_some_and(is_update_download)
+                || !entry.file_type().is_ok_and(|kind| kind.is_file())
             {
                 continue;
             }
@@ -903,6 +928,42 @@ pub fn sweep_update_leftovers(dir: &Path) {
     }
 }
 
+fn is_update_download(name: &str) -> bool {
+    let Some((pid, name)) = name
+        .strip_prefix(".kurisu-update-")
+        .and_then(|name| name.split_once('-'))
+    else {
+        return false;
+    };
+    if !pid
+        .parse::<u32>()
+        .is_ok_and(|value| value > 0 && value.to_string() == pid)
+    {
+        return false;
+    }
+    let asset = if let Some((asset, sequence)) = name.rsplit_once(".part-") {
+        if !sequence
+            .parse::<u64>()
+            .is_ok_and(|value| value.to_string() == sequence)
+        {
+            return false;
+        }
+        asset
+    } else {
+        name
+    };
+    if asset == "kurisu-native" {
+        return true;
+    }
+    let Some(version) = asset
+        .strip_prefix("Kurisu-Native_")
+        .and_then(|asset| asset.strip_suffix("_x64-install.exe"))
+    else {
+        return false;
+    };
+    valid_release_version(version)
+}
+
 pub fn sweep_install_leftovers(exe_dir: &Path) {
     #[cfg(target_os = "linux")]
     let Ok(_installation) = lock_install_dir(exe_dir) else {
@@ -911,8 +972,20 @@ pub fn sweep_install_leftovers(exe_dir: &Path) {
     if let Ok(entries) = std::fs::read_dir(exe_dir) {
         for entry in entries.flatten() {
             let name = entry.file_name();
-            let name = name.to_string_lossy();
-            if name.starts_with(".kurisu-new-") {
+            if name
+                .to_str()
+                .and_then(|name| name.strip_prefix(".kurisu-new-"))
+                .and_then(|suffix| suffix.split_once('-'))
+                .is_some_and(|(pid, sequence)| {
+                    pid.parse::<u32>().is_ok()
+                        && sequence.parse::<u64>().is_ok()
+                        && pid.bytes().all(|byte| byte.is_ascii_digit())
+                        && sequence.bytes().all(|byte| byte.is_ascii_digit())
+                        && !pid.starts_with('0')
+                        && (sequence == "0" || !sequence.starts_with('0'))
+                })
+                && entry.file_type().is_ok_and(|kind| kind.is_file())
+            {
                 let _ = std::fs::remove_file(entry.path());
             }
         }
@@ -933,10 +1006,9 @@ fn same_linux_file(left: &std::fs::Metadata, right: &std::fs::Metadata) -> bool 
 fn sweep_install_backup(exe: &Path) -> io::Result<()> {
     use std::io::Read;
 
-    let Some(name) = exe.file_name().and_then(|name| name.to_str()) else {
+    let Some(backup) = backup_exe_path(exe) else {
         return Ok(());
     };
-    let backup = exe.with_file_name(format!("{name}.kurisu-old"));
     let saved = std::fs::symlink_metadata(&backup)?;
     let installed = std::fs::symlink_metadata(exe)?;
     let running = std::fs::metadata("/proc/self/exe")?;
@@ -993,6 +1065,21 @@ fn lock_install_dir(dir: &Path) -> io::Result<std::fs::File> {
         std::fs::TryLockError::Error(error) => error,
     })?;
     Ok(lock)
+}
+
+#[cfg(test)]
+fn fixture_platform_assets(version: &str) -> HashMap<String, String> {
+    [
+        "kurisu-native".into(),
+        format!("Kurisu-Native_{version}_x64-install.exe"),
+    ]
+    .into_iter()
+    .flat_map(|name| [format!("{name}.sha256"), name])
+    .map(|name| {
+        let url = format!("https://example.invalid/{name}");
+        (name, url)
+    })
+    .collect()
 }
 
 #[cfg(test)]
@@ -1066,36 +1153,107 @@ mod tests {
     #[cfg(all(feature = "test-support", any(windows, target_os = "linux")))]
     #[tokio::test]
     async fn fixture_release_requests_bypass_proxy_and_refuse_redirects() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
         const CHILD: &str = "KURISU_TEST_RELEASE_FIXTURE_MODE";
         if let Ok(mode) = std::env::var(CHILD) {
-            let result = fetch_latest_release().await;
+            let result = fetch_release_listing().await;
             if mode == "ok" {
-                assert_eq!(result.unwrap().tag, "v9999.0.0");
+                assert_eq!(result.unwrap()[0]["tag_name"], "v9999.0.0");
             } else {
-                assert!(result.is_err());
+                let error = result.unwrap_err();
+                assert_eq!(error, "HTTP 302 Found", "{mode}");
             }
             return;
         }
         let target = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target.local_addr().unwrap();
         let body = r#"[{"tag_name":"v9999.0.0","draft":false,"prerelease":false,"assets":[]}]"#;
-        for (mode, response) in [
-            ("ok", format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())),
-            ("redirect", format!("HTTP/1.1 302 Found\r\nLocation: http://{}/unexpected\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", target.local_addr().unwrap())),
+        let ok_response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        for mode in [
+            "ok",
+            "same-origin-relative",
+            "same-origin-absolute",
+            "cross-origin",
         ] {
-            let (url, server) = serve_download(response.into_bytes()).await;
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let primary_response = match mode {
+                "ok" => ok_response.clone(),
+                "same-origin-relative" => {
+                    "HTTP/1.1 302 Found\r\nLocation: /unexpected\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_string()
+                }
+                "same-origin-absolute" => format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://{address}/unexpected\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                ),
+                "cross-origin" => format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://{target_addr}/unexpected\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                ),
+                _ => unreachable!(),
+            };
+            let fallback_response = ok_response.clone();
+            let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
+            let server = tokio::spawn(async move {
+                let mut paths = Vec::new();
+                loop {
+                    let accepted = tokio::select! {
+                        _ = &mut stop_rx => break,
+                        conn = listener.accept() => conn,
+                    };
+                    let (mut socket, _) = accepted.unwrap();
+                    let mut request = Vec::new();
+                    while !request.ends_with(b"\r\n\r\n") {
+                        request.push(socket.read_u8().await.unwrap());
+                    }
+                    let line = String::from_utf8_lossy(&request);
+                    let path = line
+                        .lines()
+                        .next()
+                        .and_then(|first| first.split_whitespace().nth(1))
+                        .unwrap_or("")
+                        .to_string();
+                    let reply = if path == "/update" {
+                        primary_response.as_bytes()
+                    } else {
+                        fallback_response.as_bytes()
+                    };
+                    paths.push(path);
+                    let _ = socket.write_all(reply).await;
+                }
+                paths
+            });
+            let url = format!("http://{address}/update");
             let output = tokio::task::spawn_blocking(move || {
                 std::process::Command::new(std::env::current_exe().unwrap())
-                    .args(["--exact", "updater::tests::fixture_release_requests_bypass_proxy_and_refuse_redirects", "--nocapture"])
+                    .args([
+                        "--exact",
+                        "updater::tests::fixture_release_requests_bypass_proxy_and_refuse_redirects",
+                        "--nocapture",
+                    ])
                     .env(CHILD, mode)
                     .env("KURISU_FIXTURE_RELEASES", url)
-                    .env("HTTP_PROXY", "http://127.0.0.1:1")
-                    .env("ALL_PROXY", "http://127.0.0.1:1")
-                    .env("NO_PROXY", "")
+                    .env_remove("REQUEST_METHOD")
+                    .env("HTTP_PROXY", format!("http://{target_addr}"))
+                    .env("ALL_PROXY", format!("http://{target_addr}"))
+                    .env("NO_PROXY", "unused.invalid")
                     .output()
                     .unwrap()
-            }).await.unwrap();
-            assert!(output.status.success(), "{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
-            server.await.unwrap();
+            })
+            .await
+            .unwrap();
+            let _ = stop_tx.send(());
+            let paths = server.await.unwrap();
+            assert!(
+                output.status.success(),
+                "{mode}: {}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(paths, vec!["/update"], "{mode}");
         }
         assert!(
             tokio::time::timeout(Duration::from_millis(50), target.accept())
@@ -1104,7 +1262,23 @@ mod tests {
         );
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+    fn output_copied_test_exe(
+        command: &mut std::process::Command,
+    ) -> io::Result<std::process::Output> {
+        // Concurrent test forks can briefly hold a copied binary's write fd before exec.
+        for _ in 0..20 {
+            match command.output() {
+                Err(error) if error.kind() == io::ErrorKind::ExecutableFileBusy => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                result => return result,
+            }
+        }
+        command.output()
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
     #[test]
     fn linux_update_staging_collisions_preserve_existing_paths() {
         use std::io::Read;
@@ -1122,13 +1296,13 @@ mod tests {
             let child = dir.join(child_name);
             std::fs::copy(&exe, &child).unwrap();
             // Never replace Cargo's test executable or share updater globals.
-            let result = std::process::Command::new(&child)
-                .args([
-                    "--exact",
-                    "updater::tests::linux_update_staging_collisions_preserve_existing_paths",
-                    "--nocapture",
-                ])
-                .output();
+            let mut command = std::process::Command::new(&child);
+            command.args([
+                "--exact",
+                "updater::tests::linux_update_staging_collisions_preserve_existing_paths",
+                "--nocapture",
+            ]);
+            let result = output_copied_test_exe(&mut command);
             std::fs::remove_dir_all(&dir).unwrap();
             let result = result.unwrap();
             assert!(
@@ -1887,7 +2061,7 @@ mod tests {
         let attempts = Arc::new(AtomicUsize::new(0));
         let revision = Arc::new(AtomicUsize::new(0));
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let task = tokio::spawn(poll_releases(
+        let task = tokio::spawn(poll_releases_with(
             {
                 let enabled = enabled.clone();
                 move || enabled.load(Ordering::SeqCst)
@@ -1902,25 +2076,17 @@ mod tests {
                         if attempt == 0 {
                             return Err("offline".into());
                         }
-                        let mut assets = HashMap::new();
-                        assets.insert(
-                            "kurisu-native".into(),
-                            "https://example.invalid/linux".into(),
-                        );
-                        assets.insert(
-                            format!("Kurisu-Native_{version}_x64-install.exe"),
-                            "https://example.invalid/windows".into(),
-                        );
                         Ok(Release {
                             tag: format!("v{version}"),
                             version,
                             body: "Release notes".into(),
-                            assets,
                             ..Release::default()
                         })
                     }
                 }
             },
+            Release::clone,
+            |release| is_newer(&release.version, current_version()),
             move |payload| tx.send(payload).unwrap(),
         ));
         tokio::task::yield_now().await;
@@ -1932,8 +2098,6 @@ mod tests {
         let notice = rx.try_recv().expect("retry should announce the release");
         assert_eq!(notice.version, "9999.0.0");
         assert_eq!(notice.body, "Release notes");
-        assert!(notice.available);
-        assert!(notice.can_install);
 
         tokio::time::advance(UPDATE_CHECK_INTERVAL).await;
         tokio::task::yield_now().await;
@@ -1964,44 +2128,54 @@ mod tests {
         use std::sync::Arc;
 
         let enabled = Arc::new(AtomicBool::new(true));
+        let started = Arc::new(tokio::sync::Notify::new());
         let response = Arc::new(tokio::sync::Notify::new());
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let task = tokio::spawn(poll_releases(
+        let task = tokio::spawn(poll_releases_with(
             {
                 let enabled = enabled.clone();
                 move || enabled.load(Ordering::SeqCst)
             },
             {
+                let started = started.clone();
                 let response = response.clone();
                 move || {
+                    started.notify_one();
                     let response = response.clone();
                     async move {
                         response.notified().await;
-                        let mut assets = HashMap::new();
-                        assets.insert(
-                            "kurisu-native".into(),
-                            "https://example.invalid/linux".into(),
-                        );
-                        assets.insert(
-                            "Kurisu-Native_9999.0.0_x64-install.exe".into(),
-                            "https://example.invalid/windows".into(),
-                        );
                         Ok(Release {
                             tag: "v9999.0.0".into(),
                             version: "9999.0.0".into(),
-                            assets,
                             ..Release::default()
                         })
                     }
                 }
             },
+            Release::clone,
+            |release| is_newer(&release.version, current_version()),
             move |payload| tx.send(payload).unwrap(),
         ));
-        tokio::task::yield_now().await;
+        tokio::time::timeout(std::time::Duration::from_secs(1), started.notified())
+            .await
+            .expect("enabled checks should start a fetch");
         enabled.store(false, Ordering::SeqCst);
         response.notify_one();
         tokio::task::yield_now().await;
         assert!(rx.try_recv().is_err());
+
+        enabled.store(true, Ordering::SeqCst);
+        tokio::time::advance(UPDATE_CHECK_INTERVAL).await;
+        tokio::time::timeout(std::time::Duration::from_secs(1), started.notified())
+            .await
+            .expect("reenabled checks should start another fetch");
+        assert!(rx.try_recv().is_err());
+        response.notify_one();
+        tokio::task::yield_now().await;
+        let notice = rx
+            .try_recv()
+            .expect("enabled checks should announce the release");
+        assert_eq!(notice.version, "9999.0.0");
         task.abort();
         assert!(task.await.unwrap_err().is_cancelled());
     }
@@ -2032,29 +2206,72 @@ mod tests {
         assert!(pick_release(&serde_json::json!([]), |_| true).is_none());
     }
 
+    #[cfg(any(windows, target_os = "linux"))]
     #[test]
-    fn platform_asset_picks_this_platforms_asset() {
-        let mut rel = Release::default();
-        rel.assets.insert(
-            "Kurisu-Native_1.0.0_x64-install.exe.sha256".into(),
-            "u2".into(),
-        );
-        rel.assets.insert("kurisu-native.exe".into(), "u3".into());
-        rel.assets
-            .insert("kurisu-native.sha256".into(), "u4".into());
-        assert_eq!(platform_asset(&rel), None);
-        rel.assets
-            .insert("Kurisu-Native_1.0.0_x64-install.exe".into(), "u1".into());
-        rel.assets.insert("kurisu-native".into(), "u5".into());
-        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        assert_eq!(platform_asset(&rel), Some("kurisu-native"));
-        #[cfg(all(target_os = "linux", not(target_arch = "x86_64")))]
-        assert_eq!(platform_asset(&rel), None);
-        #[cfg(target_os = "windows")]
-        assert_eq!(
-            platform_asset(&rel),
-            Some("Kurisu-Native_1.0.0_x64-install.exe")
-        );
+    fn profile_sweep_only_removes_stale_generated_downloads() {
+        let dir = TempDir::new("kurisu-profile-sweep");
+        let stale = std::fs::FileTimes::new()
+            .set_modified(std::time::SystemTime::now() - Duration::from_secs(7200));
+        let removed = [
+            ".kurisu-update-42-kurisu-native",
+            ".kurisu-update-42-kurisu-native.part-0",
+            ".kurisu-update-42-Kurisu-Native_1.1.15_x64-install.exe",
+            ".kurisu-update-42-Kurisu-Native_1.1.15_x64-install.exe.part-5",
+        ];
+        let retained = [
+            FAILED_MARKER,
+            ".kurisu-update-manual-notes",
+            ".kurisu-update-42-manual-notes",
+            ".kurisu-update-042-kurisu-native",
+            ".kurisu-update-42-kurisu-native.part-notes",
+            ".kurisu-update-42-Kurisu-Native_manual_x64-install.exe",
+        ];
+        for name in removed.into_iter().chain(retained) {
+            std::fs::File::create(dir.0.join(name))
+                .unwrap()
+                .set_times(stale)
+                .unwrap();
+        }
+        let fresh = dir.0.join(".kurisu-update-43-kurisu-native");
+        std::fs::write(&fresh, b"active download").unwrap();
+        sweep_update_leftovers(&dir.0);
+        assert!(removed.iter().all(|name| !dir.0.join(name).exists()));
+        assert!(retained.iter().all(|name| dir.0.join(name).is_file()));
+        assert!(fresh.is_file());
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    #[test]
+    fn install_sweep_only_removes_generated_staging_names() {
+        let dir = TempDir::new("kurisu-install-sweep");
+        let retained = [
+            ".kurisu-new-manual-notes",
+            ".kurisu-new-12",
+            ".kurisu-new-12-",
+            ".kurisu-new-12-1.bak",
+            ".kurisu-new-12-1-2",
+            ".kurisu-new-+12-1",
+            ".kurisu-new-012-1",
+            ".kurisu-new-12-01",
+        ];
+        for name in retained
+            .into_iter()
+            .chain([".kurisu-new-12-0", ".kurisu-new-12-9"])
+        {
+            std::fs::write(dir.0.join(name), name).unwrap();
+        }
+        #[cfg(unix)]
+        let link = dir.0.join(".kurisu-new-12-2");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("unrelated", &link).unwrap();
+        sweep_install_leftovers(&dir.0);
+        assert!(!dir.0.join(".kurisu-new-12-0").exists());
+        assert!(!dir.0.join(".kurisu-new-12-9").exists());
+        #[cfg(unix)]
+        assert_eq!(std::fs::read_link(link).unwrap(), Path::new("unrelated"));
+        for name in retained {
+            assert_eq!(std::fs::read_to_string(dir.0.join(name)).unwrap(), name);
+        }
     }
 
     #[test]
@@ -2062,6 +2279,99 @@ mod tests {
         assert!(sane_exe_path(PathBuf::from("/usr/bin/kurisu")).is_ok());
         assert!(sane_exe_path(PathBuf::from("/usr/bin/kurisu.kurisu-old")).is_err());
         assert!(sane_exe_path(PathBuf::from("/usr/bin/kurisu (deleted)")).is_err());
+        #[cfg(unix)]
+        {
+            use std::ffi::OsStr;
+            use std::os::unix::ffi::OsStrExt;
+            assert!(
+                sane_exe_path(PathBuf::from(OsStr::from_bytes(b"/usr/bin/kurisu\xff"))).is_ok()
+            );
+            assert!(sane_exe_path(PathBuf::from(OsStr::from_bytes(
+                b"/usr/bin/kurisu\xff.kurisu-old"
+            )))
+            .is_err());
+            assert!(sane_exe_path(PathBuf::from(OsStr::from_bytes(
+                b"/usr/bin/kurisu\xff (deleted)"
+            )))
+            .is_err());
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+    #[test]
+    fn non_utf8_linux_executable_updates_and_sweeps_backup() {
+        use std::ffi::OsStr;
+        use std::io::{Read, Write};
+        use std::os::unix::ffi::OsStrExt;
+
+        const PHASE: &str = "KURISU_TEST_NON_UTF8_UPDATE";
+        if let Ok(phase) = std::env::var(PHASE) {
+            init_install_path().unwrap();
+            let exe = std::env::current_exe().unwrap();
+            let dir = exe.parent().unwrap();
+            let mut backup_name = exe.file_name().unwrap().to_os_string();
+            backup_name.push(".kurisu-old");
+            let backup = dir.join(backup_name);
+            if phase == "apply" {
+                let mut header = [0; 20];
+                std::fs::File::open(&exe)
+                    .unwrap()
+                    .read_exact(&mut header)
+                    .unwrap();
+                let mut replacement = header.to_vec();
+                replacement.extend_from_slice(b"kurisu non-utf8 update payload");
+                let payload = dir.join("payload");
+                std::fs::write(&payload, &replacement).unwrap();
+                apply_linux_update(&mut std::fs::File::open(&payload).unwrap()).unwrap();
+                assert_eq!(std::fs::read(&exe).unwrap(), replacement);
+                assert!(backup.is_file());
+            } else {
+                sweep_install_dir();
+                assert!(!backup.exists(), "backup was not swept for non-UTF-8 exe");
+            }
+            return;
+        }
+
+        let dir = TempDir::new("kurisu-nonutf8-update");
+        let sub = dir.0.join(OsStr::from_bytes(b"dir-\xfe"));
+        std::fs::create_dir(&sub).unwrap();
+        let child = sub.join(OsStr::from_bytes(b"kurisu-\xff-update"));
+        let backup = sub.join(OsStr::from_bytes(b"kurisu-\xff-update.kurisu-old"));
+        let current = std::env::current_exe().unwrap();
+        std::fs::copy(&current, &child).unwrap();
+        let run = |phase: &str| {
+            use std::os::unix::process::CommandExt;
+            let mut command = std::process::Command::new(&child);
+            command
+                .arg0("kurisu-nonutf8-test")
+                .args([
+                    "--exact",
+                    "updater::tests::non_utf8_linux_executable_updates_and_sweeps_backup",
+                    "--nocapture",
+                ])
+                .env(PHASE, phase);
+            let output = output_copied_test_exe(&mut command).unwrap();
+            assert!(
+                output.status.success(),
+                "{phase}: {}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        run("apply");
+        assert!(backup.is_file());
+        // Install a runnable binary whose bytes differ from the saved backup so sweep removes it.
+        let replacement = sub.join("replacement");
+        std::fs::copy(&current, &replacement).unwrap();
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&replacement)
+            .unwrap()
+            .write_all(b"updated")
+            .unwrap();
+        std::fs::rename(&replacement, &child).unwrap();
+        run("sweep");
+        assert!(!backup.exists());
     }
 
     #[cfg(any(windows, target_os = "linux"))]
@@ -2158,61 +2468,101 @@ mod native_selector_tests {
             "Kurisu-Native_1.1.0_x64-install.exe.sha256".to_string(),
         ];
         assert_eq!(
-            native_windows_installer(names.iter(), "x86_64"),
+            native_windows_installer(names.iter(), "x86_64", "1.1.0"),
             Some(names[1].as_str())
         );
-        assert_eq!(native_windows_installer(names.iter(), "aarch64"), None);
         assert_eq!(
-            native_windows_installer([&names[0]].into_iter(), "x86_64"),
+            native_windows_installer(names.iter(), "aarch64", "1.1.0"),
+            None
+        );
+        assert_eq!(
+            native_windows_installer(names.iter(), "x86_64", "1.2.0"),
+            None
+        );
+        assert_eq!(
+            native_windows_installer([&names[0]].into_iter(), "x86_64", "1.1.0"),
             None
         );
         let mut names = names.to_vec();
         names.push("Kurisu-Native_1.1.1_x64-install.exe".into());
-        assert_eq!(native_windows_installer(names.iter(), "x86_64"), None);
+        assert_eq!(
+            native_windows_installer(names.iter(), "x86_64", "1.1.0"),
+            None
+        );
     }
 
     #[test]
     fn native_release_selection_ignores_incomplete_and_unpublished_versions() {
+        let release = |tag: &str, draft, complete| {
+            let assets: Vec<_> = fixture_platform_assets(tag.trim_start_matches('v'))
+                .into_iter()
+                .filter(|(name, _)| complete || !name.ends_with(".sha256"))
+                .map(|(name, url)| serde_json::json!({"name": name, "browser_download_url": url}))
+                .collect();
+            serde_json::json!({"tag_name": tag, "draft": draft, "assets": assets})
+        };
+        let incomplete = release("v9.0.0", false, false);
+        let info = update_info(&parse_release(&incomplete));
+        assert!(!info.can_install && !info.available);
+        assert!(pick_latest_release(&serde_json::json!([incomplete])).is_none());
+
         let listing = serde_json::json!([
-            {"tag_name": "v9.0.0", "assets": [{"name": "kurisu", "browser_download_url": "other"}]},
-            {"tag_name": "v8.0.0", "draft": true, "assets": [
-                {"name": "kurisu-native", "browser_download_url": "draft"},
-                {"name": "Kurisu-Native_8.0.0_x64-install.exe", "browser_download_url": "draft"}
-            ]},
-            {"tag_name": "v1.1.0", "assets": [
-                {"name": "kurisu-native", "browser_download_url": "native"},
-                {"name": "Kurisu-Native_1.1.0_x64-install.exe", "browser_download_url": "native"}
-            ]}
+            incomplete,
+            release("v7.0.0-rc1", false, true),
+            release("v65536.0.0", false, true),
+            release("8.0.0", false, true),
+            release("v8.0.0", true, true),
+            release("v1.1.0", false, true),
         ]);
-        let release = pick_latest_release(&listing).unwrap();
-        assert_eq!(release.version, "1.1.0");
+        let supported = cfg!(any(
+            all(
+                target_os = "linux",
+                target_arch = "x86_64",
+                target_env = "gnu"
+            ),
+            all(windows, target_arch = "x86_64")
+        ));
+        let release = pick_latest_release(&listing);
+        assert_eq!(
+            release.as_ref().map(|release| release.version.as_str()),
+            supported.then_some("1.1.0")
+        );
     }
 
     #[test]
     fn platform_asset_ignores_non_native_artifacts() {
-        let mut release = Release::default();
-        release.assets.insert("kurisu".into(), "other-linux".into());
-        release
-            .assets
-            .insert("Kurisu_1.0.0_x64-setup.exe".into(), "other-windows".into());
-        assert!(platform_asset(&release).is_none());
-        #[cfg(target_os = "linux")]
-        {
-            release
-                .assets
-                .insert("kurisu-native".into(), "native-linux".into());
-            assert_eq!(platform_asset(&release), Some("kurisu-native"));
+        let mut release = Release {
+            version: "1.0.0".into(),
+            ..Release::default()
+        };
+        for name in [
+            "kurisu",
+            "Kurisu_1.0.0_x64-setup.exe",
+            "kurisu-native.exe",
+            "kurisu-native.sha256",
+            "Kurisu-Native_1.0.0_x64-install.exe.sha256",
+        ] {
+            release.assets.insert(name.into(), "unrelated".into());
         }
-        #[cfg(target_os = "windows")]
+        assert!(platform_asset(&release).is_none());
+
+        for name in ["kurisu-native", "Kurisu-Native_1.0.0_x64-install.exe"] {
+            release.assets.insert(name.into(), "native".into());
+        }
+        let expected = if cfg!(all(
+            target_os = "linux",
+            target_arch = "x86_64",
+            target_env = "gnu"
+        )) {
+            Some("kurisu-native")
+        } else if cfg!(all(windows, target_arch = "x86_64")) {
+            Some("Kurisu-Native_1.0.0_x64-install.exe")
+        } else {
+            None
+        };
+        assert_eq!(platform_asset(&release), expected);
+        #[cfg(windows)]
         {
-            release.assets.insert(
-                "Kurisu-Native_1.0.0_x64-install.exe".into(),
-                "native-windows".into(),
-            );
-            assert_eq!(
-                platform_asset(&release),
-                Some("Kurisu-Native_1.0.0_x64-install.exe")
-            );
             release.assets.insert(
                 "Kurisu-Native_1.0.1_x64-install.exe".into(),
                 "other-native".into(),
@@ -2223,19 +2573,12 @@ mod native_selector_tests {
 
     #[tokio::test(start_paused = true)]
     async fn watcher_does_not_announce_same_version_release() {
-        let mut release = Release {
+        let release = Release {
             tag: format!("v{}", current_version()),
             version: current_version().to_string(),
+            assets: fixture_platform_assets(current_version()),
             ..Release::default()
         };
-        release.assets.insert(
-            "kurisu-native".into(),
-            "https://example.invalid/native".into(),
-        );
-        release.assets.insert(
-            format!("Kurisu-Native_{}_x64-install.exe", current_version()),
-            "https://example.invalid/native-win".into(),
-        );
 
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let task = tokio::spawn(poll_releases(

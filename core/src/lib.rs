@@ -28,6 +28,274 @@ pub use models::*;
 pub use playback::{NowPlaying, TrackingPrompt};
 pub use sync_queue::{PendingChange, WatchHistoryItem};
 
+#[cfg(unix)]
+pub fn secure_profile_dir(path: &Path, allow_empty_shared: bool) -> Result<(), String> {
+    secure_profile_dir_with_hook(path, allow_empty_shared, can_restore_profile_mode, || {})
+}
+
+#[cfg(unix)]
+fn secure_profile_dir_with_hook(
+    path: &Path,
+    allow_empty_shared: bool,
+    can_restore_mode: impl FnOnce(u32, u32) -> bool,
+    after_tighten: impl FnOnce(),
+) -> Result<(), String> {
+    use std::fs::{File, Permissions};
+    use std::io;
+    #[cfg(not(any(target_os = "solaris", target_os = "vxworks")))]
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+
+    let directory = File::options()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(path)
+        .map_err(|error| {
+            format!(
+                "Could not open profile directory {}: {error}",
+                path.display()
+            )
+        })?;
+    #[cfg(not(any(target_os = "solaris", target_os = "vxworks")))]
+    let lock = || {
+        if unsafe { libc::flock(directory.as_raw_fd(), libc::LOCK_EX) } == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    };
+    #[cfg(any(target_os = "solaris", target_os = "vxworks"))]
+    let lock = || directory.lock();
+    loop {
+        match lock() {
+            Ok(()) => break,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => {
+                return Err(format!(
+                    "Could not lock profile directory {}: {error}",
+                    path.display()
+                ));
+            }
+        }
+    }
+    let metadata = directory.metadata().map_err(|error| error.to_string())?;
+    let euid = unsafe { libc::geteuid() };
+    if i64::from(metadata.uid()) != i64::from(euid) {
+        return Err(format!(
+            "The profile directory must be owned by the current user: {}",
+            path.display()
+        ));
+    }
+    let mode = metadata.mode() & 0o7777;
+    let shared = mode & 0o022 != 0;
+    let check_identity = || -> Result<(), String> {
+        let current = std::fs::symlink_metadata(path).map_err(|error| error.to_string())?;
+        if (current.dev(), current.ino()) != (metadata.dev(), metadata.ino()) {
+            return Err(format!("The profile directory changed: {}", path.display()));
+        }
+        Ok(())
+    };
+    let empty = || -> Result<bool, String> {
+        check_identity()?;
+        let result = profile_dir_is_empty(&directory);
+        check_identity()?;
+        result.map_err(|error| error.to_string())
+    };
+    let shared_error = || {
+        format!(
+            "The profile directory must not be writable by other users: {}",
+            path.display()
+        )
+    };
+    if shared && !(allow_empty_shared && can_restore_mode(mode, metadata.gid()) && empty()?) {
+        return Err(shared_error());
+    }
+    if mode == 0o700 {
+        return Ok(());
+    }
+    directory
+        .set_permissions(Permissions::from_mode(0o700))
+        .map_err(|error| {
+            format!(
+                "Could not secure profile directory {}: {error}",
+                path.display()
+            )
+        })?;
+    if !shared {
+        return Ok(());
+    }
+    after_tighten();
+    let error = match empty() {
+        Ok(true) => return Ok(()),
+        Ok(false) => shared_error(),
+        Err(error) => error,
+    };
+    directory
+        .set_permissions(Permissions::from_mode(mode))
+        .and_then(|()| verify_restored_profile_mode(&directory, mode))
+        .map_err(|restore_error| {
+            format!(
+                "{error}. Could not restore permissions on profile directory {}: {restore_error}",
+                path.display()
+            )
+        })?;
+    Err(error)
+}
+
+#[cfg(unix)]
+fn can_restore_special_bits<G: TryFrom<u32> + PartialEq>(
+    mode: u32,
+    egid: G,
+    supplementary_groups: &[G],
+    dir_gid: u32,
+) -> bool {
+    if mode & 0o4000 != 0 {
+        return false;
+    }
+    mode & 0o2000 == 0
+        || G::try_from(dir_gid).is_ok_and(|gid| gid == egid || supplementary_groups.contains(&gid))
+}
+
+#[cfg(unix)]
+fn can_restore_profile_mode(mode: u32, dir_gid: u32) -> bool {
+    if mode & 0o2000 == 0 {
+        return can_restore_special_bits::<libc::gid_t>(mode, 0, &[], dir_gid);
+    }
+    let egid = unsafe { libc::getegid() };
+    supplementary_groups()
+        .is_ok_and(|groups| can_restore_special_bits(mode, egid, &groups, dir_gid))
+}
+
+#[cfg(unix)]
+fn supplementary_groups() -> std::io::Result<Vec<libc::gid_t>> {
+    use std::io;
+
+    loop {
+        let size = unsafe { libc::getgroups(0, std::ptr::null_mut()) };
+        if size < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let capacity = size.max(1);
+        let mut groups = vec![0; capacity as usize];
+        let count = unsafe { libc::getgroups(capacity, groups.as_mut_ptr()) };
+        if count >= 0 {
+            groups.truncate(count as usize);
+            return Ok(groups);
+        }
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() != Some(libc::EINVAL) {
+            return Err(error);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn verify_restored_profile_mode(directory: &std::fs::File, mode: u32) -> std::io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+
+    let restored = directory.metadata()?.mode() & 0o7777;
+    if restored == mode {
+        return Ok(());
+    }
+    Err(std::io::Error::other(format!(
+        "expected mode {mode:04o}, found {restored:04o}"
+    )))
+}
+
+#[cfg(unix)]
+fn profile_dir_is_empty(directory: &std::fs::File) -> std::io::Result<bool> {
+    use std::ffi::CStr;
+    use std::io;
+    use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
+    use std::ptr::NonNull;
+
+    struct DirStream(NonNull<libc::DIR>);
+
+    impl Drop for DirStream {
+        fn drop(&mut self) {
+            unsafe { libc::closedir(self.0.as_ptr()) };
+        }
+    }
+
+    // Each check needs a fresh directory offset.
+    let fd = unsafe {
+        libc::openat(
+            directory.as_raw_fd(),
+            c".".as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if fd == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    let Some(stream) = NonNull::new(unsafe { libc::fdopendir(fd.as_raw_fd()) }) else {
+        return Err(io::Error::last_os_error());
+    };
+    let _ = fd.into_raw_fd();
+    let stream = DirStream(stream);
+
+    loop {
+        clear_errno();
+        let entry = unsafe { libc::readdir(stream.0.as_ptr()) };
+        if entry.is_null() {
+            let error = io::Error::last_os_error();
+            return if error.raw_os_error() == Some(0) {
+                Ok(true)
+            } else {
+                Err(error)
+            };
+        }
+        let name = unsafe { CStr::from_ptr((&raw const (*entry).d_name).cast()) };
+        if !matches!(name.to_bytes(), b"." | b"..") {
+            return Ok(false);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn clear_errno() {
+    #[cfg(target_os = "aix")]
+    use libc::_Errno as errno;
+    #[cfg(any(target_os = "illumos", target_os = "solaris"))]
+    use libc::___errno as errno;
+    #[cfg(any(
+        target_os = "android",
+        target_os = "cygwin",
+        target_os = "espidf",
+        target_os = "netbsd",
+        target_os = "nuttx",
+        target_os = "openbsd",
+        target_env = "newlib"
+    ))]
+    use libc::__errno as errno;
+    #[cfg(any(
+        target_os = "dragonfly",
+        target_os = "emscripten",
+        target_os = "fuchsia",
+        target_os = "hurd",
+        target_os = "l4re",
+        target_os = "linux",
+        target_os = "redox"
+    ))]
+    use libc::__errno_location as errno;
+    #[cfg(any(target_vendor = "apple", target_os = "freebsd"))]
+    use libc::__error as errno;
+    #[cfg(target_os = "nto")]
+    use libc::__get_errno_ptr as errno;
+    #[cfg(target_os = "haiku")]
+    use libc::_errnop as errno;
+
+    #[cfg(not(target_os = "vxworks"))]
+    unsafe {
+        *errno() = 0;
+    }
+    #[cfg(target_os = "vxworks")]
+    unsafe {
+        libc::errnoSet(0);
+    }
+}
+
 pub trait Platform: Send + Sync {
     fn open_url(&self, url: &str) -> Result<(), String>;
     fn open_path(&self, path: &Path) -> Result<(), String>;
@@ -86,13 +354,18 @@ impl Core {
         runtime: tokio::runtime::Handle,
         platform: Arc<dyn Platform>,
     ) -> Result<Self, String> {
-        std::fs::create_dir_all(&data_dir).map_err(|e| e.to_string())?;
+        let mut builder = std::fs::DirBuilder::new();
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&data_dir, std::fs::Permissions::from_mode(0o700))
-                .map_err(|e| e.to_string())?;
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
         }
+        builder
+            .recursive(true)
+            .create(&data_dir)
+            .map_err(|e| e.to_string())?;
+        #[cfg(unix)]
+        secure_profile_dir(&data_dir, true)?;
         let db = db::Db::open(&data_dir.join("kurisu.db")).map_err(|e| e.to_string())?;
         Ok(Self::from_db(db, data_dir, runtime, platform))
     }
@@ -757,10 +1030,10 @@ impl Core {
     }
     pub async fn resolve_pending_change(
         &self,
-        media_id: i64,
         keep_local: bool,
+        displayed: &PendingChange,
     ) -> Result<(), String> {
-        sync_queue::resolve_pending_change(media_id, keep_local, &self.state).await
+        sync_queue::resolve_displayed_pending_change(keep_local, displayed, &self.state).await
     }
     pub fn pending_update_failed(&self) -> Option<String> {
         self.failed_update.lock().clone()
@@ -790,7 +1063,7 @@ mod core_tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    struct TestPlatform;
+    pub(super) struct TestPlatform;
     impl Platform for TestPlatform {
         fn open_url(&self, _: &str) -> Result<(), String> {
             Ok(())
@@ -801,6 +1074,255 @@ mod core_tests {
         fn reveal_path(&self, _: &Path) -> Result<(), String> {
             Ok(())
         }
+    }
+
+    #[cfg(unix)]
+    fn group_writable_profile(mode: u32) -> (commands::TestDirectory, PathBuf) {
+        use std::fs::{self, Permissions};
+        use std::os::unix::fs::{chown, PermissionsExt};
+
+        let parent = commands::TestDirectory::new();
+        let path = parent.0.join("profile");
+        fs::create_dir(&path).unwrap();
+        if mode & 0o2000 != 0 {
+            let egid = i64::from(unsafe { libc::getegid() });
+            chown(&path, None, Some(egid.try_into().unwrap())).unwrap();
+        }
+        fs::set_permissions(&path, Permissions::from_mode(mode)).unwrap();
+        (parent, path)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn open_makes_an_empty_group_writable_profile_private() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (_parent, path) = group_writable_profile(0o775);
+        let _core = Core::open(
+            path.clone(),
+            tokio::runtime::Handle::current(),
+            Arc::new(TestPlatform),
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o7777,
+            0o700
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn open_rejects_a_nonempty_group_writable_profile() {
+        let (_parent, path) = group_writable_profile(0o775);
+        let existing = path.join("existing");
+        std::fs::write(&existing, b"fixture").unwrap();
+        let result = Core::open(
+            path.clone(),
+            tokio::runtime::Handle::current(),
+            Arc::new(TestPlatform),
+        );
+        let error = result
+            .err()
+            .expect("reject a shared profile with existing data");
+        assert!(
+            error.contains("must not be writable by other users"),
+            "{error}"
+        );
+        assert_eq!(std::fs::read(existing).unwrap(), b"fixture");
+        assert!(!path.join("kurisu.db").exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn open_rejects_retry_after_a_profile_gains_an_entry_during_permission_change() {
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+
+        for mode in [0o775, 0o2775] {
+            let (_parent, path) = group_writable_profile(mode);
+            let current_mode = || fs::metadata(&path).unwrap().permissions().mode() & 0o7777;
+            assert_eq!(current_mode(), mode);
+
+            let injected = path.join("injected");
+            let error = secure_profile_dir_with_hook(&path, true, can_restore_profile_mode, || {
+                assert_eq!(current_mode(), 0o700);
+                fs::write(&injected, b"fixture").unwrap();
+            })
+            .expect_err("reject a profile populated after tightening permissions");
+            assert_eq!(
+                error,
+                format!(
+                    "The profile directory must not be writable by other users: {}",
+                    path.display()
+                )
+            );
+            assert_eq!(current_mode(), mode);
+
+            let error = Core::open(
+                path.clone(),
+                tokio::runtime::Handle::current(),
+                Arc::new(TestPlatform),
+            )
+            .err()
+            .expect("reject the same profile on retry");
+            assert!(error.contains("writable by other users"), "{error}");
+            assert_eq!(current_mode(), mode);
+            assert_eq!(fs::read(injected).unwrap(), b"fixture");
+            assert!(!path.join("kurisu.db").exists());
+        }
+    }
+
+    #[cfg(all(unix, not(any(target_os = "solaris", target_os = "vxworks"))))]
+    #[tokio::test]
+    async fn concurrent_open_waits_for_profile_permission_rollback() {
+        use std::fs;
+        use std::io;
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::mpsc::{self, RecvTimeoutError};
+        use std::time::Duration;
+
+        let (_parent, path) = group_writable_profile(0o775);
+        let current_mode = || fs::metadata(&path).unwrap().permissions().mode() & 0o7777;
+        let injected = path.join("injected");
+        let runtime = tokio::runtime::Handle::current();
+        std::thread::scope(|scope| {
+            let (started_tx, started_rx) = mpsc::channel();
+            let (finished_tx, finished_rx) = mpsc::channel();
+            let mut concurrent_open = None;
+            let error = secure_profile_dir_with_hook(&path, true, can_restore_profile_mode, || {
+                assert_eq!(current_mode(), 0o700);
+                let probe = fs::File::open(&path).unwrap();
+                loop {
+                    assert_eq!(
+                        unsafe { libc::flock(probe.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+                        -1,
+                        "the directory should already be locked"
+                    );
+                    let error = io::Error::last_os_error();
+                    if error.kind() != io::ErrorKind::Interrupted {
+                        assert_eq!(error.kind(), io::ErrorKind::WouldBlock, "{error}");
+                        break;
+                    }
+                }
+
+                let concurrent_path = path.clone();
+                concurrent_open = Some(scope.spawn(move || {
+                    started_tx.send(()).unwrap();
+                    let result = Core::open(concurrent_path, runtime, Arc::new(TestPlatform));
+                    let _ = finished_tx.send(());
+                    result
+                }));
+                started_rx.recv().unwrap();
+                assert_eq!(
+                    finished_rx.recv_timeout(Duration::from_millis(150)),
+                    Err(RecvTimeoutError::Timeout)
+                );
+                fs::write(&injected, b"fixture").unwrap();
+            })
+            .expect_err("reject a profile populated after tightening permissions");
+            assert!(error.contains("writable by other users"), "{error}");
+
+            let error = concurrent_open
+                .unwrap()
+                .join()
+                .unwrap()
+                .err()
+                .expect("reject a concurrent open after rollback");
+            assert!(error.contains("writable by other users"), "{error}");
+        });
+        assert_eq!(fs::read(injected).unwrap(), b"fixture");
+        assert_eq!(current_mode(), 0o775);
+        assert!(!path.join("kurisu.db").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn special_profile_mode_bits_must_be_restorable() {
+        let dir_gid = 101;
+        let other_gid = 102;
+        for (mode, egid, groups, expected) in [
+            (0o775, other_gid, &[][..], true),
+            (0o2770, dir_gid, &[], true),
+            (0o2775, dir_gid, &[], true),
+            (0o2775, other_gid, &[dir_gid], true),
+            (0o2775, other_gid, &[], false),
+            (0o2775, other_gid, &[other_gid], false),
+            (0o4775, dir_gid, &[], false),
+            (0o1775, other_gid, &[], true),
+        ] {
+            assert_eq!(
+                can_restore_special_bits(mode, egid, groups, dir_gid),
+                expected,
+                "mode {mode:04o}, effective group {egid}, supplementary groups {groups:?}"
+            );
+        }
+        assert!(can_restore_special_bits(0o2775, 101_u16, &[], 101));
+        assert!(can_restore_special_bits(0o2775, 102_i32, &[101], 101));
+        assert!(!can_restore_special_bits(0o2775, 0_u16, &[], 1 << 16));
+        assert!(!can_restore_special_bits(0o2775, -1_i32, &[], u32::MAX));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn secure_profile_dir_rejects_setgid_profile_before_tightening_outside_its_group() {
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+
+        let (_parent, path) = group_writable_profile(0o2775);
+        let current_mode = || fs::metadata(&path).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(current_mode(), 0o2775);
+
+        let mut tighten_calls = 0;
+        let error = secure_profile_dir_with_hook(
+            &path,
+            true,
+            |mode, dir_gid| {
+                let other_gid = dir_gid.wrapping_add(1);
+                can_restore_special_bits(mode, other_gid, &[other_gid], dir_gid)
+            },
+            || tighten_calls += 1,
+        )
+        .expect_err("reject a shared setgid profile outside the caller's group");
+        assert!(error.contains("writable by other users"), "{error}");
+        assert_eq!(tighten_calls, 0);
+        assert_eq!(current_mode(), 0o2775);
+        assert!(!path.join("kurisu.db").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn verify_restored_profile_mode_reports_a_mismatch() {
+        let (_parent, path) = group_writable_profile(0o775);
+        let directory = std::fs::File::open(path).unwrap();
+
+        verify_restored_profile_mode(&directory, 0o775).unwrap();
+        let error = verify_restored_profile_mode(&directory, 0o2775).unwrap_err();
+        assert_eq!(error.to_string(), "expected mode 2775, found 0775");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn secure_profile_dir_restores_the_original_directory_when_the_path_changes() {
+        use std::fs::{self, DirBuilder};
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+        let (_parent, path) = group_writable_profile(0o775);
+        let moved = path.with_file_name("moved");
+        let error = secure_profile_dir_with_hook(&path, true, can_restore_profile_mode, || {
+            fs::rename(&path, &moved).unwrap();
+            DirBuilder::new().mode(0o700).create(&path).unwrap();
+        })
+        .expect_err("reject a replacement directory");
+        assert!(error.contains("profile directory changed"), "{error}");
+        assert_eq!(
+            fs::metadata(moved).unwrap().permissions().mode() & 0o7777,
+            0o775
+        );
+        assert_eq!(
+            fs::metadata(path).unwrap().permissions().mode() & 0o7777,
+            0o700
+        );
     }
 
     fn open(label: &str) -> (Core, PathBuf) {

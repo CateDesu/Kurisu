@@ -17,6 +17,10 @@ use crate::models::{
 const GRAPHQL: &str = "https://graphql.anilist.co";
 const AUTHORIZE: &str = "https://anilist.co/api/v2/oauth/authorize";
 const OAUTH_EXCHANGE: &str = "https://kurisu-anilist-exchange.vercel.app/api/exchange";
+const ENTRY_DETAILS_QUERY: &str = "query ($id: Int!) {
+    Media(id: $id, type: ANIME) { id mediaListEntry { id mediaId notes startedAt { year month day } completedAt { year month day } customLists } }
+    Viewer { mediaListOptions { animeList { customLists } } }
+}";
 /// Must match the registered OAuth redirect port.
 pub const OAUTH_PORT: u16 = 39417;
 
@@ -531,7 +535,12 @@ impl AniList {
                     || error
                         .and_then(|error| error.get("path"))
                         .and_then(|path| path.as_array())
-                        .is_some_and(|path| path.len() > 1))
+                        .is_some_and(|path| {
+                            path.len() > 1
+                                || (query == ENTRY_DETAILS_QUERY
+                                    && path.first().and_then(|root| root.as_str())
+                                        == Some("Viewer"))
+                        }))
             {
                 failure.kind = ApiErrorKind::Partial;
             }
@@ -552,12 +561,14 @@ impl AniList {
                     })
                 && graphql_field_errors(errs, |path| {
                     matches!(path, [root, field, ..]
-                        if root.as_str() == Some("Media") && field.as_str() == Some("mediaListEntry"))
+                        if root.as_str() == Some("Media")
+                            && matches!(field.as_str(), Some("mediaListEntry" | "episodes")))
                 })
             {
                 failure.kind = ApiErrorKind::PartialEntryLookup;
             }
-            if status == reqwest::StatusCode::INTERNAL_SERVER_ERROR
+            if failure.kind != ApiErrorKind::PartialEntryWrite
+                && status == reqwest::StatusCode::INTERNAL_SERVER_ERROR
                 && errs.as_array().is_some_and(|errors| {
                     errors.iter().all(|error| {
                         graphql_error_status(error).is_none_or(|status| {
@@ -1737,17 +1748,13 @@ impl AniList {
         &self,
         media_id: i64,
     ) -> Result<Option<(i64, EntryDetails)>> {
-        let q = "query ($id: Int!) {
-            Media(id: $id, type: ANIME) { id mediaListEntry { id mediaId notes startedAt { year month day } completedAt { year month day } customLists } }
-            Viewer { mediaListOptions { animeList { customLists } } }
-        }";
-        let r: serde_json::Value = self.gql(q, serde_json::json!({"id": media_id})).await?;
+        let r: serde_json::Value = self
+            .gql(ENTRY_DETAILS_QUERY, serde_json::json!({"id": media_id}))
+            .await?;
         let media = r
             .get("Media")
+            .filter(|value| !value.is_null())
             .ok_or_else(|| anyhow!("AniList did not return the requested anime"))?;
-        if media.is_null() {
-            return Ok(None);
-        }
         let returned_media_id = media.get("id").and_then(|value| value.as_i64());
         if let Some(id) = returned_media_id {
             require_media_id(media_id, id)?;
@@ -2072,19 +2079,18 @@ fn graphql_field_errors(
 ) -> bool {
     errors.as_array().is_some_and(|errors| {
         errors.iter().all(|error| {
-            error
-                .get("status")
-                .is_none_or(|status| matches!(status.as_u64(), Some(200..=299 | 404)))
-                && error
-                    .get("message")
-                    .and_then(|value| value.as_str())
-                    .is_some_and(|message| {
-                        !message.trim().is_empty()
-                            && matches!(
-                                ApiErrorKind::from_message(message),
-                                ApiErrorKind::Other | ApiErrorKind::Missing
-                            )
-                    })
+            error.get("status").is_none_or(|status| {
+                status.is_null() || matches!(status.as_u64(), Some(200..=299 | 404 | 500))
+            }) && error
+                .get("message")
+                .and_then(|value| value.as_str())
+                .is_some_and(|message| {
+                    !message.trim().is_empty()
+                        && matches!(
+                            ApiErrorKind::from_message(message),
+                            ApiErrorKind::Other | ApiErrorKind::Missing
+                        )
+                })
                 && error
                     .get("path")
                     .and_then(|path| path.as_array())
@@ -2131,6 +2137,27 @@ fn parse_entry_details(
             }
         }
     }
+    fn deserialize_custom_lists<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<std::collections::BTreeMap<String, bool>, D::Error> {
+        use serde::de::Error;
+        match serde_json::Value::deserialize(deserializer)? {
+            serde_json::Value::Null => Ok(Default::default()),
+            serde_json::Value::Array(items) if items.is_empty() => Ok(Default::default()),
+            serde_json::Value::Object(entries) => entries
+                .into_iter()
+                .map(|(name, value)| {
+                    value
+                        .as_bool()
+                        .map(|enabled| (name, enabled))
+                        .ok_or_else(|| D::Error::custom("customLists values must be booleans"))
+                })
+                .collect(),
+            _ => Err(D::Error::custom(
+                "customLists must be a map of booleans, null, or an empty array",
+            )),
+        }
+    }
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct Details {
@@ -2143,8 +2170,8 @@ fn parse_entry_details(
         started_at: Option<Date>,
         #[serde(deserialize_with = "Option::deserialize")]
         completed_at: Option<Date>,
-        #[serde(deserialize_with = "Option::deserialize")]
-        custom_lists: Option<std::collections::BTreeMap<String, bool>>,
+        #[serde(deserialize_with = "deserialize_custom_lists")]
+        custom_lists: std::collections::BTreeMap<String, bool>,
     }
     let entry: Details = serde_json::from_value(raw.clone())?;
     require_media_id(media_id, entry.media_id)?;
@@ -2157,7 +2184,6 @@ fn parse_entry_details(
             completed_at: entry.completed_at.map(FuzzyDate::from),
             custom_lists: entry
                 .custom_lists
-                .unwrap_or_default()
                 .into_iter()
                 .filter_map(|(name, enabled)| enabled.then_some(name))
                 .collect(),
@@ -4037,6 +4063,63 @@ mod feature_tests {
             assert!(details.started_at.is_none());
             assert!(details.completed_at.is_none());
             assert!(details.custom_lists.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn empty_array_custom_lists_is_accepted_while_malformed_shapes_fail() {
+        let empty_array = json!({
+            "id": 22,
+            "mediaId": 1,
+            "notes": "Saved note",
+            "startedAt": null,
+            "completedAt": null,
+            "customLists": []
+        });
+        let (api, _) = mock_api(vec![
+            (
+                200,
+                json!({"data":{"Media":{"id":1,"mediaListEntry":empty_array},"Viewer":{"mediaListOptions":{"animeList":{"customLists":[]}}}}}),
+            ),
+            (200, json!({"data":{"SaveMediaListEntry":empty_array}})),
+        ])
+        .await;
+        let (entry_id, fetched) = api.entry_details_with_id(1).await.unwrap().unwrap();
+        assert_eq!(entry_id, 22);
+        assert_eq!(fetched.notes, "Saved note");
+        assert!(fetched.custom_lists.is_empty());
+        let saved = api
+            .save_entry_details(1, 22, Some("Saved note"), None, None, Some(&[]))
+            .await
+            .unwrap();
+        assert_eq!(saved.notes, "Saved note");
+        assert!(saved.custom_lists.is_empty());
+
+        for malformed in [
+            json!({"id":22,"mediaId":1,"notes":null,"startedAt":null,"completedAt":null,"customLists":["Favorites"]}),
+            json!({"id":22,"mediaId":1,"notes":null,"startedAt":null,"completedAt":null,"customLists":{"Favorites":"yes"}}),
+            json!({"id":22,"mediaId":1,"notes":null,"startedAt":null,"completedAt":null,"customLists":{"Favorites":null}}),
+            json!({"id":22,"mediaId":1,"notes":null,"startedAt":null,"completedAt":null}),
+        ] {
+            let (api, _) = mock_api(vec![
+                (
+                    200,
+                    json!({"data":{"Media":{"id":1,"mediaListEntry":malformed}}}),
+                ),
+                (200, json!({"data":{"SaveMediaListEntry":malformed}})),
+            ])
+            .await;
+            assert!(
+                api.entry_details_with_id(1).await.is_err(),
+                "malformed fetch must fail: {malformed}"
+            );
+            assert!(
+                api.save_entry_details(1, 22, None, None, None, None)
+                    .await
+                    .unwrap_err()
+                    .is::<UnconfirmedEntryDetailsWrite>(),
+                "malformed save must fail as unconfirmed: {malformed}"
+            );
         }
     }
 

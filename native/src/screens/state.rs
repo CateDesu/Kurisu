@@ -33,6 +33,7 @@ impl LibraryFiles {
         self.episodes.clear();
     }
 
+    #[cfg(test)]
     pub(super) fn iter(&self) -> std::slice::Iter<'_, LibraryFile> {
         self.files.iter()
     }
@@ -998,7 +999,7 @@ pub struct DetailsPatch {
     pub notes: Option<String>,
     pub started_at: Option<FuzzyDate>,
     pub completed_at: Option<FuzzyDate>,
-    pub custom_lists: Option<Vec<String>>,
+    pub custom_lists: Option<kurisu_core::CustomListEdits>,
 }
 
 impl DetailsPatch {
@@ -1025,6 +1026,7 @@ pub struct EditorState {
     status_before_completion: Option<String>,
     status_chosen: bool,
     completion_pending: bool,
+    progress_before_completion: Option<i64>,
     progress_edited: bool,
     pub details: Option<EntryDetails>,
     pub notes: String,
@@ -1054,6 +1056,7 @@ impl EditorState {
             status_before_completion: None,
             status_chosen: false,
             completion_pending: false,
+            progress_before_completion: None,
             progress_edited: false,
             details: None,
             notes: String::new(),
@@ -1085,19 +1088,22 @@ impl EditorState {
             return false;
         }
         let changed_total = entry.media.as_ref().and_then(|media| {
-            let total = media
-                .episodes
-                .filter(|total| *total > 0 && Some(*total) != self.total())?;
-            self.media.get_or_insert_with(|| media.clone()).episodes = Some(total);
+            let total = media.episodes.filter(|total| *total > 0);
+            if total == self.total() {
+                return None;
+            }
+            self.media.get_or_insert_with(|| media.clone()).episodes = total;
             Some(total)
         });
         if let Some(total) = changed_total
             && self.status_chosen
             && self.status == "COMPLETED"
         {
-            self.progress = total;
-            self.completion_pending = true;
-            return true;
+            if let Some(total) = total {
+                self.fill_completion_progress(total);
+                return true;
+            }
+            return self.restore_completion_progress() && progress_input_current;
         }
         if !progress_input_current {
             return false;
@@ -1122,24 +1128,41 @@ impl EditorState {
         self.progress != previous
     }
 
-    pub fn choose_status(&mut self, status: &str) {
+    pub fn choose_status(&mut self, status: &str) -> bool {
         if !STATUSES.contains(&status) {
-            return;
+            return false;
         }
         self.status = status.into();
         self.status_chosen = true;
         self.status_before_completion = None;
-        self.completion_pending = false;
         if status == "COMPLETED"
             && let Some(total) = self.total()
         {
-            self.progress = total;
-            self.completion_pending = true;
+            self.fill_completion_progress(total);
+            true
+        } else {
+            self.restore_completion_progress()
         }
+    }
+
+    fn fill_completion_progress(&mut self, total: i64) {
+        self.progress_before_completion.get_or_insert(self.progress);
+        self.progress = total;
+        self.completion_pending = true;
+    }
+
+    fn restore_completion_progress(&mut self) -> bool {
+        self.completion_pending = false;
+        if let Some(progress) = self.progress_before_completion.take() {
+            self.progress = progress;
+            return true;
+        }
+        false
     }
 
     pub fn edit_progress(&mut self, progress: i64) {
         self.progress_edited = true;
+        self.progress_before_completion = None;
         self.set_progress(progress);
     }
 
@@ -1212,7 +1235,9 @@ impl EditorState {
     }
 
     pub fn accept_details(&mut self, submitted: &Self, details: EntryDetails) {
-        if self.notes == submitted.notes {
+        if crate::components::input::normalize_line_endings(&self.notes)
+            == crate::components::input::normalize_line_endings(&submitted.notes)
+        {
             self.notes = details.notes.clone();
         }
         accept_date(
@@ -1225,9 +1250,12 @@ impl EditorState {
             &submitted.completed_at,
             details.completed_at.as_ref(),
         );
-        if self.custom_lists == submitted.custom_lists {
-            self.custom_lists = details.custom_lists.clone();
-        }
+        self.custom_lists =
+            kurisu_core::CustomListEdits::between(&submitted.custom_lists, &self.custom_lists)
+                .map_or_else(
+                    || details.custom_lists.clone(),
+                    |edits| edits.apply(details.custom_lists.clone()),
+                );
         self.details = Some(details);
         self.details_error.clear();
     }
@@ -1241,6 +1269,11 @@ impl EditorState {
 
     pub fn review_progress(&mut self) {
         if let Some(current) = self.review_progress.take() {
+            if !self.progress_edited
+                && self.progress_before_completion == Some(self.snapshot.progress)
+            {
+                self.progress_before_completion = Some(current);
+            }
             if self.progress == self.snapshot.progress
                 && !self.progress_edited
                 && !self.completion_pending
@@ -1261,15 +1294,16 @@ impl EditorState {
     }
 
     pub fn basic_patch(&self, score_available: bool) -> EntryPatch {
-        let progress_touched = self.progress != self.snapshot.progress
-            || self.status_before_completion.is_some()
-            || self.completion_pending;
+        let progress = self.progress_before_completion.unwrap_or(self.progress);
+        let progress_touched =
+            progress != self.snapshot.progress || self.status_before_completion.is_some();
         EntryPatch {
             status: (self.status_before_completion.is_none()
-                && (self.status != self.snapshot.status || self.status_chosen && progress_touched))
+                && (self.status != self.snapshot.status
+                    || self.status_chosen && (progress_touched || self.completion_pending)))
                 .then(|| self.status.clone()),
             // Core distinguishes exact completion from overshoot before clamping.
-            progress: progress_touched.then_some(self.progress),
+            progress: progress_touched.then_some(progress),
             score: self.score_patch(score_available),
             repeat: (self.repeat != self.snapshot.repeat).then_some(self.repeat.max(0)),
         }
@@ -1309,6 +1343,7 @@ impl EditorState {
     pub fn accept_progress(&mut self, entry: &ListEntry) {
         self.snapshot.progress = entry.progress;
         self.completion_pending = false;
+        self.progress_before_completion = None;
         self.progress_edited = false;
     }
 
@@ -1316,17 +1351,18 @@ impl EditorState {
         let Some(old) = self.details.as_ref() else {
             return DetailsPatch::default();
         };
-        let mut old_lists = old.custom_lists.clone();
-        let mut new_lists = self.custom_lists.clone();
-        old_lists.sort();
-        new_lists.sort();
         DetailsPatch {
-            notes: (self.notes != old.notes).then(|| self.notes.clone()),
+            notes: (crate::components::input::normalize_line_endings(&self.notes)
+                != crate::components::input::normalize_line_endings(&old.notes))
+            .then(|| self.notes.clone()),
             started_at: (!same_date(&self.started_at, old.started_at.as_ref()))
                 .then(|| self.started_at.clone()),
             completed_at: (!same_date(&self.completed_at, old.completed_at.as_ref()))
                 .then(|| self.completed_at.clone()),
-            custom_lists: (new_lists != old_lists).then(|| self.custom_lists.clone()),
+            custom_lists: kurisu_core::CustomListEdits::between(
+                &old.custom_lists,
+                &self.custom_lists,
+            ),
         }
     }
 
@@ -1376,9 +1412,11 @@ impl EditorState {
         if self.progress == submitted.progress
             && self.completion_pending == submitted.completion_pending
             && self.progress_edited == submitted.progress_edited
+            && self.progress_before_completion == submitted.progress_before_completion
         {
             self.progress = entry.progress;
             self.completion_pending = false;
+            self.progress_before_completion = None;
             self.progress_edited = false;
         }
         if !self.score_format_matches(submitted) {
@@ -1933,7 +1971,9 @@ mod tests {
             let mut after = after.clone();
             match case {
                 "progress" => editor.edit_progress(11),
-                "status" => editor.choose_status("CURRENT"),
+                "status" => {
+                    editor.choose_status("CURRENT");
+                }
                 "busy" => editor.busy = true,
                 "review" => editor.review_progress = Some(10),
                 "replacement" => after.id = Some(2),
@@ -1993,8 +2033,45 @@ mod tests {
             assert_eq!(editor.progress, 12);
             let patch = editor.basic_patch(true);
             assert_eq!(patch.status.as_deref(), Some("COMPLETED"));
-            assert_eq!(patch.progress, Some(12));
+            assert_eq!(patch.progress, None);
         }
+    }
+
+    #[test]
+    fn leaving_completed_keeps_progress_explicitly_edited_at_the_total() {
+        let mut editor = EditorState::new(entry(4, "A", "CURRENT", 3, Some(12)));
+        editor.choose_status("COMPLETED");
+        editor.edit_progress(12);
+        editor.choose_status("PAUSED");
+        assert_eq!(editor.progress, 12);
+        assert_eq!(editor.basic_patch(true).progress, Some(12));
+    }
+
+    #[test]
+    fn unknown_total_restores_progress_before_completion() {
+        let before = entry(4, "A", "CURRENT", 3, Some(12));
+        let mut after = entry(4, "A", "CURRENT", 3, None);
+        let mut editor = EditorState::new(before.clone());
+        editor.edit_progress(5);
+        editor.choose_status("COMPLETED");
+        assert_eq!(editor.progress, 12);
+        assert!(editor.refresh_entry_progress(&after, true));
+        assert_eq!(editor.total(), None);
+        assert_eq!(editor.progress, 5);
+        let patch = editor.basic_patch(true);
+        assert_eq!(patch.status.as_deref(), Some("COMPLETED"));
+        assert_eq!(patch.progress, Some(5));
+
+        let mut editor = EditorState::new(before);
+        after.media = None;
+        editor.refresh_entry_progress(&after, true);
+        assert_eq!(editor.total(), Some(12));
+        after.media = Some(Media::default());
+        editor.refresh_entry_progress(&after, true);
+        editor.choose_status("COMPLETED");
+        assert_eq!(editor.total(), None);
+        assert_eq!(editor.progress, 3);
+        assert_eq!(editor.basic_patch(true).progress, None);
     }
 
     #[test]
@@ -2017,10 +2094,27 @@ mod tests {
     }
 
     #[test]
+    fn remote_crlf_notes_stay_clean_after_newline_normalization_until_edited() {
+        let mut editor = EditorState::new(entry(4, "A", "CURRENT", 3, Some(12)));
+        editor.apply_details(EntryDetails {
+            notes: "a\r\nb\rc".into(),
+            ..Default::default()
+        });
+        assert!(editor.details_patch().is_empty());
+
+        editor.notes = "a\nb\nc".into();
+        assert_eq!(editor.details_patch().notes, None);
+        assert!(editor.details_patch().is_empty());
+
+        editor.notes = "a\nb\nc\nd".into();
+        assert_eq!(editor.details_patch().notes.as_deref(), Some("a\nb\nc\nd"));
+    }
+
+    #[test]
     fn editor_progress_accepts_partial_save_without_replaying_it() {
         let mut editor = EditorState::new(entry(4, "A", "CURRENT", 3, Some(12)));
         editor.choose_status("COMPLETED");
-        assert_eq!(editor.basic_patch(true).progress, Some(12));
+        assert_eq!(editor.progress, 12);
         editor.accept_progress(&entry(4, "A", "CURRENT", 12, Some(12)));
         let remaining = editor.basic_patch(true);
         assert_eq!(remaining.progress, None);
@@ -2044,7 +2138,7 @@ mod tests {
                 assert_eq!(editor.progress, 12);
                 let patch = editor.basic_patch(true);
                 assert_eq!(patch.status.as_deref(), Some("COMPLETED"));
-                assert_eq!(patch.progress, Some(12));
+                assert_eq!(patch.progress, None);
                 assert_eq!(patch.score, Some(80.0));
                 assert!(editor.details_patch().is_empty());
             }

@@ -8,10 +8,19 @@ import { pathToFileURL } from "node:url";
 const MAX_BUFFER = 64 * 1024 * 1024;
 
 export function version(tag) {
-  if (!/^v\d+\.\d+\.\d+(?:\.\d+)?$/.test(tag)) throw new Error("Use a stable numeric v-prefixed tag");
+  if (typeof tag !== "string" || !/^v\d+\.\d+\.\d+(?:\.\d+)?$/.test(tag)) throw new Error("Use a stable numeric v-prefixed tag");
   const parts = tag.slice(1).split(".").map(Number);
   if (parts.some(part => part > 65535)) throw new Error("Version components must fit Windows fields");
   return [...parts, ...Array(4 - parts.length).fill(0)];
+}
+
+export function isNativeReleaseTag(tag) {
+  try {
+    version(tag);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export function compare(left, right) {
@@ -64,7 +73,7 @@ function existingRelease(tag) {
     throw new Error("Release already exists without a unique stable release or draft");
   }
   for (const release of releases.filter(release => !release.draft && !release.prerelease)) {
-    if (release.tag_name !== tag && /^v\d+\.\d+\.\d+(?:\.\d+)?$/.test(release.tag_name) && compare(release.tag_name, tag) >= 0) {
+    if (release.tag_name !== tag && isNativeReleaseTag(release.tag_name) && compare(release.tag_name, tag) >= 0) {
       throw new Error("A stable release at this or a higher version is already published");
     }
   }

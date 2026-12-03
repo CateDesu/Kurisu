@@ -16,9 +16,7 @@ fn logout_case(tc: &mut TestAppContext, read: &str, failure: &str, close: bool) 
     if fixture_server("route").is_none() {
         return;
     }
-    let (initial, runtime, dir) = fixture();
-    drop(initial);
-    let db = kurisu_core::Db::open(&dir.0.join("kurisu.db")).unwrap();
+    let (dir, runtime, db) = database_fixture();
     db.replace_account(
         "synthetic-token",
         &User {
@@ -29,12 +27,7 @@ fn logout_case(tc: &mut TestAppContext, read: &str, failure: &str, close: bool) 
         },
     )
     .unwrap();
-    let core = Core::open(
-        dir.0.clone(),
-        runtime.handle().clone(),
-        Arc::new(TestPlatform),
-    )
-    .unwrap();
+    let core = dir.open_core(&runtime);
     let user = runtime.block_on(core.current_user()).unwrap().unwrap();
     match failure {
         "cleanup" => db.0.lock().execute_batch(

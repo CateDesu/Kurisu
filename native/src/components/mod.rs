@@ -126,7 +126,10 @@ pub fn select_with_disabled(
             .a11y_synthetic_children(|builder| disable_control_node(builder.parent_node()))
             .capture_any_mouse_down(|_, _, cx| cx.stop_propagation());
     } else {
-        control = control.focusable();
+        control = control
+            .focusable()
+            .focus_visible(|style| style.border_color(rgb(ACCENT)))
+            .cursor_pointer();
     }
     control
 }
@@ -269,6 +272,84 @@ mod tests {
         cx.run_until_parked();
         press(cx, "enter");
         assert_eq!(probe.read_with(cx, |probe, _| probe.clicks), 1);
+    }
+
+    #[gpui::test]
+    fn select_focus_visible_accent_and_pointer_respect_disabled_state(cx: &mut TestAppContext) {
+        use std::{cell::Cell, rc::Rc};
+
+        struct StyleProbe {
+            focus: gpui::FocusHandle,
+            disabled: bool,
+            border: Rc<Cell<Option<gpui::Hsla>>>,
+            cursor: Rc<Cell<Option<gpui::CursorStyle>>>,
+        }
+
+        impl Render for StyleProbe {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
+                let disabled = self.disabled;
+                let focus = self.focus.clone();
+                let border = self.border.clone();
+                let cursor = self.cursor.clone();
+                div()
+                    .size_full()
+                    .child(
+                        select_with_disabled("select-style-probe", "Status", disabled)
+                            .when(!disabled, |control| control.track_focus(&focus)),
+                    )
+                    .child(gpui::canvas(
+                        move |_, window, cx| {
+                            let mut control =
+                                select_with_disabled("select-style-check", "Status", disabled)
+                                    .when(!disabled, |control| control.track_focus(&focus));
+                            let style = control
+                                .interactivity()
+                                .compute_style(None, None, window, cx);
+                            border.set(style.border_color);
+                            cursor.set(style.mouse_cursor);
+                        },
+                        |_, _, _, _| {},
+                    ))
+            }
+        }
+
+        let border = Rc::new(Cell::new(None));
+        let cursor = Rc::new(Cell::new(None));
+        let (probe, cx) = cx.add_window_view(|_, cx| StyleProbe {
+            focus: cx.focus_handle(),
+            disabled: true,
+            border: border.clone(),
+            cursor: cursor.clone(),
+        });
+        cx.run_until_parked();
+        assert_eq!(cursor.get(), None);
+        assert_eq!(border.get(), Some(rgb(EDGE).into()));
+        press(cx, "tab");
+        cx.run_until_parked();
+        assert_eq!(border.get(), Some(rgb(EDGE).into()));
+        probe.update_in(cx, |probe, window, _| {
+            assert!(!probe.focus.is_focused(window));
+        });
+
+        probe.update_in(cx, |probe, _, cx| {
+            probe.disabled = false;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert_eq!(cursor.get(), Some(gpui::CursorStyle::PointingHand));
+        assert_eq!(border.get(), Some(rgb(EDGE).into()));
+
+        press(cx, "tab");
+        probe.update_in(cx, |probe, window, cx| {
+            window.focus(&probe.focus, cx);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert_eq!(border.get(), Some(rgb(ACCENT).into()));
     }
 
     #[test]

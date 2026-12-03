@@ -161,9 +161,10 @@ pub(super) struct TorrentsState {
     loaded: bool,
     pub(super) loading: bool,
     refreshed: Option<Instant>,
-    entries_loaded: bool,
+    pub(super) entries_loaded: bool,
     pub(super) entries_loading: bool,
     pub(super) entries_reload_pending: bool,
+    pub(super) list_revision: u64,
     feeds_loaded: bool,
     pub(super) feeds_loading: bool,
     pub(super) searching: bool,
@@ -217,6 +218,7 @@ impl Default for TorrentsState {
             entries_loaded: false,
             entries_loading: false,
             entries_reload_pending: false,
+            list_revision: 0,
             feeds_loaded: false,
             feeds_loading: false,
             searching: false,
@@ -354,7 +356,9 @@ impl Workspace {
         if !self.torrents.prefs_loaded {
             self.load_torrent_preferences(window, cx);
         }
-        if (!self.torrents.entries_loaded || self.torrents.entries_reload_pending)
+        if (!self.torrents.entries_loaded
+            || self.torrents.entries_reload_pending
+            || self.torrents.list_revision != self.list.revision())
             && !self.torrents.entries_loading
         {
             self.load_torrent_entries(window, cx);
@@ -397,7 +401,7 @@ impl Workspace {
     }
 
     fn load_torrent_preferences(&mut self, window: &Window, cx: &mut Context<Self>) {
-        if self.stopping || self.writes_fenced() {
+        if self.stopping || self.writes_fenced() || self.core.generation() != self.generation {
             return;
         }
         let new_revision = self.preference_revision("kurisu.torrents.new");
@@ -487,13 +491,11 @@ impl Workspace {
     }
 
     fn torrent_scope_matches(&self, generation: u64, account: Option<i64>) -> bool {
-        !self.stopping
-            && self.generation == generation
-            && self.profile.as_ref().map(|user| user.id) == account
+        self.read_scope_current(generation, account)
     }
 
     pub(super) fn load_torrent_entries(&mut self, window: &Window, cx: &mut Context<Self>) {
-        if self.stopping {
+        if self.stopping || self.core.generation() != self.generation {
             return;
         }
         if self.writes_fenced() {
@@ -513,6 +515,7 @@ impl Workspace {
         cx.notify();
         self.torrents.entries_request = self.torrents.entries_request.wrapping_add(1);
         let request = self.torrents.entries_request;
+        let list_revision = self.list.revision();
         let generation = self.generation;
         let account = self.profile.as_ref().map(|user| user.id);
         let core = self.core.clone();
@@ -522,24 +525,28 @@ impl Workspace {
         cx.spawn_in(window, async move |this, cx| {
             let result = joined(job.await);
             let _ = this.update_in(cx, |this, window, cx| {
-                if this.stopping
-                    || !this.torrent_scope_matches(generation, account)
+                if !this.torrent_scope_matches(generation, account)
                     || this.torrents.entries_request != request
                 {
                     return;
                 }
                 this.torrents.entries_loading = false;
+                let mut reloaded = false;
                 match result {
                     Ok(entries) => {
                         this.torrents.entries = entries;
                         this.torrents.entries_loaded = true;
+                        this.torrents.list_revision = list_revision;
+                        reloaded = true;
                         this.rebuild_torrent_rows();
-                        this.reload_expanded_torrent_choices(window, cx);
                     }
                     Err(error) => this.torrents.entries_error = error,
                 }
-                if this.torrents.entries_reload_pending {
-                    if this.writes_fenced() {
+                if this.torrents.entries_reload_pending
+                    || (reloaded && this.torrents.list_revision != this.list.revision())
+                {
+                    if this.writes_fenced() || this.route != Route::Torrents {
+                        this.torrents.entries_reload_pending = true;
                         if this.close_ready {
                             this.list_refresh_deferred = true;
                         }
@@ -547,6 +554,8 @@ impl Workspace {
                         this.torrents.entries_reload_pending = false;
                         this.load_torrent_entries(window, cx);
                     }
+                } else if this.torrents.entries_loaded {
+                    this.reload_expanded_torrent_choices(window, cx);
                 }
                 cx.notify();
             });
@@ -555,7 +564,11 @@ impl Workspace {
     }
 
     fn load_torrent_feeds(&mut self, window: &Window, cx: &mut Context<Self>) {
-        if self.stopping || self.writes_fenced() || self.torrents.feeds_loading {
+        if self.stopping
+            || self.writes_fenced()
+            || self.core.generation() != self.generation
+            || self.torrents.feeds_loading
+        {
             return;
         }
         self.torrents.feeds_loading = true;
@@ -598,7 +611,11 @@ impl Workspace {
     }
 
     fn refresh_torrent_feed(&mut self, flash: bool, window: &Window, cx: &mut Context<Self>) {
-        if self.stopping || self.writes_fenced() || self.torrents.loading {
+        if self.stopping
+            || self.writes_fenced()
+            || self.core.generation() != self.generation
+            || self.torrents.loading
+        {
             return;
         }
         self.torrents.loading = true;
@@ -758,16 +775,55 @@ fn display_groups(
     groups
 }
 
-fn choice_key(entry: &ListEntry, category: &str, release: &str) -> String {
+type MatcherKey<'a> = (
+    i64,
+    &'a str,
+    Option<&'a str>,
+    Option<&'a str>,
+    Option<&'a str>,
+    Option<i64>,
+    Option<&'a str>,
+);
+
+fn matcher_fingerprint(entries: &[ListEntry]) -> Vec<MatcherKey<'_>> {
+    let mut keys: Vec<_> = entries
+        .iter()
+        .map(|entry| {
+            let media = entry.media.as_ref();
+            (
+                entry.media_id,
+                entry.status.as_str(),
+                media.and_then(|media| media.title_english.as_deref()),
+                media.and_then(|media| media.title_romaji.as_deref()),
+                media.and_then(|media| media.title_native.as_deref()),
+                media.and_then(|media| media.episodes),
+                media.and_then(|media| media.format.as_deref()),
+            )
+        })
+        .collect();
+    keys.sort();
+    keys
+}
+
+fn choice_key(entry: &ListEntry, entries: &[ListEntry], category: &str, release: &str) -> String {
+    let matchers = matcher_fingerprint(entries);
     serde_json::to_string(&(
         entry.media_id,
         entry.progress,
         &entry.status,
         &entry.media,
+        &matchers,
         category,
         release,
     ))
-    .unwrap_or_else(|_| format!("{}:{}:{category}:{release}", entry.media_id, entry.progress))
+    .unwrap_or_else(|_| {
+        format!(
+            "{}:{}:{}:{category}:{release}",
+            entry.media_id,
+            entry.progress,
+            matchers.len()
+        )
+    })
 }
 
 impl Workspace {
@@ -902,6 +958,7 @@ impl Workspace {
             .collect::<String>();
         if self.stopping
             || self.writes_fenced()
+            || self.core.generation() != self.generation
             || query.is_empty()
             || self.profile.is_none()
             || self.torrents.searching
@@ -1004,7 +1061,12 @@ impl Workspace {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
-        if self.stopping || self.writes_fenced() {
+        if self.stopping
+            || self.writes_fenced()
+            || self.core.generation() != self.generation
+            || self.route != Route::Torrents
+            || self.torrents.entries_loading
+        {
             return;
         }
         let expanded: Vec<_> = self.torrents.expanded_shows.iter().copied().collect();
@@ -1020,7 +1082,7 @@ impl Workspace {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
-        if self.stopping || self.writes_fenced() {
+        if self.stopping || self.writes_fenced() || self.core.generation() != self.generation {
             return;
         }
         let Some(entry) = self
@@ -1032,7 +1094,12 @@ impl Workspace {
         else {
             return;
         };
-        let key = choice_key(&entry, &self.torrents.category, &self.torrents.release);
+        let key = choice_key(
+            &entry,
+            &self.torrents.entries,
+            &self.torrents.category,
+            &self.torrents.release,
+        );
         self.torrents.choice_request = self.torrents.choice_request.wrapping_add(1);
         let request = self.torrents.choice_request;
         let state = self
@@ -1431,7 +1498,11 @@ impl Workspace {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
-        if self.stopping || self.edits_fenced() || self.modal_open() {
+        if self.stopping
+            || self.edits_fenced()
+            || self.modal_open()
+            || self.core.generation() != self.generation
+        {
             return;
         }
         let counted = item.is_some();
@@ -3766,7 +3837,7 @@ mod tests {
             "kurisu-torrents-fenced-entries-{}-{nonce}",
             std::process::id()
         ));
-        std::fs::create_dir_all(&root).unwrap();
+        crate::platform::create_private_test_dir(&root);
         let db = Db::open(&root.join("kurisu.db")).unwrap();
         db.set_setting("rss_feeds", "[]").unwrap();
         db.replace_account(
@@ -3894,6 +3965,137 @@ mod tests {
         drop(db);
         drop(runtime);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[gpui::test]
+    fn inflight_first_torrent_entries_read_reloads_after_off_route_refresh_and_deferred_resume(
+        cx: &mut TestAppContext,
+    ) {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        for scenario in ["off_route", "close_ready", "deferred_replay_only"] {
+            let root = std::env::temp_dir().join(format!(
+                "kurisu-torrents-inflight-first-{}-{nonce}-{scenario}",
+                std::process::id()
+            ));
+            crate::platform::create_private_test_dir(&root);
+            let db = Db::open(&root.join("kurisu.db")).unwrap();
+            db.set_setting("rss_feeds", "[]").unwrap();
+            db.replace_account(
+                "test-token",
+                &kurisu_core::User {
+                    id: 47,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            db.upsert_entry(&ListEntry {
+                media_id: 1,
+                status: "CURRENT".into(),
+                ..Default::default()
+            })
+            .unwrap();
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let core = Core::open(
+                root.clone(),
+                runtime.handle().clone(),
+                Arc::new(TestPlatform),
+            )
+            .unwrap();
+            let (workspace, cx) = cx.add_window_view(|window, cx| {
+                Workspace::new_with_session_restore(core, window, cx, false)
+            });
+            let first_read = workspace.update_in(cx, |w, window, cx| {
+                w.restoring_session = false;
+                w.profile = Some(kurisu_core::User {
+                    id: 47,
+                    offline: true,
+                    ..Default::default()
+                });
+                w.offline = true;
+                w.torrents.loaded = true;
+                w.torrents.feeds_loaded = true;
+                w.torrents.prefs_loaded = true;
+                w.route = Route::Torrents;
+                w.load_torrent_entries(window, cx);
+                assert!(!w.torrents.entries_loaded);
+                assert!(w.torrents.entries_loading);
+                w.read_aborts["torrents-entries"][0].clone()
+            });
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !first_read.is_finished() {
+                assert!(Instant::now() < deadline);
+                runtime.block_on(async { tokio::time::sleep(Duration::from_millis(1)).await });
+            }
+            db.upsert_entry(&ListEntry {
+                media_id: 2,
+                status: "CURRENT".into(),
+                ..Default::default()
+            })
+            .unwrap();
+            workspace.update_in(cx, |w, window, cx| match scenario {
+                "off_route" => {
+                    w.switch_route(Route::MyList, window, cx);
+                    w.cancel_reads("list");
+                    w.queue_list_refresh(None, window, cx);
+                    w.switch_route(Route::Torrents, window, cx);
+                }
+                "close_ready" => {
+                    w.request_close(super::super::CloseIntent::Window, window, cx);
+                    assert!(w.close_ready);
+                    w.queue_list_refresh(None, window, cx);
+                    assert!(w.torrents.entries_reload_pending);
+                    w.switch_route(Route::MyList, window, cx);
+                    w.switch_route(Route::Torrents, window, cx);
+                    assert!(w.route_entry_deferred);
+                    w.resume_after_close_visibility(true, window, cx);
+                    w.cancel_reads("list");
+                }
+                "deferred_replay_only" => {
+                    w.request_close(super::super::CloseIntent::Window, window, cx);
+                    assert!(w.close_ready);
+                    w.list_refresh_deferred = true;
+                    w.switch_route(Route::MyList, window, cx);
+                    w.switch_route(Route::Torrents, window, cx);
+                    assert!(w.route_entry_deferred);
+                    assert!(!w.torrents.entries_reload_pending);
+                    w.resume_after_close_visibility(true, window, cx);
+                    w.cancel_reads("list");
+                }
+                _ => unreachable!(),
+            });
+            let mut settled = false;
+            while Instant::now() < deadline {
+                settle(&runtime, cx);
+                let done = workspace.read_with(cx, |w, _| {
+                    w.torrents.entries_loaded
+                        && !w.torrents.entries_loading
+                        && !w.torrents.entries_reload_pending
+                });
+                if done {
+                    settled = true;
+                    break;
+                }
+            }
+            assert!(settled, "scenario={scenario}: timed out");
+            workspace.read_with(cx, |w, _| {
+                assert_eq!(
+                    w.torrents.entries.len(),
+                    2,
+                    "scenario={scenario}: stale first torrents read was not reloaded"
+                );
+            });
+            cx.update(|win, _| win.remove_window());
+            drop(workspace);
+            drop(db);
+            drop(runtime);
+            let _ = std::fs::remove_dir_all(&root);
+        }
     }
 }
 

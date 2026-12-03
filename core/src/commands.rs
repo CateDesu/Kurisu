@@ -1928,7 +1928,7 @@ async fn save_entry_inner_checked_impl(
     let origin = state.origin();
     let expected_token = state.anilist.lock().token();
     let _remote = state.remote_lock.lock().await;
-    let _write = state.entry_lock.lock().await;
+    let mut write = state.entry_lock.lock().await;
     check_write_origin(state, origin, &expected_token)?;
     if score.is_some_and(|score| score != 0.0) {
         if let Some(displayed) = displayed_format {
@@ -1943,7 +1943,8 @@ async fn save_entry_inner_checked_impl(
         }
     }
     let account = entry_account(state, origin)?;
-    let before = crate::sync_queue::current_entry(state, media_id).map_err(|e| e.to_string())?;
+    let mut before =
+        crate::sync_queue::current_entry(state, media_id).map_err(|e| e.to_string())?;
     let expects_absent = matches!(
         &target,
         Some(EntryWriteTarget::Discovery { identity: None, .. })
@@ -1962,8 +1963,12 @@ async fn save_entry_inner_checked_impl(
             return Err(DISCOVERY_ENTRY_CHANGED.into());
         }
     }
-    if let Some(EntryWriteTarget::Editor(target)) = target {
-        check_editor_account(Some(&target), account)?;
+    let editor = match &target {
+        Some(EntryWriteTarget::Editor(target)) => Some(target),
+        _ => None,
+    };
+    if let Some(target) = editor {
+        check_editor_account(Some(target), account)?;
         if target.identity == crate::EntryIdentity::Unverified {
             return Err(EDITOR_ENTRY_UNVERIFIED.into());
         }
@@ -1987,10 +1992,7 @@ async fn save_entry_inner_checked_impl(
         match before.as_ref() {
             None => return Err("the entry is no longer on your list".into()),
             Some(current) if current.progress != expected => {
-                return Err(format!(
-                    "Progress changed from {expected} to {}. Review this entry before saving.",
-                    current.progress
-                ));
+                return Err(progress_changed(expected, current.progress));
             }
             Some(_) => {}
         }
@@ -2000,11 +2002,37 @@ async fn save_entry_inner_checked_impl(
     if status.is_none() && progress.is_none() && score.is_none() && repeat.is_none() {
         return Err("nothing to update".to_string());
     }
+    let mut lookup_error = None;
+    if let Some((target, entry)) = editor.zip(before.as_ref()).filter(|_| {
+        progress.is_some() || matches!(st, Some(ListStatus::Completed | ListStatus::Repeating))
+    }) {
+        let outcome;
+        (write, outcome) = check_remote_progress(
+            state,
+            origin,
+            &expected_token,
+            write,
+            entry,
+            &target.identity,
+        )
+        .await?;
+        match outcome {
+            ControlFlow::Break(current) => {
+                crate::sync_queue::publish_from(state, origin, &current);
+                if !target.identity.matches(&current) {
+                    return Err(EDITOR_ENTRY_CHANGED.into());
+                }
+                return Err(progress_changed(entry.progress, current.progress));
+            }
+            ControlFlow::Continue(error) => lookup_error = error,
+        }
+        before = crate::sync_queue::current_entry(state, media_id).map_err(|e| e.to_string())?;
+    }
     let total = state
         .db
         .episode_total(media_id)
         .map_err(|e| e.to_string())?;
-    let edit = |total, before: Option<&ListEntry>| {
+    let edit = |total: Option<i64>, before: Option<&ListEntry>| {
         let progress = if st == Some(ListStatus::Repeating)
             && progress.is_none()
             && before.is_some_and(|entry| entry.status == "COMPLETED")
@@ -2015,11 +2043,7 @@ async fn save_entry_inner_checked_impl(
         };
         let (status, repeat) =
             complete_progress_edit(status.clone(), progress, repeat, total, before);
-        let progress = if st == Some(ListStatus::Completed) && total.is_some() {
-            total
-        } else {
-            progress.map(|p| total.map_or(p.max(0), |t| p.max(0).min(t)))
-        };
+        let progress = progress.map(|p| total.map_or(p.max(0), |t| p.max(0).min(t)));
         (status, progress, repeat)
     };
     let to_patch = |total: Option<i64>, before: Option<&ListEntry>| {
@@ -2038,17 +2062,29 @@ async fn save_entry_inner_checked_impl(
             crate::sync_queue::validate_progress_edit(state, media_id, progress, total)
                 .map_err(|e| e.to_string())?;
         }
-        let requested_repeat = repeat;
-        let (status, progress, repeat) = edit(total, before);
-        validate_entry_values(progress, score, repeat)?;
+        let explicit_completion = (st == Some(ListStatus::Completed)).then(|| {
+            let rewatch =
+                before.filter(|_| editor.is_some() || progress == total && total.is_some());
+            crate::sync_queue::ExplicitCompletion::new(progress, repeat, rewatch)
+        });
+        let (status, applied_progress, applied_repeat) =
+            if let Some(completion) = &explicit_completion {
+                validate_entry_values(progress.map(|value| value.max(0)), score, repeat)?;
+                let (progress, repeat) = completion.values(total);
+                (status.clone(), progress, repeat)
+            } else {
+                edit(total, before)
+            };
+        validate_entry_values(applied_progress, score, applied_repeat)?;
         let automatic_completion = (st.is_none() && status.as_deref() == Some("COMPLETED"))
-            .then(|| crate::sync_queue::AutomaticCompletion::new(requested_repeat));
+            .then(|| crate::sync_queue::AutomaticCompletion::new(repeat));
         Ok::<_, String>(crate::sync_queue::Patch {
             status,
-            progress,
+            progress: applied_progress,
             score,
-            repeat,
+            repeat: applied_repeat,
             automatic_completion,
+            explicit_completion,
             ..Default::default()
         })
     };
@@ -2058,7 +2094,17 @@ async fn save_entry_inner_checked_impl(
         .lock()
         .for_intent(&state.auth_intent, origin.generation);
     // A cache miss may already exist remotely.
-    let saved = if before.is_none() {
+    let saved = if let Some(error) = lookup_error {
+        queue_after_progress_lookup(
+            state,
+            origin,
+            &expected_token,
+            media_id,
+            initial_patch,
+            before,
+            error,
+        )?
+    } else if before.is_none() {
         let existing = origin
             .account_id
             .map(|account| state.db.pending_change(account, media_id))
@@ -2083,7 +2129,7 @@ async fn save_entry_inner_checked_impl(
                 );
             }
         }
-        drop(_write);
+        drop(write);
         let result = if existing.is_some() && al.verified_account() != origin.account_id {
             // Merge edits into the saved baseline until the token owner is known.
             Ok((None, None))
@@ -2216,7 +2262,7 @@ async fn save_entry_inner_checked_impl(
             media_id,
             initial_patch,
             EntrySave::Manual,
-            _write,
+            write,
         )
         .await?
     };
@@ -2683,14 +2729,7 @@ async fn save_entry_unlocked(
                             Err(removal_err) => {
                                 pending.mark_media_missing();
                                 let fallback_err = match state.db.durable_write(|tx| {
-                                    tx.execute(
-                                        "INSERT OR REPLACE INTO pending_change (account_id,media_id,payload) VALUES (?,?,?)",
-                                        rusqlite::params![
-                                            *account,
-                                            pending.media_id,
-                                            serde_json::to_string(pending)?
-                                        ],
-                                    )?;
+                                    Db::write_pending(tx, *account, pending)?;
                                     tx.execute(
                                         "DELETE FROM list_entry WHERE media_id = ?",
                                         [media_id],
@@ -3067,6 +3106,135 @@ pub async fn set_progress(
     Ok(entry)
 }
 
+fn progress_changed(expected: i64, actual: i64) -> String {
+    format!("Progress changed from {expected} to {actual}. Review this entry before saving.")
+}
+
+/// Caller holds remote_lock through the lookup and save.
+async fn check_remote_progress<'a>(
+    state: &'a AppState,
+    origin: crate::EventOrigin,
+    token: &Option<String>,
+    mut write: tokio::sync::MutexGuard<'a, ()>,
+    entry: &ListEntry,
+    identity: &crate::EntryIdentity,
+) -> Result<
+    (
+        tokio::sync::MutexGuard<'a, ()>,
+        ControlFlow<ListEntry, Option<String>>,
+    ),
+    String,
+> {
+    let media_id = entry.media_id;
+    let Some(account) = origin.account_id else {
+        return Ok((write, ControlFlow::Continue(None)));
+    };
+    // Existing queued edits check their baseline on replay.
+    if state
+        .db
+        .pending_change(account, media_id)
+        .map_err(|e| e.to_string())?
+        .is_some_and(|pending| !pending.needs_cleanup_only())
+    {
+        return Ok((write, ControlFlow::Continue(None)));
+    }
+    let al = state
+        .anilist
+        .lock()
+        .for_intent(&state.auth_intent, origin.generation);
+    let format = state.cached_score_format()?;
+    drop(write);
+    let result = match crate::sync_queue::verify_write_account(state, origin, &al, account).await {
+        Ok(()) => {
+            al.entry_by_media_id_with_episodes(media_id, format.as_deref())
+                .await
+        }
+        Err(error) => Err(error),
+    };
+    write = state.entry_lock.lock().await;
+    check_write_origin(state, origin, token)?;
+    let current = crate::sync_queue::current_entry(state, media_id).map_err(|e| e.to_string())?;
+    match current {
+        None => return Err("the entry is no longer on your list".into()),
+        Some(current) if !identity.matches(&current) || current.progress != entry.progress => {
+            return Ok((write, ControlFlow::Break(current)));
+        }
+        Some(_) => {}
+    }
+    if state
+        .db
+        .pending_change(account, media_id)
+        .map_err(|e| e.to_string())?
+        .is_some_and(|pending| !pending.needs_cleanup_only())
+    {
+        return Err("Your AniList entry changed. Review before saving.".into());
+    }
+    let (remote, total) = match result {
+        Ok(pair) => pair,
+        Err(error) if anilist::media_not_found(&error) => {
+            let intent = write_origin_guard(state, origin, token)?;
+            crate::sync_queue::mark_media_missing_from(state, origin, intent, media_id, true)
+                .map_err(|e| e.to_string())?;
+            return Err(MEDIA_GONE.into());
+        }
+        Err(error) if anilist::is_retryable(&error) => {
+            return Ok((write, ControlFlow::Continue(Some(error.to_string()))));
+        }
+        Err(error) => return Err(write_err(state, origin, token, &error)),
+    };
+    let remote = remote.map(|saved| {
+        let mut remote = crate::sync_queue::remote_entry(media_id, saved);
+        if remote.id == entry.id {
+            remote.queued_creation.clone_from(&entry.queued_creation);
+        }
+        remote
+    });
+    let intent = write_origin_guard(state, origin, token)?;
+    state
+        .db
+        .durable_write_with_episode_total(media_id, total, |tx| match &remote {
+            Some(entry) => Db::write_entry(tx, entry),
+            None => Db::delete_entry_from(tx, media_id),
+        })
+        .map_err(|e| e.to_string())?;
+    drop(intent);
+    state.refresh_matchers();
+    let Some(mut remote) = remote else {
+        state.clear_tracking_prompt_for_media(origin, media_id);
+        state.emit_from(
+            origin,
+            crate::EventKind::PendingChanged(Some(vec![media_id])),
+        );
+        return Err("the entry is no longer on your list".into());
+    };
+    if !identity.matches(&remote) || remote.progress != entry.progress {
+        remote.media = state.db.get_media(media_id).map_err(|e| e.to_string())?;
+        state.clear_tracking_prompt_if_advanced(origin, &remote);
+        return Ok((write, ControlFlow::Break(remote)));
+    }
+    Ok((write, ControlFlow::Continue(None)))
+}
+
+fn queue_after_progress_lookup(
+    state: &AppState,
+    origin: crate::EventOrigin,
+    token: &Option<String>,
+    media_id: i64,
+    patch: crate::sync_queue::Patch,
+    entry: Option<ListEntry>,
+    error: String,
+) -> Result<ListEntry, String> {
+    let intent = write_origin_guard(state, origin, token)?;
+    let (account, mut pending, _) =
+        crate::sync_queue::prepare_entry(state, media_id, patch, None, entry.as_ref())
+            .map_err(|e| e.to_string())?
+            .ok_or(AUTH_REPLACED)?;
+    if !pending.conflict {
+        pending.error = Some(error);
+    }
+    crate::sync_queue::commit_pending_projection(state, origin, intent, account, &pending, entry)
+}
+
 impl crate::Core {
     /// A baseline conflict breaks with the current entry and skips the write.
     pub async fn set_list_progress(
@@ -3133,74 +3301,16 @@ async fn set_progress_inner_with_origin(
             return Ok((ControlFlow::Break(entry), origin));
         }
     }
-    // Existing queued edits check their baseline on replay.
-    let lookup_error = match target.as_ref().zip(origin.account_id) {
-        Some(((_, identity), account))
-            if state
-                .db
-                .pending_change(account, media_id)
-                .map_err(|e| e.to_string())?
-                .is_none_or(|pending| pending.needs_cleanup_only()) =>
-        {
-            let al = state
-                .anilist
-                .lock()
-                .for_intent(&state.auth_intent, origin.generation);
-            let format = state.cached_score_format()?;
-            drop(write);
-            let result =
-                match crate::sync_queue::verify_write_account(state, origin, &al, account).await {
-                    Ok(()) => {
-                        al.entry_by_media_id_with_episodes(media_id, format.as_deref())
-                            .await
-                    }
-                    Err(error) => Err(error),
-                };
-            write = state.entry_lock.lock().await;
-            check_write_origin(state, origin, &expected_token)?;
-            match result {
-                Ok((remote, total)) => {
-                    let remote = remote.map(|saved| {
-                        let mut remote = crate::sync_queue::remote_entry(media_id, saved);
-                        if remote.id == entry.id {
-                            remote.queued_creation.clone_from(&entry.queued_creation);
-                        }
-                        remote
-                    });
-                    let intent = write_origin_guard(state, origin, &expected_token)?;
-                    state
-                        .db
-                        .durable_write_with_episode_total(media_id, total, |tx| match &remote {
-                            Some(entry) => Db::write_entry(tx, entry),
-                            None => Db::delete_entry_from(tx, media_id),
-                        })
-                        .map_err(|e| e.to_string())?;
-                    drop(intent);
-                    state.refresh_matchers();
-                    let Some(mut remote) = remote else {
-                        state.clear_tracking_prompt_for_media(origin, media_id);
-                        return Err("the entry is no longer on your list".into());
-                    };
-                    if !identity.matches(&remote) || expected != Some(remote.progress) {
-                        remote.media = state.db.get_media(media_id).map_err(|e| e.to_string())?;
-                        state.clear_tracking_prompt_if_advanced(origin, &remote);
-                        return Ok((ControlFlow::Break(remote), origin));
-                    }
-                    None
-                }
-                Err(error) if anilist::media_not_found(&error) => {
-                    let intent = write_origin_guard(state, origin, &expected_token)?;
-                    crate::sync_queue::mark_media_missing_from(
-                        state, origin, intent, media_id, true,
-                    )
-                    .map_err(|e| e.to_string())?;
-                    return Err(MEDIA_GONE.into());
-                }
-                Err(error) if anilist::is_retryable(&error) => Some(error.to_string()),
-                Err(error) => return Err(write_err(state, origin, &expected_token, &error)),
-            }
+    let lookup_error = if let Some((_, identity)) = target.as_ref() {
+        let outcome;
+        (write, outcome) =
+            check_remote_progress(state, origin, &expected_token, write, &entry, identity).await?;
+        match outcome {
+            ControlFlow::Break(current) => return Ok((ControlFlow::Break(current), origin)),
+            ControlFlow::Continue(error) => error,
         }
-        _ => None,
+    } else {
+        None
     };
     let w = compute_set_progress(state, media_id, progress)?;
     crate::sync_queue::validate_progress_edit(state, media_id, Some(progress), Some(w.progress))
@@ -3216,19 +3326,14 @@ async fn set_progress_inner_with_origin(
     };
     validate_entry_values(patch.progress, patch.score, patch.repeat)?;
     let entry = if let Some(error) = lookup_error {
-        let intent = write_origin_guard(state, origin, &expected_token)?;
-        let (account, mut pending, _) =
-            crate::sync_queue::prepare_entry(state, media_id, patch, None, Some(&entry))
-                .map_err(|e| e.to_string())?
-                .ok_or(AUTH_REPLACED)?;
-        pending.error = Some(error);
-        crate::sync_queue::commit_pending_projection(
+        queue_after_progress_lookup(
             state,
             origin,
-            intent,
-            account,
-            &pending,
+            &expected_token,
+            media_id,
+            patch,
             Some(entry),
+            error,
         )?
     } else {
         save_entry_unlocked(state, origin, media_id, patch, EntrySave::Manual, write).await?
@@ -4582,14 +4687,14 @@ impl crate::Core {
         notes: Option<String>,
         started_at: Option<FuzzyDate>,
         completed_at: Option<FuzzyDate>,
-        custom_lists: Option<Vec<String>>,
+        custom_lists: Option<crate::CustomListEdits>,
     ) -> Result<EntryDetails, String> {
         update_entry_details_target(
             media_id,
             notes,
             started_at,
             completed_at,
-            custom_lists,
+            custom_lists.map(CustomListUpdate::Edit),
             Some(target),
             &self.state,
         )
@@ -4755,11 +4860,16 @@ async fn update_entry_details_inner(
         notes,
         started_at,
         completed_at,
-        custom_lists,
+        custom_lists.map(CustomListUpdate::Replace),
         None,
         state,
     )
     .await
+}
+
+enum CustomListUpdate {
+    Edit(crate::CustomListEdits),
+    Replace(Vec<String>),
 }
 
 async fn update_entry_details_target(
@@ -4767,7 +4877,7 @@ async fn update_entry_details_target(
     notes: Option<String>,
     started_at: Option<FuzzyDate>,
     completed_at: Option<FuzzyDate>,
-    custom_lists: Option<Vec<String>>,
+    custom_lists: Option<CustomListUpdate>,
     target: Option<crate::EntryEditTarget>,
     state: &AppState,
 ) -> Result<EntryDetails, String> {
@@ -4793,7 +4903,7 @@ async fn update_entry_details_target(
     let _guard = state.entry_lock.lock().await;
     check_write_origin(state, origin, &expected_token)?;
     let key = format!("entry_details:{}:{media_id}", user.id);
-    let (entry_id, current) = match result {
+    let (entry_id, mut current) = match result {
         Ok(Some(details)) => details,
         Ok(None) => {
             let _intent = write_origin_guard(state, origin, &expected_token)?;
@@ -4807,11 +4917,22 @@ async fn update_entry_details_target(
         }
         Err(e) => return Err(write_err(state, origin, &expected_token, &e)),
     };
-    if editor_id.is_some_and(|id| id != entry_id) {
+    let editor_changed = editor_id.is_some_and(|id| id != entry_id);
+    if editor_changed
+        || read_cached_entry_details(&state.db, &key)
+            .is_some_and(|cached| cached.entry_id != entry_id)
+    {
         let _intent = write_origin_guard(state, origin, &expected_token)?;
-        invalidate_entry_details(&state.db, &key)?;
+        current.cached_at = Some(chrono::Utc::now().timestamp());
+        cache_entry_details(&state.db, user.id, media_id, entry_id, &current);
+    }
+    if editor_changed {
         return Err(EDITOR_ENTRY_CHANGED.into());
     }
+    let custom_lists = custom_lists.map(|update| match update {
+        CustomListUpdate::Edit(edits) => edits.apply(current.custom_lists.clone()),
+        CustomListUpdate::Replace(lists) => lists,
+    });
     if custom_lists.as_ref().is_some_and(|lists| {
         lists
             .iter()
@@ -5782,6 +5903,42 @@ mod tests {
 }
 
 #[cfg(test)]
+pub(super) struct TestDirectory(pub(super) std::path::PathBuf);
+
+#[cfg(test)]
+impl TestDirectory {
+    pub(super) fn new() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        #[cfg(unix)]
+        let builder = {
+            use std::os::unix::fs::DirBuilderExt;
+            let mut builder = std::fs::DirBuilder::new();
+            builder.mode(0o700);
+            builder
+        };
+        #[cfg(not(unix))]
+        let builder = std::fs::DirBuilder::new();
+        loop {
+            let n = NEXT.fetch_add(1, Ordering::Relaxed);
+            let path =
+                std::env::temp_dir().join(format!("kurisu-commands-{}-{n}", std::process::id()));
+            match builder.create(&path) {
+                Ok(()) => return Self(path),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => panic!("create command fixture: {error}"),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestDirectory {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[cfg(test)]
 mod regression_tests {
     use super::*;
     use serde_json::json;
@@ -6573,7 +6730,7 @@ mod regression_tests {
                 .execute_batch("PRAGMA journal_mode = DELETE; CREATE TABLE barrier (x INTEGER);")
                 .unwrap();
             {
-                let conn = state.db.0.lock();
+                let mut conn = state.db.0.lock();
                 conn.execute(
                     "ATTACH DATABASE ?1 AS gate_db",
                     [gate_path.to_str().unwrap()],
@@ -6705,21 +6862,8 @@ mod regression_tests {
 
     #[tokio::test]
     async fn uncached_removal_failure_survives_reopen_and_account_switch() {
-        struct Directory(std::path::PathBuf);
-        impl Drop for Directory {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_dir_all(&self.0);
-            }
-        }
         for lookup_fails in [true, false] {
-            let directory = Directory(std::env::temp_dir().join(format!(
-                    "kurisu-uncached-removal-{}-{}-{lookup_fails}",
-                    std::process::id(),
-                    std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .unwrap()
-                        .as_nanos()
-                )));
+            let directory = TestDirectory::new();
             let path = directory.0.join("kurisu.db");
             let lookup = (
                 200,
@@ -6969,21 +7113,8 @@ mod regression_tests {
 
     #[tokio::test]
     async fn removal_pins_resolved_target_across_reopen_and_cache_change() {
-        struct Directory(std::path::PathBuf);
-        impl Drop for Directory {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_dir_all(&self.0);
-            }
-        }
         for background in [false, true] {
-            let directory = Directory(std::env::temp_dir().join(format!(
-                    "kurisu-removal-target-{}-{}",
-                    std::process::id(),
-                    std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .unwrap()
-                        .as_nanos()
-                )));
+            let directory = TestDirectory::new();
             let path = directory.0.join("removal.db");
             let live = json!({"data":{"Media":{"id":1,"mediaListEntry":{"id":33,"mediaId":1,"status":"CURRENT","progress":9,"repeat":0,"score":80}}}});
             let (api, mut requests) = anilist::mock_api(vec![
@@ -7342,20 +7473,7 @@ mod regression_tests {
 
     #[tokio::test]
     async fn removal_survives_failed_acknowledgement_and_reopen_without_replaying_add() {
-        struct Directory(std::path::PathBuf);
-        impl Drop for Directory {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_dir_all(&self.0);
-            }
-        }
-        let directory = Directory(std::env::temp_dir().join(format!(
-                "kurisu-removal-{}-{}",
-                std::process::id(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .as_nanos()
-            )));
+        let directory = TestDirectory::new();
         let path = directory.0.join("removal.db");
         let (api, mut requests) = anilist::mock_api(vec![
             (
@@ -9693,6 +9811,188 @@ mod feature_cache_tests {
     }
 
     #[tokio::test]
+    async fn incomplete_details_lookup_preserves_the_verified_snapshot() {
+        for incomplete in [
+            json!({"data":{"Media":null}}),
+            json!({
+                "data":{"Viewer":null,"Media":{"id":1,"mediaListEntry":{
+                    "id":22,"mediaId":1,"notes":"Remote note","startedAt":null,
+                    "completedAt":null,"customLists":{}
+                }}},
+                "errors":[{"message":"Not Found","status":404,"path":["Viewer"]}]
+            }),
+        ] {
+            let (api, mut requests) =
+                anilist::mock_api(vec![(200, incomplete.clone()), (200, incomplete)]).await;
+            let state = state(api);
+            pending_progress(&state);
+            let cached = EntryDetails {
+                notes: "Cached note".into(),
+                started_at: Some(FuzzyDate {
+                    year: Some(2024),
+                    ..Default::default()
+                }),
+                completed_at: Some(FuzzyDate {
+                    year: Some(2025),
+                    ..Default::default()
+                }),
+                custom_lists: vec!["Favorites".into()],
+                cached_at: Some(100),
+                ..Default::default()
+            };
+            cache_entry_details(&state.db, 7, 1, 22, &cached);
+            let key = "entry_details:7:1";
+            let saved = state.db.get_setting(key).unwrap();
+
+            let details = get_entry_details_inner(1, &state).await.unwrap();
+            assert_eq!(details.notes, cached.notes);
+            assert_eq!(details.started_at, cached.started_at);
+            assert_eq!(details.completed_at, cached.completed_at);
+            assert_eq!(details.custom_lists, cached.custom_lists);
+            assert_eq!(details.cached_at, cached.cached_at);
+            assert!(details.warning.is_some());
+            assert!(
+                update_entry_details_inner(1, Some("Draft".into()), None, None, None, &state)
+                    .await
+                    .is_err()
+            );
+            assert_eq!(state.db.get_setting(key).unwrap(), saved);
+            assert_eq!(state.db.pending(7).unwrap()[0].patch.progress, Some(4));
+            for _ in 0..2 {
+                let lookup = requests.try_recv().unwrap();
+                assert!(lookup["query"].as_str().unwrap().starts_with("query"));
+                assert_eq!(lookup["variables"], json!({"id":1}));
+            }
+            assert!(requests.try_recv().is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn stale_editor_preflight_keeps_verified_replacement_details() {
+        let replacement = |notes| {
+            json!({"data":{"Media":{"id":1,"mediaListEntry":{
+                "id":33,"mediaId":1,"notes":notes,
+                "startedAt":null,"completedAt":null,"customLists":{}
+            }}}})
+        };
+        let unavailable = json!({"errors":[{"message":"Unavailable"}]});
+        let (api, mut requests) = anilist::mock_api(vec![
+            (200, replacement("Replacement note")),
+            (200, replacement("Refreshed replacement note")),
+            (503, unavailable.clone()),
+            (503, unavailable),
+        ])
+        .await;
+        let state = state(api);
+        pending_progress(&state);
+        let original = state.db.get_entry(1).unwrap().unwrap();
+        let target = crate::EntryEditTarget {
+            account_id: Some(7),
+            identity: crate::EntryIdentity::Remote(22),
+        };
+        assert_eq!(
+            get_entry_details_target(1, Some(target.clone()), &state)
+                .await
+                .unwrap_err(),
+            EDITOR_ENTRY_CHANGED
+        );
+        let key = "entry_details:7:1";
+        let cached = read_cached_entry_details(&state.db, key).unwrap();
+        assert_eq!(cached.entry_id, 33);
+        assert_eq!(cached.details.notes, "Replacement note");
+
+        let error = update_entry_details_target(
+            1,
+            Some("Stale draft".into()),
+            None,
+            None,
+            None,
+            Some(target.clone()),
+            &state,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error, EDITOR_ENTRY_CHANGED);
+        assert!(get_entry_details_target(1, Some(target), &state)
+            .await
+            .unwrap_err()
+            .contains("503"));
+        let cached = read_cached_entry_details(&state.db, key).unwrap();
+        assert_eq!(cached.entry_id, 33);
+        assert_eq!(cached.details.notes, "Refreshed replacement note");
+        assert!(cached.details.cached_at.is_some());
+
+        state
+            .db
+            .upsert_entry(&ListEntry {
+                id: Some(33),
+                ..original
+            })
+            .unwrap();
+        let details = get_entry_details_inner(1, &state).await.unwrap();
+        assert_eq!(details.notes, cached.details.notes);
+        assert_eq!(details.cached_at, cached.details.cached_at);
+        assert!(details.warning.is_some());
+        for _ in 0..4 {
+            let lookup = requests.try_recv().unwrap();
+            assert!(lookup["query"].as_str().unwrap().starts_with("query"));
+            assert_eq!(lookup["variables"], json!({"id":1}));
+        }
+        assert!(requests.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn failed_metadata_write_does_not_restore_notes_for_a_replaced_entry() {
+        let replacement = json!({"id":33,"mediaId":1,"notes":"Replacement note",
+            "startedAt":null,"completedAt":null,"customLists":{}});
+        let unavailable = json!({"errors":[{"message":"Unavailable"}]});
+        let (api, mut requests) = anilist::mock_api(vec![
+            (
+                200,
+                json!({"data":{"Media":{"id":1,"mediaListEntry":replacement}}}),
+            ),
+            (503, unavailable.clone()),
+            (503, unavailable),
+        ])
+        .await;
+        let state = state(api);
+        pending_progress(&state);
+        cache_entry_details(
+            &state.db,
+            7,
+            1,
+            22,
+            &EntryDetails {
+                notes: "Removed entry note".into(),
+                ..Default::default()
+            },
+        );
+
+        let error =
+            update_entry_details_inner(1, Some("Requested note".into()), None, None, None, &state)
+                .await
+                .unwrap_err();
+        assert!(error.contains("503"), "{error}");
+        assert!(get_entry_details_inner(1, &state)
+            .await
+            .unwrap_err()
+            .contains("503"));
+        let cached = read_cached_entry_details(&state.db, "entry_details:7:1").unwrap();
+        assert_eq!(
+            (cached.entry_id, cached.details.notes.as_str()),
+            (33, "Replacement note")
+        );
+        assert_eq!(state.db.pending(7).unwrap()[0].patch.progress, Some(4));
+        assert_eq!(requests.try_recv().unwrap()["variables"], json!({"id":1}));
+        assert_eq!(
+            requests.try_recv().unwrap()["variables"],
+            json!({"id":33,"notes":"Requested note"})
+        );
+        assert_eq!(requests.try_recv().unwrap()["variables"], json!({"id":1}));
+        assert!(requests.try_recv().is_err());
+    }
+
+    #[tokio::test]
     async fn unconfirmed_metadata_save_drops_cache_for_a_replaced_entry() {
         let replacement = json!({"id":33,"mediaId":1,"notes":"Replacement note",
             "startedAt":null,"completedAt":null,"customLists":{}});
@@ -10219,18 +10519,41 @@ mod persistence_tests {
             .contains("503"));
     }
 
-    fn state(mut api: AniList) -> Arc<AppState> {
-        api.record_viewer(7);
+    fn seed_entry(db: &Db, status: &str, progress: i64) -> User {
         let user = User {
             id: 7,
             name: "Tester".into(),
             score_format: Some("POINT_100".into()),
             ..Default::default()
         };
-        let state = Arc::new(AppState {
+        db.replace_account("test-session", &user).unwrap();
+        db.upsert_media(&Media {
+            id: 1,
+            episodes: Some(12),
+            ..Default::default()
+        })
+        .unwrap();
+        db.upsert_entry(&ListEntry {
+            id: Some(22),
+            media_id: 1,
+            status: status.into(),
+            progress,
+            repeat: 2,
+            score: Some(70.0),
+            ..Default::default()
+        })
+        .unwrap();
+        user
+    }
+
+    fn state(mut api: AniList) -> Arc<AppState> {
+        api.record_viewer(7);
+        let db = Db::open(std::path::Path::new(":memory:")).unwrap();
+        let user = seed_entry(&db, "COMPLETED", 12);
+        Arc::new(AppState {
             anilist: Mutex::new(api),
-            db: Arc::new(Db::open(std::path::Path::new(":memory:")).unwrap()),
-            user: Mutex::new(Some(user.clone())),
+            db: Arc::new(db),
+            user: Mutex::new(Some(user)),
             auth_intent: tokio::sync::watch::channel(0).0,
             entry_lock: Default::default(),
             remote_lock: Default::default(),
@@ -10240,29 +10563,7 @@ mod persistence_tests {
             last_auth_expired: Mutex::new(None),
             last_now_playing: Mutex::new(None),
             last_tracking_prompt: Mutex::new(None),
-        });
-        state.db.replace_account("test-session", &user).unwrap();
-        state
-            .db
-            .upsert_media(&Media {
-                id: 1,
-                episodes: Some(12),
-                ..Default::default()
-            })
-            .unwrap();
-        state
-            .db
-            .upsert_entry(&ListEntry {
-                id: Some(22),
-                media_id: 1,
-                status: "COMPLETED".into(),
-                progress: 12,
-                repeat: 2,
-                score: Some(70.0),
-                ..Default::default()
-            })
-            .unwrap();
-        state
+        })
     }
 
     fn remote() -> serde_json::Value {
@@ -10350,7 +10651,7 @@ mod persistence_tests {
 
     #[tokio::test]
     async fn list_sync_continues_after_a_conflicting_reply_and_a_new_total_allows_an_override() {
-        use crate::sync_queue::{resolve_pending_change, stage, Patch};
+        use crate::sync_queue::{resolve_pending_change, stage, ExplicitCompletion, Patch};
 
         let mut second = remote();
         second["id"] = json!(23);
@@ -10397,6 +10698,8 @@ mod persistence_tests {
                 Patch {
                     status: (media_id == 1).then(|| "COMPLETED".into()),
                     progress: Some(progress),
+                    explicit_completion: (media_id == 1)
+                        .then(|| ExplicitCompletion::new(Some(progress), None, None)),
                     ..Default::default()
                 },
             )
@@ -12424,6 +12727,325 @@ mod persistence_tests {
         assert_eq!(save(2, 0, target).await.unwrap_err(), EDITOR_ENTRY_CHANGED);
         assert_eq!(state.db.get_entry(2).unwrap().unwrap().repeat, 1);
         assert!(state.db.pending_change(7, 2).unwrap().unwrap().conflict);
+        assert!(requests.try_recv().is_err());
+    }
+
+    fn editor_fixture(api: AniList, status: &str) -> (TestDirectory, crate::Core) {
+        let dir = TestDirectory::new();
+        let db = Db::open(&dir.0.join("kurisu.db")).unwrap();
+        seed_entry(&db, status, 3);
+        drop(db);
+        let core = open_editor_profile(&dir, api);
+        (dir, core)
+    }
+
+    fn open_editor_profile(dir: &TestDirectory, mut api: AniList) -> crate::Core {
+        let core = crate::Core::open(
+            dir.0.clone(),
+            tokio::runtime::Handle::current(),
+            Arc::new(crate::core_tests::TestPlatform),
+        )
+        .unwrap();
+        api.set_token(core.state().anilist.lock().token());
+        api.record_viewer(7);
+        *core.state().anilist.lock() = api;
+        core
+    }
+
+    fn editor_target() -> crate::EntryEditTarget {
+        crate::EntryEditTarget {
+            account_id: Some(7),
+            identity: crate::EntryIdentity::Remote(22),
+        }
+    }
+
+    #[tokio::test]
+    async fn editor_progress_checks_anilist_before_saving_or_queues_offline() {
+        for (remote_progress, offline) in [(9, false), (3, false), (3, true)] {
+            let mut current = remote();
+            current["status"] = json!("CURRENT");
+            current["progress"] = json!(remote_progress);
+            let mut responses = if offline {
+                vec![(503, json!({"errors":[{"message":"Unavailable"}]}))]
+            } else {
+                vec![(
+                    200,
+                    json!({"data":{"Media":{"id":1,"episodes":12,"mediaListEntry":current}}}),
+                )]
+            };
+            if !offline && remote_progress == 3 {
+                current["progress"] = json!(4);
+                responses.push((200, json!({"data":{"SaveMediaListEntry":current}})));
+            }
+            let (api, mut requests) = anilist::mock_api(responses).await;
+            let (_dir, core) = editor_fixture(api, "CURRENT");
+            let state = core.state();
+            let result = core
+                .update_editor_entry(
+                    1,
+                    editor_target(),
+                    None,
+                    Some(4),
+                    None,
+                    None,
+                    3,
+                    Some("POINT_100".into()),
+                )
+                .await;
+            let lookup = requests.try_recv().unwrap();
+            assert!(lookup["query"].as_str().unwrap().contains("mediaListEntry"));
+            let pending = state.db.pending_change(7, 1).unwrap();
+            if offline {
+                assert_eq!(result.unwrap().progress, 4);
+                let pending = pending.unwrap();
+                assert_eq!(pending.base.unwrap().progress, 3);
+                assert_eq!(pending.patch.progress, Some(4));
+            } else if remote_progress == 3 {
+                assert_eq!(result.unwrap().progress, 4);
+                assert_eq!(requests.try_recv().unwrap()["variables"]["progress"], 4);
+                assert!(pending.is_none());
+            } else {
+                assert!(result.unwrap_err().contains("Progress changed from 3 to 9"));
+                assert_eq!(state.db.get_entry(1).unwrap().unwrap().progress, 9);
+                assert!(pending.is_none());
+            }
+            assert!(requests.try_recv().is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn editor_progress_lookup_preserves_an_edit_queued_while_it_waited() {
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let mut before = remote();
+        before["status"] = json!("CURRENT");
+        before["progress"] = json!(3);
+        let (api, mut requests) = anilist::mock_api_gated(
+            vec![(
+                200,
+                json!({"data":{"Media":{"id":1,"episodes":15,"mediaListEntry":before}}}),
+            )],
+            Some(gate.clone()),
+        )
+        .await;
+        let (_dir, core) = editor_fixture(api, "CURRENT");
+        let state = core.state();
+        let editing = core.clone();
+        let mut task = tokio::spawn(async move {
+            editing
+                .update_editor_entry(
+                    1,
+                    editor_target(),
+                    None,
+                    Some(4),
+                    None,
+                    None,
+                    3,
+                    Some("POINT_100".into()),
+                )
+                .await
+        });
+        let lookup = identity_request_while_running(&mut requests, &mut task).await;
+        assert_eq!(lookup["variables"]["mediaId"], 1);
+        {
+            let _writer = tokio::time::timeout(Duration::from_secs(5), state.entry_lock.lock())
+                .await
+                .unwrap();
+            crate::sync_queue::stage(
+                state,
+                1,
+                crate::sync_queue::Patch {
+                    repeat: Some(7),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .unwrap();
+        }
+        gate.add_permits(2);
+        assert!(task
+            .await
+            .unwrap()
+            .unwrap_err()
+            .contains("Review before saving"));
+        assert!(requests.try_recv().is_err());
+        let pending = state.db.pending_change(7, 1).unwrap().unwrap();
+        assert_eq!(pending.patch.repeat, Some(7));
+        assert_eq!(pending.patch.progress, None);
+        assert_eq!(state.db.get_entry(1).unwrap().unwrap().progress, 3);
+        assert_eq!(state.db.episode_total(1).unwrap(), Some(12));
+    }
+
+    #[tokio::test]
+    async fn editor_completion_uses_the_reported_total_and_omits_unknown_progress() {
+        for total in [None, Some(15)] {
+            let mut before = remote();
+            before["status"] = json!("REPEATING");
+            before["progress"] = json!(3);
+            let mut after = before.clone();
+            after["status"] = json!("COMPLETED");
+            after["progress"] = json!(total.unwrap_or(3));
+            if total.is_some() {
+                after["repeat"] = json!(3);
+            }
+            let (api, mut requests) = anilist::mock_api(vec![
+                (
+                    200,
+                    json!({"data":{"Media":{"id":1,"episodes":total,"mediaListEntry":before}}}),
+                ),
+                (200, json!({"data":{"SaveMediaListEntry":after}})),
+            ])
+            .await;
+            let (_dir, core) = editor_fixture(api, "REPEATING");
+            let state = core.state();
+            let result = core
+                .update_editor_entry(
+                    1,
+                    editor_target(),
+                    Some("COMPLETED".into()),
+                    None,
+                    None,
+                    None,
+                    3,
+                    Some("POINT_100".into()),
+                )
+                .await
+                .unwrap();
+            assert_eq!(result.progress, total.unwrap_or(3));
+            assert_eq!(state.db.episode_total(1).unwrap(), total);
+            requests.try_recv().unwrap();
+            let write = requests.try_recv().unwrap();
+            assert_eq!(write["variables"]["status"], "COMPLETED");
+            assert_eq!(
+                write["variables"].get("progress"),
+                total.map(|value| json!(value)).as_ref()
+            );
+            assert_eq!(
+                write["variables"].get("repeat"),
+                total.map(|_| json!(3)).as_ref()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn offline_editor_completion_replays_entered_values_and_derives_the_rest() {
+        for (total, progress, repeat, sent_progress, sent_repeat) in [
+            (None, None, None, None, None),
+            (None, Some(4), Some(7), Some(4), Some(7)),
+            (Some(15), Some(4), None, Some(15), Some(3)),
+            (Some(2), None, None, Some(2), None),
+        ] {
+            let mut before = remote();
+            before["status"] = json!("REPEATING");
+            before["progress"] = json!(3);
+            let mut after = before.clone();
+            after["status"] = json!("COMPLETED");
+            after["progress"] = json!(sent_progress.unwrap_or(3));
+            after["repeat"] = json!(sent_repeat.unwrap_or(2));
+            let (offline, mut offline_requests) =
+                anilist::mock_api(vec![(503, json!({"errors":[{"message":"Unavailable"}]}))]).await;
+            let (api, mut requests) = anilist::mock_api(vec![
+                (
+                    200,
+                    json!({"data":{"Media":{"id":1,"episodes":total,"mediaListEntry":before}}}),
+                ),
+                (200, json!({"data":{"SaveMediaListEntry":after}})),
+            ])
+            .await;
+            let (dir, core) = editor_fixture(offline, "REPEATING");
+            let state = core.state();
+            let saved = core
+                .update_editor_entry(
+                    1,
+                    editor_target(),
+                    Some("COMPLETED".into()),
+                    progress,
+                    None,
+                    repeat,
+                    3,
+                    Some("POINT_100".into()),
+                )
+                .await
+                .unwrap();
+            assert_eq!((saved.progress, saved.repeat), (12, repeat.unwrap_or(3)));
+            if total.is_none() {
+                state.db.cache_episode_total(1, None).unwrap();
+                let projected = crate::sync_queue::current_entry(state, 1).unwrap().unwrap();
+                assert_eq!(
+                    (projected.progress, projected.repeat),
+                    (progress.unwrap_or(3), repeat.unwrap_or(2))
+                );
+            }
+
+            assert_eq!(
+                offline_requests.try_recv().unwrap()["variables"]["mediaId"],
+                1
+            );
+            assert!(offline_requests.try_recv().is_err());
+            drop(core);
+            let reopened = open_editor_profile(&dir, api);
+            assert_eq!(reopened.get_pending_changes().await.unwrap().len(), 1);
+            assert!(reopened.sync_pending_changes().await.unwrap().is_empty());
+            assert_eq!(requests.try_recv().unwrap()["variables"]["mediaId"], 1);
+            let write = requests.try_recv().unwrap();
+            let vars = &write["variables"];
+            assert_eq!(vars["status"], "COMPLETED");
+            assert_eq!(
+                vars.get("progress"),
+                sent_progress.map(|value| json!(value)).as_ref()
+            );
+            assert_eq!(
+                vars.get("repeat"),
+                sent_repeat.map(|value| json!(value)).as_ref()
+            );
+            assert!(requests.try_recv().is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn editor_custom_list_edits_preserve_unrelated_remote_memberships() {
+        let entry = json!({
+            "id":22,"mediaId":1,"notes":"","startedAt":null,"completedAt":null,
+            "customLists":{"A":true,"B":false,"C":true,"D":true},
+        });
+        let mut saved = entry.clone();
+        saved["customLists"] = json!({"A":true,"B":true,"C":true,"D":false});
+        let (api, mut requests) = anilist::mock_api(vec![
+            (
+                200,
+                json!({"data":{
+                    "Media":{"id":1,"mediaListEntry":entry},
+                    "Viewer":{"mediaListOptions":{"animeList":{"customLists":["A","B","C","D"]}}}
+                }}),
+            ),
+            (200, json!({"data":{"SaveMediaListEntry":saved}})),
+        ])
+        .await;
+        let (_dir, core) = editor_fixture(api, "CURRENT");
+        let details = core
+            .update_editor_entry_details(
+                1,
+                editor_target(),
+                None,
+                None,
+                None,
+                crate::CustomListEdits::between(
+                    &["A".into(), "D".into()],
+                    &["A".into(), "B".into()],
+                ),
+            )
+            .await
+            .unwrap();
+        assert_eq!(requests.try_recv().unwrap()["variables"]["id"], 1);
+        let write = requests.try_recv().unwrap();
+        let vars = &write["variables"];
+        assert_eq!(vars["id"], 22);
+        for field in ["notes", "started", "completed"] {
+            assert!(vars.get(field).is_none(), "{field}: {vars}");
+        }
+        let mut lists: Vec<String> = serde_json::from_value(vars["lists"].clone()).unwrap();
+        lists.sort();
+        assert_eq!(lists, ["A", "B", "C"]);
+        assert_eq!(details.custom_lists, lists);
         assert!(requests.try_recv().is_err());
     }
 
@@ -15362,6 +15984,12 @@ mod persistence_tests {
         let _ = identity_request_while_running(&mut requests, &mut job).await;
 
         assert_eq!(get_entry(1, &state).await.unwrap().unwrap().progress, 1);
+        let staged_revision = crate::sync_queue::get_pending_changes(&state)
+            .await
+            .unwrap()[0]
+            .revision
+            .clone();
+        assert!(!staged_revision.is_empty());
         assert_eq!(state.matchers.lock().len(), 1);
         state.emit(crate::EventKind::TrackingPrompt(crate::TrackingPrompt {
             media_id: 1,
@@ -15391,6 +16019,13 @@ mod persistence_tests {
         assert!(error.contains("media cleanup failed"), "{error}");
         let pending = state.db.pending_change(7, 1).unwrap().unwrap();
         assert!(pending.missing_media && pending.conflict);
+        let displayed = crate::sync_queue::get_pending_changes(&state)
+            .await
+            .unwrap();
+        assert_eq!(displayed.len(), 1);
+        assert!(displayed[0].missing_media && displayed[0].conflict);
+        assert!(!displayed[0].revision.is_empty());
+        assert_ne!(displayed[0].revision, staged_revision);
         assert!(state.db.get_entry(1).unwrap().is_none());
         assert!(state.matchers.lock().is_empty());
         assert!(state.retained_tracking_prompt().is_none());

@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 
 static int selected(const char *operation, const char *path) {
@@ -110,8 +111,30 @@ int rename(const char *source, const char *destination) {
     return result;
 }
 
-int renameat2(int source_dir, const char *source, int destination_dir,
-              const char *destination, unsigned int flags) {
+static long invoke_real_renameat2(int source_dir, const char *source,
+                                  int destination_dir, const char *destination,
+                                  unsigned int flags, int via_syscall) {
+    if (!via_syscall) {
+        int (*real)(int, const char *, int, const char *, unsigned int) =
+            dlsym(RTLD_NEXT, "renameat2");
+        if (real) {
+            return real(source_dir, source, destination_dir, destination, flags);
+        }
+    }
+#ifdef SYS_renameat2
+    long (*real_syscall)(long, ...) = dlsym(RTLD_NEXT, "syscall");
+    return real_syscall(
+        SYS_renameat2, (long)source_dir, source, (long)destination_dir,
+        destination, (long)flags);
+#else
+    errno = ENOSYS;
+    return -1;
+#endif
+}
+
+static long intercept_renameat2(int source_dir, const char *source,
+                                int destination_dir, const char *destination,
+                                unsigned int flags, int via_syscall) {
     if (fault("rename", destination)) return -1;
     const char *collision = getenv("KURISU_RECOVERY_COLLISION");
     if (collision && strcmp(destination, collision) == 0) {
@@ -120,8 +143,38 @@ int renameat2(int source_dir, const char *source, int destination_dir,
         if (write(fd, "preserve collision", 18) != 18) _exit(93);
         close(fd);
     }
-    int (*real)(int, const char *, int, const char *, unsigned int) = dlsym(RTLD_NEXT, "renameat2");
-    int result = real(source_dir, source, destination_dir, destination, flags);
+    long result = invoke_real_renameat2(
+        source_dir, source, destination_dir, destination, flags, via_syscall);
     if (result == 0 && fault("renamed", destination)) return -1;
     return result;
+}
+
+int renameat2(int source_dir, const char *source, int destination_dir,
+              const char *destination, unsigned int flags) {
+    return (int)intercept_renameat2(source_dir, source, destination_dir, destination, flags, 0);
+}
+
+long syscall(long number, ...) {
+    va_list args;
+    va_start(args, number);
+#ifdef SYS_renameat2
+    if (number == SYS_renameat2) {
+        int source_dir = (int)va_arg(args, long);
+        const char *source = va_arg(args, const char *);
+        int destination_dir = (int)va_arg(args, long);
+        const char *destination = va_arg(args, const char *);
+        unsigned int flags = (unsigned int)va_arg(args, long);
+        va_end(args);
+        return intercept_renameat2(source_dir, source, destination_dir, destination, flags, 1);
+    }
+#endif
+    long a1 = va_arg(args, long);
+    long a2 = va_arg(args, long);
+    long a3 = va_arg(args, long);
+    long a4 = va_arg(args, long);
+    long a5 = va_arg(args, long);
+    long a6 = va_arg(args, long);
+    va_end(args);
+    long (*real)(long, ...) = dlsym(RTLD_NEXT, "syscall");
+    return real(number, a1, a2, a3, a4, a5, a6);
 }

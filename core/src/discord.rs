@@ -1,10 +1,11 @@
 //! Presence follows detection independently of progress tracking. Announce only matched titles.
 
 use std::path::PathBuf;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 use tokio::sync::watch;
+use tokio::time::Instant;
 
 #[path = "discord_transport.rs"]
 mod transport;
@@ -73,6 +74,7 @@ async fn run_worker(
     let mut presence = Presence::default();
     loop {
         let desired = updates.borrow_and_update().clone();
+        let enabled = desired.is_some();
         tokio::select! {
             changed = updates.changed() => {
                 presence.clear();
@@ -87,11 +89,18 @@ async fn run_worker(
             }
         }
         loop {
+            let retry_at = presence.retry_at.filter(|_| enabled);
             tokio::select! {
                 changed = updates.changed() => {
                     if changed.is_err() { return; }
                     break;
                 }
+                _ = async {
+                    match retry_at {
+                        Some(at) => tokio::time::sleep_until(at).await,
+                        None => std::future::pending().await,
+                    }
+                } => break,
                 received = async {
                     match presence.client.as_mut() {
                         Some(client) => client.receive().await,
@@ -99,17 +108,19 @@ async fn run_worker(
                     }
                 } => {
                     let result = match received {
-                        Ok(Some(payload)) => {
+                        Ok(transport::Received::Ping(payload)) => {
                             let client = presence.client.as_mut().unwrap();
                             tokio::time::timeout(deadline, client.pong(&payload)).await
                         }
-                        Ok(None) => continue,
+                        Ok(transport::Received::ActivityAccepted) => {
+                            presence.fail_count = 0;
+                            continue;
+                        }
+                        Ok(transport::Received::Other) => continue,
                         Err(error) => Ok(Err(error)),
                     };
                     if !matches!(result, Ok(Ok(()))) {
                         presence.failed(retry_delay);
-                        if updates.changed().await.is_err() { return; }
-                        break;
                     }
                 }
             }
@@ -171,7 +182,6 @@ impl Presence {
                     cover_url: d.cover_url.clone(),
                     total_episodes: d.total_episodes,
                 });
-                self.fail_count = 0;
                 self.retry_at = None;
                 Ok(())
             }
@@ -329,15 +339,24 @@ mod tests {
     }
 
     #[cfg(unix)]
-    async fn ready(socket: &mut tokio::net::UnixStream) {
+    async fn write_frame(
+        socket: &mut tokio::net::UnixStream,
+        opcode: u32,
+        body: serde_json::Value,
+    ) {
         use tokio::io::AsyncWriteExt;
-        let body = br#"{"evt":"READY"}"#;
-        socket.write_all(&1u32.to_le_bytes()).await.unwrap();
+        let body = serde_json::to_vec(&body).unwrap();
+        socket.write_all(&opcode.to_le_bytes()).await.unwrap();
         socket
             .write_all(&(body.len() as u32).to_le_bytes())
             .await
             .unwrap();
-        socket.write_all(body).await.unwrap();
+        socket.write_all(&body).await.unwrap();
+    }
+
+    #[cfg(unix)]
+    async fn ready(socket: &mut tokio::net::UnixStream) {
+        write_frame(socket, 1, json!({"evt":"READY"})).await;
     }
 
     #[cfg(unix)]
@@ -411,7 +430,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn disconnected_presence_reconnects_without_a_title_change() {
+    async fn disconnected_presence_reconnects_without_a_new_sample() {
         let path =
             std::env::temp_dir().join(format!("kurisu-discord-reconnect-{}", std::process::id()));
         let listener = tokio::net::UnixListener::bind(&path).unwrap();
@@ -429,8 +448,6 @@ mod tests {
                 ready(&mut socket).await;
                 assert_eq!(read_frame(&mut socket, 1).await["cmd"], "SET_ACTIVITY");
                 drop(socket);
-                tokio::time::sleep(Duration::from_millis(20)).await;
-                tx.send_replace(Some(playing()));
             }
         })
         .await;
@@ -485,6 +502,51 @@ mod tests {
             worker.await.unwrap();
             std::fs::remove_file(path).unwrap();
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn repeated_rejections_increase_backoff_until_activity_is_accepted() {
+        static FAILURES: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+        let path =
+            std::env::temp_dir().join(format!("kurisu-discord-rejected-{}", std::process::id()));
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let (tx, rx) = watch::channel(Some(playing()));
+        let worker = tokio::spawn(run_worker(
+            rx,
+            vec![path.clone()],
+            Duration::from_secs(1),
+            |count| {
+                FAILURES.lock().unwrap().push(count);
+                Duration::ZERO
+            },
+        ));
+        let result = tokio::time::timeout(Duration::from_secs(2), async {
+            for event in [json!("ERROR"), json!("ERROR"), Value::Null] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                read_frame(&mut socket, 0).await;
+                ready(&mut socket).await;
+                let activity = read_frame(&mut socket, 1).await;
+                write_frame(
+                    &mut socket,
+                    1,
+                    json!({"cmd": "SET_ACTIVITY", "evt": event, "nonce": activity["nonce"]}),
+                )
+                .await;
+                if event.is_null() {
+                    write_frame(&mut socket, 3, json!("after acceptance")).await;
+                    assert_eq!(read_frame(&mut socket, 4).await, "after acceptance");
+                }
+            }
+            let (mut socket, _) = listener.accept().await.unwrap();
+            read_frame(&mut socket, 0).await;
+            std::mem::take(&mut *FAILURES.lock().unwrap())
+        })
+        .await;
+        drop(tx);
+        worker.await.unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(result.unwrap(), [1, 2, 1]);
     }
 
     #[cfg(unix)]

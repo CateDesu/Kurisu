@@ -604,51 +604,8 @@ impl Workspace {
 mod tests {
     use super::*;
     use gpui::TestAppContext;
-    use kurisu_core::Platform;
-    use std::path::{Path, PathBuf};
-    use std::time::{SystemTime, UNIX_EPOCH};
 
-    struct TestPlatform;
-
-    impl Platform for TestPlatform {
-        fn open_url(&self, _: &str) -> Result<(), String> {
-            Ok(())
-        }
-        fn open_path(&self, _: &Path) -> Result<(), String> {
-            Ok(())
-        }
-        fn reveal_path(&self, _: &Path) -> Result<(), String> {
-            Ok(())
-        }
-    }
-
-    struct FixtureDir(PathBuf);
-
-    impl Drop for FixtureDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
-    fn fixture() -> (Core, tokio::runtime::Runtime, FixtureDir) {
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let path =
-            std::env::temp_dir().join(format!("kurisu-covers-{}-{nonce}", std::process::id()));
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let core = Core::open(
-            path.clone(),
-            runtime.handle().clone(),
-            Arc::new(TestPlatform),
-        )
-        .unwrap();
-        (core, runtime, FixtureDir(path))
-    }
+    use crate::screens::workspace_tests::fixture;
 
     #[gpui::test]
     fn real_cover_workers_finish_without_waking_the_test_scheduler(cx: &mut TestAppContext) {

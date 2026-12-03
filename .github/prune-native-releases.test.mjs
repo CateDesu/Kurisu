@@ -35,7 +35,7 @@ test("refuse stale, missing, draft or incomplete replacement releases", () => {
 
 test("preserve incomplete or unknown old releases", () => {
   const rows = releases(); rows.find(row => row.id === 3).assets.pop();
-  rows.push(release(8, "historical-build", false));
+  rows.push(release(8, "historical-build", false), release(9, "0.9.0"), release(10, "v0.65536.0"));
   assert.deepEqual(retentionPlan(rows, "v1.1.5").remove.map(row => row.id), [4]);
 });
 
@@ -99,9 +99,10 @@ function fixture(context, fault = "") {
 
 test("verify published bytes before deleting only old native release records", context => {
   const f = fixture(context);
+  f.remaining().unshift(release(8, "8.0.0"), release(9, "v65536.0.0"));
   const result = pruneNativeReleases("v1.1.5", f.directory, f.execute);
   assert.deepEqual(result.removed, ["v1.1.0", "v1.1.4"]);
-  assert.deepEqual(f.remaining().map(row => row.tag_name), ["v1.0.0", "v1.1.5"]);
+  assert.deepEqual(f.remaining().map(row => row.tag_name), ["8.0.0", "v65536.0.0", "v1.0.0", "v1.1.5"]);
   assert.ok(result.tagsRetained);
   assert.equal(f.commands.filter(args => args.includes("DELETE")).length, 2);
   assert.ok(f.commands.findIndex(args => args.includes("DELETE")) > f.commands.findLastIndex(args => args[1] === "download"));

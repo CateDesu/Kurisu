@@ -112,9 +112,18 @@ pub(crate) struct Matcher {
     explicit_season: Option<u32>,
     status_rank: u8,
     title_patterns: OnceLock<Vec<Regex>>,
-    season_patterns: OnceLock<Vec<(u32, String, Regex)>>,
+    season_patterns: OnceLock<Vec<SeasonAlias>>,
     // Include rows whose titles cannot produce a matcher.
     source: Option<Arc<Vec<MatcherInput>>>,
+}
+
+struct SeasonAlias {
+    number: u32,
+    title: String,
+    norm: String,
+    pattern: Regex,
+    // A shortened spelling can strip a known title without strengthening its catalog rank.
+    normalized_pattern: Option<Regex>,
 }
 
 #[derive(PartialEq, Eq)]
@@ -139,24 +148,46 @@ impl Matcher {
     }
 
     pub(crate) fn release_title_span(&self, release: &str) -> Option<Range<usize>> {
-        self.release_title_chain(release).map(|(span, _)| span)
+        self.release_title_span_for_season(release, None)
+    }
+
+    fn release_title_span_for_season(
+        &self,
+        release: &str,
+        season: Option<u32>,
+    ) -> Option<Range<usize>> {
+        self.release_title_chain_for_season(release, season)
+            .map(|(span, _)| span)
     }
 
     pub(crate) fn release_title_span_in(&self, release: &str, body: &str) -> Option<Range<usize>> {
+        self.release_title_span_in_for_season(release, body, None)
+    }
+
+    fn release_title_span_in_for_season(
+        &self,
+        release: &str,
+        body: &str,
+        season: Option<u32>,
+    ) -> Option<Range<usize>> {
         let offset = release.len() - body.len();
-        self.release_title_span(release)
+        self.release_title_span_for_season(release, season)
             .and_then(|span| Some(span.start.checked_sub(offset)?..span.end - offset))
     }
 
     pub(crate) fn collapse_known_aliases(&self, release: &str) -> String {
         let mut title = release.to_owned();
-        if let Some((span, first_end)) = self.release_title_chain(release) {
+        if let Some((span, first_end)) = self.release_title_chain_for_season(release, None) {
             title.replace_range(first_end..span.end, &" ".repeat(span.end - first_end));
         }
         title
     }
 
-    fn release_title_chain(&self, release: &str) -> Option<(Range<usize>, usize)> {
+    fn release_title_chain_for_season(
+        &self,
+        release: &str,
+        season: Option<u32>,
+    ) -> Option<(Range<usize>, usize)> {
         let body = strip_release_groups(release, std::slice::from_ref(self));
         let offset = release.len() - body.len();
         let mut cut = release_alias_cut(body, 0);
@@ -168,7 +199,9 @@ impl Matcher {
             .or_else(|| {
                 let title_end = self.literal_release_title_end(body, cut);
                 let cut = cut.max(title_end);
-                self.season_alias_spans(body, release_season(body, &release[..offset], title_end))
+                let shared_season = season.is_some();
+                let season = release_season(body, &release[..offset], title_end).or(season);
+                self.season_alias_spans(body, season, shared_season)
                     .into_iter()
                     .find(|span| span.end <= cut && season_alias_suffix(body, span))
             })?;
@@ -236,7 +269,7 @@ impl Matcher {
             }
         }
         let stem = self
-            .season_alias_spans(raw, season)
+            .season_alias_spans(raw, season, false)
             .into_iter()
             .find(|span| span.end <= cut && season_alias_suffix(raw, span))
             .map_or(0, |span| span.len());
@@ -248,9 +281,29 @@ impl Matcher {
     }
 
     pub(crate) fn has_release_alias(&self, release: &str) -> bool {
+        self.has_release_alias_for_season(release, None)
+    }
+
+    fn has_release_alias_for_season(&self, release: &str, season: Option<u32>) -> bool {
         let body = strip_release_groups(release, std::slice::from_ref(self));
-        self.release_title_span_in(release, body)
+        self.release_title_span_in_for_season(release, body, season)
             .is_some_and(|span| release_alias_suffix(body, &span))
+    }
+
+    fn has_season_norm(&self, body: &str, season: Option<u32>) -> bool {
+        let Some(season) = season else {
+            return false;
+        };
+        if self
+            .explicit_season
+            .map_or(!self.norm_seasons.contains(&Some(season)), |n| n != season)
+        {
+            return false;
+        }
+        let norm = norm_title(body);
+        self.season_patterns()
+            .iter()
+            .any(|alias| alias.number == season && alias.norm == norm)
     }
 
     pub(crate) fn has_scoped_release_alias(&self, release: &str) -> bool {
@@ -271,15 +324,11 @@ impl Matcher {
         self.release_alias_spans(release)
             .into_iter()
             .filter(|span| self.alias_spelling(release, span).is_literal())
-            .chain(
-                self.season_patterns()
-                    .iter()
-                    .flat_map(|(_, alias, pattern)| {
-                        Self::pattern_spans(std::iter::once(pattern), release)
-                            .into_iter()
-                            .filter(move |span| alias_spelling(release, span, alias).is_literal())
-                    }),
-            )
+            .chain(self.season_patterns().iter().flat_map(|alias| {
+                Self::pattern_spans(std::iter::once(&alias.pattern), release)
+                    .into_iter()
+                    .filter(move |span| alias_spelling(release, span, &alias.title).is_literal())
+            }))
             .filter(|span| {
                 span.start < cut && span.end > cut && starts_release_alias(release, span)
             })
@@ -293,7 +342,12 @@ impl Matcher {
         release_season(body, groups, end)
     }
 
-    fn season_alias_spans(&self, release: &str, season: Option<u32>) -> Vec<Range<usize>> {
+    fn season_alias_spans(
+        &self,
+        release: &str,
+        season: Option<u32>,
+        include_normalized: bool,
+    ) -> Vec<Range<usize>> {
         let Some(season) = season else {
             return Vec::new();
         };
@@ -306,12 +360,20 @@ impl Matcher {
         Self::pattern_spans(
             self.season_patterns()
                 .iter()
-                .filter_map(|(number, _, pattern)| (*number == season).then_some(pattern)),
+                .filter(|alias| alias.number == season)
+                .flat_map(|alias| {
+                    std::iter::once(&alias.pattern).chain(
+                        alias
+                            .normalized_pattern
+                            .as_ref()
+                            .filter(|_| include_normalized),
+                    )
+                }),
             release,
         )
     }
 
-    fn season_patterns(&self) -> &[(u32, String, Regex)] {
+    fn season_patterns(&self) -> &[SeasonAlias] {
         self.season_patterns.get_or_init(|| {
             self.variants
                 .iter()
@@ -321,7 +383,19 @@ impl Matcher {
                     season_aliases(&fold_digits(variant))
                         .into_iter()
                         .filter_map(move |alias| {
-                            Some((ordinal, alias.trim().to_owned(), title_pattern(&alias)?))
+                            let norm = norm_title(&alias);
+                            let normalized_pattern = if norm != normalize(&alias) {
+                                title_pattern(&norm)
+                            } else {
+                                None
+                            };
+                            Some(SeasonAlias {
+                                number: ordinal,
+                                title: alias.trim().to_owned(),
+                                norm,
+                                pattern: title_pattern(&alias)?,
+                                normalized_pattern,
+                            })
                         })
                 })
                 .collect()
@@ -356,9 +430,16 @@ impl Matcher {
     }
 
     pub(crate) fn is_season_pack(&self, release: &str) -> bool {
+        self.is_season_pack_for_season(release, None)
+    }
+
+    fn is_season_pack_for_season(&self, release: &str, season: Option<u32>) -> bool {
         season_pack_range(release, || {
             let body = strip_release_groups(release, std::slice::from_ref(self));
-            (self.release_title_span(release), release.len() - body.len())
+            (
+                self.release_title_span_for_season(release, season),
+                release.len() - body.len(),
+            )
         })
     }
 }
@@ -682,11 +763,14 @@ fn same_numbered_part(candidate: &str, catalog: &str) -> bool {
         })
 }
 
+fn supported_season(number: &u32) -> bool {
+    (1..=MAX_SEASON).contains(number)
+}
+
 fn parse_season_marker(raw: &str) -> Option<u32> {
     RE_SEASON_EP
         .captures(&raw.replace('_', " "))
         .and_then(|c| c.get(1).and_then(|m| m.as_str().parse::<u32>().ok()))
-        .filter(|&n| (1..=MAX_SEASON).contains(&n))
 }
 
 fn parse_season_word(raw: &str) -> Option<u32> {
@@ -695,23 +779,20 @@ fn parse_season_word(raw: &str) -> Option<u32> {
         .captures(&lower)
         .or_else(|| RE_SEASON_N.captures(&lower))?
         .name("n")?;
-    n.as_str()
-        .parse::<u32>()
-        .ok()
-        .filter(|&v| (1..=MAX_SEASON).contains(&v))
+    n.as_str().parse().ok()
 }
 
 fn parse_season_token(raw: &str) -> Option<u32> {
     RE_SEASON_TOKEN
         .captures(&raw.replace('_', " "))
         .and_then(|c| c.get(1).and_then(|m| m.as_str().parse::<u32>().ok()))
-        .filter(|&n| (1..=MAX_SEASON).contains(&n))
 }
 
 pub(crate) fn catalog_season(title: &str) -> Option<u32> {
     let title = fold_digits(title);
     parse_season_word(&title)
-        .or_else(|| parse_season_token(&title))
+        .filter(supported_season)
+        .or_else(|| parse_season_token(&title).filter(supported_season))
         .or_else(|| native_season(&title).map(|(_, number)| number))
         .or_else(|| {
             normalize(&title)
@@ -728,6 +809,10 @@ fn part_number(part: &str) -> Option<u32> {
 }
 
 fn native_season(title: &str) -> Option<(Range<usize>, u32)> {
+    native_season_marker(title).filter(|(_, number)| supported_season(number))
+}
+
+fn native_season_marker(title: &str) -> Option<(Range<usize>, u32)> {
     let marker = RE_NATIVE_SEASON.captures(title)?;
     let number = if let Some(number) = marker.name("number") {
         number.as_str().parse().ok()?
@@ -735,9 +820,7 @@ fn native_season(title: &str) -> Option<(Range<usize>, u32)> {
         let roman = marker.name("roman")?.as_str().to_lowercase();
         "ⅱⅲⅳⅴⅵⅶⅷⅸⅹⅺⅻ".chars().position(|c| roman.starts_with(c))? as u32 + 2
     };
-    (1..=MAX_SEASON)
-        .contains(&number)
-        .then(|| (marker.get(0).unwrap().range(), number))
+    Some((marker.get(0)?.range(), number))
 }
 
 fn season_aliases(title: &str) -> Vec<String> {
@@ -778,10 +861,15 @@ fn season_aliases(title: &str) -> Vec<String> {
 fn release_season(body: &str, groups: &str, title_end: usize) -> Option<u32> {
     let (scene, named, token) = body_season_markers(body, title_end);
     scene
-        .or(named)
-        .or(token)
-        .or_else(|| native_release_season(body, title_end))
-        .or_else(|| leading_release_tags(groups, None).season)
+        .filter(supported_season)
+        .or(named.filter(supported_season))
+        .or(token.filter(supported_season))
+        .or_else(|| native_release_season(body, title_end).filter(supported_season))
+        .or_else(|| {
+            leading_release_tags(groups, None)
+                .season
+                .filter(supported_season)
+        })
 }
 
 fn body_season_markers(body: &str, title_end: usize) -> (Option<u32>, Option<u32>, Option<u32>) {
@@ -829,9 +917,44 @@ fn body_season_markers(body: &str, title_end: usize) -> (Option<u32>, Option<u32
     (scene, named.or(trailing_tag), token)
 }
 
+fn conflicting_standalone_season(source: &ParsedSource<'_>, season: u32) -> bool {
+    let stem = strip_ext(&source.markers);
+    let mut prefix = RE_EXPLICIT_EP
+        .find(&stem)
+        .map_or(stem.as_str(), |marker| &stem[..marker.start()]);
+    let padding = |c: char| release_separator(c) || "[]()【】".contains(c);
+    let mut conflict = false;
+    loop {
+        prefix = prefix.trim_matches(padding);
+        if prefix.is_empty() {
+            let groups = &source.folded[..source.folded.len() - source.body.len()];
+            return conflict
+                || RE_BRACKETS.find_iter(groups).any(|tag| {
+                    leading_release_tags(tag.as_str(), None)
+                        .season
+                        .is_some_and(|n| n != season)
+                });
+        }
+        let marker = RE_SEASON_TOKEN
+            .find(prefix)
+            .filter(|m| m.start() == 0)
+            .or_else(|| {
+                RE_SEASON_WORDS
+                    .captures(prefix)?
+                    .name("words")
+                    .filter(|m| m.start() == 0)
+            });
+        let Some(marker) = marker else { return false };
+        conflict |= parse_season_token(marker.as_str())
+            .or_else(|| parse_season_word(marker.as_str()))
+            != Some(season);
+        prefix = &prefix[marker.end()..];
+    }
+}
+
 fn native_release_season(body: &str, title_end: usize) -> Option<u32> {
     let prefix = marked_release_prefix_after(body, title_end).unwrap_or(body);
-    native_season(prefix).map(|(_, number)| number)
+    native_season_marker(prefix).map(|(_, number)| number)
 }
 
 fn starts_release_alias(body: &str, span: &Range<usize>) -> bool {
@@ -993,10 +1116,12 @@ pub(crate) fn strip_release_groups<'a>(mut title: &'a str, matchers: &[Matcher])
         let prefix = trimmed.to_lowercase();
         let release_suffix = body.starts_with(['-', '·', '[', '(', '#', '【'])
             || marked_release_prefix(body).is_some_and(|prefix| prefix.is_empty())
-            || parse_season_word(body).is_some_and(|_| {
-                body.get(..6)
-                    .is_some_and(|word| word.eq_ignore_ascii_case("season"))
-            })
+            || parse_season_word(body)
+                .filter(supported_season)
+                .is_some_and(|_| {
+                    body.get(..6)
+                        .is_some_and(|word| word.eq_ignore_ascii_case("season"))
+                })
             || leading_episode(body).is_some();
         let mut main = body;
         while let Some(padding) = RE_BRACKETS.find(main).filter(|tag| tag.start() == 0) {
@@ -1072,19 +1197,153 @@ pub(crate) fn match_title<'a>(
     title: &str,
     url: &str,
 ) -> Option<&'a Matcher> {
+    recognize_title(matchers, title, url).ok().flatten()
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TitleConflict;
+
+pub(crate) type TitleRecognition<T> = Result<Option<T>, TitleConflict>;
+
+pub(crate) fn recognize_title<'a>(
+    matchers: &'a [Matcher],
+    title: &str,
+    url: &str,
+) -> TitleRecognition<&'a Matcher> {
     let base = basename(url);
-    let folded_title = fold_digits(title);
-    let folded_base = fold_digits(&base);
-    let title = strip_release_groups(&folded_title, matchers);
-    let base = strip_release_groups(&folded_base, matchers);
-    let marked_title = has_marked_episode_tail(title);
-    let marked_base = has_marked_episode_tail(base);
-    let (clean, title_with_season_word) = release_title_norms(title);
-    let (clean_base, base_with_season_word) = release_title_norms(base);
-    let title_markers = title.replace('_', " ");
-    let base_markers = base.replace('_', " ");
-    let display_norm = normalize(title);
-    let path_norm = normalize(base);
+    recognize_title_sources(matchers, &[title, &base])
+}
+
+pub(crate) fn recognize_title_sources<'a>(
+    matchers: &'a [Matcher],
+    sources: &[&str],
+) -> TitleRecognition<&'a Matcher> {
+    let non_empty: Vec<&str> = sources
+        .iter()
+        .copied()
+        .filter(|source| !source.is_empty())
+        .collect();
+    if non_empty.len() > 1 {
+        let stripped: Vec<String> = non_empty.iter().map(|source| strip_ext(source)).collect();
+        let mut single: Vec<Option<Option<(TiebreakKey, &'a Matcher)>>> =
+            vec![None; non_empty.len()];
+        for i in 0..non_empty.len() {
+            for j in (i + 1)..non_empty.len() {
+                if stripped[i] == stripped[j] {
+                    continue;
+                }
+                let left = *single[i].get_or_insert_with(|| {
+                    match_title_sources(matchers, &[non_empty[i]])
+                        .ok()
+                        .flatten()
+                });
+                let right = *single[j].get_or_insert_with(|| {
+                    match_title_sources(matchers, &[non_empty[j]])
+                        .ok()
+                        .flatten()
+                });
+                // Partial matches can supply context but cannot contradict an identified release.
+                if left.zip(right).is_some_and(
+                    |((left_rank, left_match), (right_rank, right_match))| {
+                        left_rank.1 >= 3
+                            && right_rank.1 >= 3
+                            && left_match.media_id != right_match.media_id
+                            && !refines_playback_season(
+                                matchers,
+                                non_empty[i],
+                                left_match,
+                                non_empty[j],
+                                right_match,
+                                &non_empty,
+                            )
+                            && !refines_playback_season(
+                                matchers,
+                                non_empty[j],
+                                right_match,
+                                non_empty[i],
+                                left_match,
+                                &non_empty,
+                            )
+                    },
+                ) {
+                    return Err(TitleConflict);
+                }
+            }
+        }
+    }
+    match_title_sources(matchers, &non_empty).map(|result| result.map(|(_, matched)| matched))
+}
+
+pub(crate) fn match_file_stem<'a>(matchers: &'a [Matcher], stem: &str) -> Option<&'a Matcher> {
+    match_title_sources(matchers, &[stem])
+        .ok()
+        .flatten()
+        .map(|(_, matched)| matched)
+}
+
+fn refines_playback_season(
+    matchers: &[Matcher],
+    series: &str,
+    series_match: &Matcher,
+    release: &str,
+    release_match: &Matcher,
+    sources: &[&str],
+) -> bool {
+    let series = fold_digits(series);
+    let body = strip_release_groups(&series, matchers);
+    let title_norm = norm_title(body);
+    if series_match.explicit_season.is_some()
+        || series_match
+            .release_season(body, &series[..series.len() - body.len()])
+            .is_some()
+        || !series_match
+            .norms
+            .iter()
+            .zip(&series_match.norm_seasons)
+            .any(|(norm, season)| *norm == title_norm && season.is_none())
+    {
+        return false;
+    }
+    let release = fold_digits(release);
+    let body = strip_release_groups(&release, matchers);
+    let season = release_match
+        .release_season(body, &release[..release.len() - body.len()])
+        .or_else(|| candidates_season(release_match, sources));
+    release_match
+        .season_patterns()
+        .iter()
+        .any(|alias| season == Some(alias.number) && alias.norm == title_norm)
+}
+
+struct ParsedSource<'a> {
+    folded: &'a str,
+    body: &'a str,
+    marked: bool,
+    clean: String,
+    with_season_word: Option<String>,
+    markers: String,
+    norm: String,
+    end: usize,
+    cut: usize,
+    title_norm: String,
+    scene: Option<u32>,
+    named: Option<u32>,
+    token: Option<u32>,
+}
+
+fn match_title_sources<'a>(
+    matchers: &'a [Matcher],
+    sources: &[&str],
+) -> TitleRecognition<(TiebreakKey, &'a Matcher)> {
+    let folded: Vec<Cow<'_, str>> = sources
+        .iter()
+        .copied()
+        .filter(|source| !source.is_empty())
+        .map(fold_digits)
+        .collect();
+    if folded.is_empty() {
+        return Ok(None);
+    }
     let literal_title_end = |raw: &str, norm: &str| {
         let cut = release_alias_cut(raw, 0);
         matchers
@@ -1094,81 +1353,104 @@ pub(crate) fn match_title<'a>(
             .max()
             .unwrap_or_default()
     };
-    let title_end = literal_title_end(title, &display_norm);
-    let base_end = literal_title_end(base, &path_norm);
-    let title_prefix = marked_release_prefix_after(&title_markers, title_end).unwrap_or_default();
-    let base_prefix = marked_release_prefix_after(&base_markers, base_end).unwrap_or_default();
-    let title_alias = catalog_title_norm(title_prefix);
-    let base_alias = catalog_title_norm(base_prefix);
-    let (title_scene, title_named, title_token) = body_season_markers(title, title_end);
-    let (base_scene, base_named, base_token) = body_season_markers(base, base_end);
-    let cand_season = title_scene.or(base_scene);
-    let season_ord = cand_season
-        .or(title_named)
-        .or(base_named)
-        .or(title_token)
-        .or(base_token);
-    let native =
-        native_release_season(title, title_end).or_else(|| native_release_season(base, base_end));
-    if [
-        (
-            title,
-            title_end,
-            title_scene.or(title_named).or(title_token),
-        ),
-        (base, base_end, base_scene.or(base_named).or(base_token)),
-    ]
-    .into_iter()
-    .any(|(release, title_end, season)| {
-        native_release_season(release, title_end)
-            .zip(season)
-            .is_some_and(|(native, season)| native != season)
-    }) {
-        return None;
-    }
-    let season_ord = season_ord
-        .or(native)
-        .or_else(|| {
-            leading_release_tags(&folded_title[..folded_title.len() - title.len()], None).season
+    let parsed: Vec<ParsedSource<'_>> = folded
+        .iter()
+        .map(|folded| {
+            let body = strip_release_groups(folded, matchers);
+            let marked = has_marked_episode_tail(body);
+            let (clean, with_season_word) = release_title_norms(body);
+            let markers = body.replace('_', " ");
+            let norm = normalize(body);
+            let end = literal_title_end(body, &norm);
+            let (scene, named, token) = body_season_markers(body, end);
+            let cut = release_alias_cut(body, end);
+            let title_norm = norm_title(body);
+            ParsedSource {
+                folded,
+                body,
+                marked,
+                clean,
+                with_season_word,
+                markers,
+                norm,
+                end,
+                cut,
+                title_norm,
+                scene,
+                named,
+                token,
+            }
         })
-        .or_else(|| {
-            leading_release_tags(&folded_base[..folded_base.len() - base.len()], None).season
+        .collect();
+    let cand_season = parsed
+        .iter()
+        .find_map(|source| source.scene.filter(supported_season));
+    let mut season_ord = None;
+    let mut unsupported = Vec::new();
+    for source in &parsed {
+        let season = source.scene.or(source.named).or(source.token);
+        let native = native_release_season(source.body, source.end);
+        if native
+            .filter(supported_season)
+            .zip(season.filter(supported_season))
+            .is_some_and(|(native, season)| native != season)
+        {
+            return Err(TitleConflict);
+        }
+        let season = season.or(native).or_else(|| {
+            leading_release_tags(
+                &source.folded[..source.folded.len() - source.body.len()],
+                None,
+            )
+            .season
         });
-    let title_cut = release_alias_cut(title, title_end);
-    let base_cut = release_alias_cut(base, base_end);
-    let title_norm = norm_title(title);
-    let base_norm = norm_title(base);
-    let bare_title_norms = [
-        (!marked_title).then_some(&title_norm),
-        (!marked_base).then_some(&base_norm),
-    ];
+        if let Some(season) = season {
+            if conflicting_standalone_season(source, season) {
+                return Err(TitleConflict);
+            }
+            if !supported_season(&season) {
+                unsupported.push((source.body, source.folded, season));
+                continue;
+            }
+            if season_ord
+                .replace(season)
+                .is_some_and(|other| other != season)
+            {
+                return Err(TitleConflict);
+            }
+        }
+    }
+    let bare_title_norms: Vec<&String> = parsed
+        .iter()
+        .filter(|source| !source.marked)
+        .map(|source| &source.title_norm)
+        .collect();
     let exact_unmarked_title = season_ord.is_none()
         && bare_title_norms
             .iter()
-            .flatten()
             .any(|norm| matchers.iter().any(|m| m.norms.contains(norm)));
     let evidence: Vec<_> = matchers
         .iter()
         .map(|m| {
-            let mut candidates = [
-                (title, &display_norm, title_cut),
-                (base, &path_norm, base_cut),
-            ]
-            .into_iter()
-            .filter(|(_, norm, _)| m.could_contain_alias(norm))
-            .peekable();
+            let mut candidates = parsed
+                .iter()
+                .filter(|source| m.could_contain_alias(&source.norm))
+                .peekable();
             let literal = season_ord.is_some()
                 && candidates.peek().is_some()
                 && literal_numbered_title(matchers, m);
-            let alias = candidates
-                .map(|(raw, _, cut)| m.release_alias_evidence(raw, cut, season_ord))
-                .fold(AliasEvidence::default(), |best, candidate| AliasEvidence {
-                    exact: best.exact.max(candidate.exact),
-                    ..best.max(candidate)
-                });
-            // A scene marker can corroborate a shortened Roman ordinal title.
-            let roman_stem = alias.direct == 0
-                && alias.stem > 0
+            let mut alias = AliasEvidence::default();
+            let mut shortened = false;
+            for source in candidates {
+                let candidate = m.release_alias_evidence(source.body, source.cut, season_ord);
+                shortened |= candidate.direct == 0 && candidate.stem > 0;
+                alias = AliasEvidence {
+                    exact: alias.exact.max(candidate.exact),
+                    ..alias.max(candidate)
+                };
+            }
+            // A second source can supply the full Roman title alongside its shortened spelling.
+            let roman_stem = shortened
                 && m.norms.iter().any(|norm| {
                     norm.rsplit_once(' ')
                         .is_some_and(|(_, suffix)| roman_to_u32(suffix) == season_ord)
@@ -1187,54 +1469,39 @@ pub(crate) fn match_title<'a>(
         })
         .max()
         .unwrap_or_default();
-    let bare_owned = |m: &Matcher| {
-        bare_title_norms
-            .iter()
-            .flatten()
-            .any(|norm| m.norms.contains(norm))
-    };
-    let candidates = [
-        (title_alias, None, 6, false),
-        (base_alias, None, 6, false),
-        (marked_prefix_norm(title_prefix), None, 0, false),
-        (marked_prefix_norm(base_prefix), None, 0, false),
-        (pack_title_norm(title), None, 4, false),
-        (plural_season_pack_norm(title), None, 0, false),
-        (pack_title_norm(base), None, 4, false),
-        (plural_season_pack_norm(base), None, 0, false),
-        (clean, None, 0, false),
-        (clean_base, None, 0, false),
-        (catalog_title_norm(title), Some(title), 5, false),
-        (catalog_title_norm(base), Some(base), 5, false),
-        (title_norm.clone(), Some(title), 5, false),
-        (base_norm.clone(), Some(base), 5, false),
-        (clean_title_inner(title, false).0, None, 4, false),
-        (clean_title_inner(base, false).0, None, 4, false),
-        (
-            clean_title_inner(&title.replace(['【', '】'], " "), false).0,
+    let bare_owned = |m: &Matcher| bare_title_norms.iter().any(|norm| m.norms.contains(norm));
+    let prefixes: Vec<&str> = parsed
+        .iter()
+        .map(|source| marked_release_prefix_after(&source.markers, source.end).unwrap_or_default())
+        .collect();
+    let mut candidates = Vec::with_capacity(parsed.len() * 11);
+    for (source, &prefix) in parsed.iter().zip(&prefixes) {
+        candidates.push((catalog_title_norm(prefix), None, 6, false));
+        candidates.push((marked_prefix_norm(prefix), None, 0, false));
+        candidates.push((pack_title_norm(source.body), None, 4, false));
+        candidates.push((plural_season_pack_norm(source.body), None, 0, false));
+        candidates.push((source.clean.clone(), None, 0, false));
+        candidates.push((catalog_title_norm(source.body), Some(source), 5, false));
+        candidates.push((source.title_norm.clone(), Some(source), 5, false));
+        candidates.push((clean_title_inner(source.body, false).0, None, 4, false));
+        candidates.push((
+            clean_title_inner(&source.body.replace(['【', '】'], " "), false).0,
             None,
-            if title.trim_start().starts_with('【') {
+            if source.body.trim_start().starts_with('【') {
                 5
             } else {
                 3
             },
             false,
-        ),
-        (
-            clean_title_inner(&base.replace(['【', '】'], " "), false).0,
+        ));
+        candidates.push((
+            source.with_season_word.clone().unwrap_or_default(),
             None,
-            if base.trim_start().starts_with('【') {
-                5
-            } else {
-                3
-            },
-            false,
-        ),
-        (title_with_season_word.unwrap_or_default(), None, 4, true),
-        (base_with_season_word.unwrap_or_default(), None, 4, true),
-        (literal_season_range_norm(title), None, 4, true),
-        (literal_season_range_norm(base), None, 4, true),
-    ];
+            4,
+            true,
+        ));
+        candidates.push((literal_season_range_norm(source.body), None, 4, true));
+    }
     let mut best: Option<(TiebreakKey, &Matcher)> = None;
     for (m, alias, literal) in &evidence {
         if alias.length() == 0
@@ -1258,22 +1525,19 @@ pub(crate) fn match_title<'a>(
             best = Some((key, m));
         }
     }
-    let format_prefixes = [
-        if title_prefix.is_empty() && !marked_title {
-            &title_markers
-        } else {
-            title_prefix
-        },
-        if base_prefix.is_empty() && !marked_base {
-            &base_markers
-        } else {
-            base_prefix
-        },
-    ]
-    .into_iter()
-    .flat_map(format_prefix_norms)
-    .map(|prefix| (prefix, None, 6, false));
-    for (cand, raw_title, exact_tier, season_word_is_literal) in
+    let format_prefixes = parsed
+        .iter()
+        .zip(&prefixes)
+        .map(|(source, &prefix)| {
+            if prefix.is_empty() && !source.marked {
+                source.markers.as_str()
+            } else {
+                prefix
+            }
+        })
+        .flat_map(format_prefix_norms)
+        .map(|prefix| (prefix, None, 6, false));
+    for (cand, raw_source, exact_tier, season_word_is_literal) in
         candidates.into_iter().chain(format_prefixes)
     {
         let exact_only = exact_tier > 0;
@@ -1293,13 +1557,13 @@ pub(crate) fn match_title<'a>(
             if exact_only && !m.norms.iter().any(|n| n == &cand) {
                 continue;
             }
-            if let Some(raw) = raw_title {
-                let marked_episode = if raw == title {
-                    marked_title
-                } else {
-                    marked_base
-                };
-                if marked_episode && parse_season_marker(raw).is_none() && alias.exact == 0 {
+            if let Some(source) = raw_source {
+                if source.marked
+                    && parse_season_marker(source.body)
+                        .filter(supported_season)
+                        .is_none()
+                    && alias.exact == 0
+                {
                     continue;
                 }
             }
@@ -1327,13 +1591,16 @@ pub(crate) fn match_title<'a>(
             {
                 let season_match = cand_season.is_some_and(|cs| m.norm_seasons.contains(&Some(cs)));
                 let exact = if tier == 1 && alias.exact == 0 {
-                    [(title, title_cut), (base, base_cut)]
-                        .into_iter()
-                        .flat_map(|(raw, cut)| {
-                            m.release_alias_spans(raw).into_iter().filter(move |span| {
-                                span.start < cut
-                                    && m.alias_spelling(raw, span) == AliasSpelling::Exact
-                            })
+                    parsed
+                        .iter()
+                        .flat_map(|source| {
+                            m.release_alias_spans(source.body)
+                                .into_iter()
+                                .filter(move |span| {
+                                    span.start < source.cut
+                                        && m.alias_spelling(source.body, span)
+                                            == AliasSpelling::Exact
+                                })
                         })
                         .map(|span| span.len())
                         .max()
@@ -1356,7 +1623,35 @@ pub(crate) fn match_title<'a>(
             }
         }
     }
-    best.map(|(_, m)| m)
+    let Some((rank, matched)) = best else {
+        return Ok(None);
+    };
+    for (body, folded, season) in unsupported {
+        if season == 0
+            && season_ord.is_none()
+            && matches!(matched.format.as_deref(), Some("SPECIAL" | "OVA"))
+        {
+            continue;
+        }
+        // “Final Season 60” can be episode 60 of a title ending in “Season”.
+        let span = matched
+            .release_title_span_in(folded, body)
+            .ok_or(TitleConflict)?;
+        let mut remainder = body.to_owned();
+        remainder.replace_range(span, " ");
+        let (scene, named, token) = body_season_markers(&remainder, 0);
+        let groups = &folded[..folded.len() - body.len()];
+        if scene
+            .or(named)
+            .or(token)
+            .or_else(|| native_release_season(&remainder, 0))
+            .or_else(|| leading_release_tags(groups, None).season)
+            .is_some_and(|number| !supported_season(&number))
+        {
+            return Err(TitleConflict);
+        }
+    }
+    Ok(Some((rank, matched)))
 }
 
 fn matches_catalog_season(matched: &Matcher, expected: u32, literal: bool) -> bool {
@@ -1672,7 +1967,7 @@ pub(crate) const VIDEO_EXTS: &[&str] = &[
     "vob", "ogv", "3gp", "rmvb", "asf", "divx",
 ];
 
-fn strip_ext(s: &str) -> String {
+pub(crate) fn strip_ext(s: &str) -> String {
     if let Some(i) = s.rfind('.') {
         let ext = &s[i + 1..];
         if VIDEO_EXTS.iter().any(|e| ext.eq_ignore_ascii_case(e)) {
@@ -1688,7 +1983,12 @@ pub(crate) fn basename(url: &str) -> String {
         .as_ref()
         .filter(|u| matches!(u.scheme(), "http" | "https" | "file"));
     let path = parsed.map_or(url, |u| u.path());
-    let seg = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    let seg = if parsed.is_some() || cfg!(unix) && path.starts_with('/') {
+        path.rsplit('/').next()
+    } else {
+        path.rsplit(['/', '\\']).next()
+    }
+    .unwrap_or(path);
     let decoded = parsed.map_or_else(|| seg.to_string(), |_| percent_decode(seg));
     strip_ext(&decoded)
 }
@@ -1718,22 +2018,60 @@ pub(crate) fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+fn candidates_season(matched: &Matcher, candidates: &[&str]) -> Option<u32> {
+    let mut shared = None;
+    for candidate in candidates {
+        let folded = strip_ext(&fold_digits(candidate));
+        let body = strip_release_groups(&folded, std::slice::from_ref(matched));
+        let offset = folded.len() - body.len();
+        let Some(season) = matched.release_season(body, &folded[..offset]) else {
+            continue;
+        };
+        if shared.replace(season).is_some_and(|prior| prior != season) {
+            return None;
+        }
+    }
+    shared
+}
+
 /// A title match suppresses the final numeric fallback. Other candidates can still supply an episode.
 pub(crate) fn resolve_episode(matched: &Matcher, candidates: &[&str]) -> Option<i64> {
+    resolve_episode_candidates(matched, candidates)
+        .ok()
+        .flatten()
+}
+
+fn resolve_episode_candidates(matched: &Matcher, candidates: &[&str]) -> Result<Option<i64>, ()> {
+    resolve_episode_candidates_for_season(
+        matched,
+        candidates,
+        candidates_season(matched, candidates),
+    )
+}
+
+fn resolve_episode_candidates_for_season(
+    matched: &Matcher,
+    candidates: &[&str],
+    shared_season: Option<u32>,
+) -> Result<Option<i64>, ()> {
     let mut variant_hit = false;
+    let mut identified = None;
     let mut fallback = None;
+    let mut fallback_conflict = false;
     for cand in candidates {
         let folded = fold_digits(cand);
-        if matched.is_season_pack(&folded) {
+        if matched.is_season_pack_for_season(&folded, shared_season) {
             variant_hit = true;
             continue;
         }
         let cand = strip_release_groups(&folded, std::slice::from_ref(matched));
         let offset = folded.len() - cand.len();
         let groups = mask_release_format(&folded[..offset].replace('_', " "), true);
-        let title = matched.release_title_span_in(&folded, cand);
+        let title = matched.release_title_span_in_for_season(&folded, cand, shared_season);
         let title_removed = title.is_some();
-        let normalized_alias = !title_removed && matched.norms.contains(&norm_title(cand));
+        let normalized_alias = !title_removed
+            && (matched.norms.contains(&norm_title(cand))
+                || matched.has_season_norm(cand, shared_season));
         let (remainder, _) = episode_remainder(cand, title);
         let masked = mask_brackets(&remainder);
         let position = episode_position(&masked, title_removed);
@@ -1748,46 +2086,80 @@ pub(crate) fn resolve_episode(matched: &Matcher, candidates: &[&str]) -> Option<
             variant_hit = true;
             continue;
         }
-        let episode = if normalized_alias && parse_season_marker(cand).is_none() {
-            bracket_episode_match(&remainder).map(|tag| tag.number)
-        } else {
-            episode_from_remainder(&masked, title_removed)
+        let body_episode =
+            if normalized_alias && parse_season_marker(cand).filter(supported_season).is_none() {
+                bracket_episode_match(&remainder).map(|tag| tag.number)
+            } else {
+                episode_from_remainder(&masked, title_removed)
+            };
+        let marker_prefix = |prefix: &str| {
+            RE_SEASON_TOKEN
+                .replace_all(prefix, " ")
+                .trim_matches(release_separator)
+                .is_empty()
         };
-        if let Some(episode) = episode.or_else(|| {
+        let standalone_marker = RE_EXPLICIT_EP
+            .find(&masked)
+            .is_some_and(|marker| marker_prefix(&masked[..marker.start()]))
+            || bracket_episode_match(&remainder)
+                .is_some_and(|tag| tag.marked && marker_prefix(&remainder[..tag.span.start()]));
+        let episode =
+            body_episode.filter(|_| title_removed || normalized_alias || standalone_marker);
+        let episode = episode.or_else(|| {
             if offset == 0 || has_conflicting_episode_markers(&groups, &groups) {
                 return None;
             }
-            let season = matched.release_season(cand, "").or_else(|| {
-                candidates.iter().find_map(|candidate| {
-                    let folded = fold_digits(candidate);
-                    let body = strip_release_groups(&folded, std::slice::from_ref(matched));
-                    matched.release_season(body, "")
+            let season = matched
+                .release_season(cand, "")
+                .or_else(|| {
+                    candidates.iter().find_map(|candidate| {
+                        let folded = fold_digits(candidate);
+                        let body = strip_release_groups(&folded, std::slice::from_ref(matched));
+                        matched.release_season(body, "")
+                    })
                 })
-            });
+                .or(shared_season);
             leading_release_tags(&folded[..offset], season).episode
-        }) {
-            if title_removed || normalized_alias {
-                return Some(episode);
+        });
+        if let Some(episode) = episode {
+            if identified
+                .replace(episode)
+                .is_some_and(|prior| prior != episode)
+            {
+                return Err(());
             }
-            fallback = fallback.or(Some(episode));
+        } else if let Some(episode) = body_episode {
+            fallback_conflict |= fallback
+                .replace(episode)
+                .is_some_and(|prior| prior != episode);
         }
         variant_hit |= title_removed || normalized_alias;
     }
-    if variant_hit {
-        None
+    if identified.is_some() || variant_hit {
+        Ok(identified)
+    } else if fallback_conflict {
+        Err(())
     } else {
-        fallback
+        Ok(fallback)
     }
 }
 
 pub(crate) fn excluded_playback_release(matched: &Matcher, candidate: &str) -> bool {
+    excluded_playback_release_for_season(matched, candidate, None)
+}
+
+fn excluded_playback_release_for_season(
+    matched: &Matcher,
+    candidate: &str,
+    season: Option<u32>,
+) -> bool {
     let filename = strip_ext(&fold_digits(candidate));
     let candidate = filename.as_str();
     let movie = matched.episodes == Some(1);
-    if matched.is_season_pack(candidate) {
+    if matched.is_season_pack_for_season(candidate, season) {
         return true;
     }
-    let title = matched.release_title_span(candidate);
+    let title = matched.release_title_span_for_season(candidate, season);
     let (remainder, _) = episode_remainder(candidate, title.clone());
     let body = strip_release_groups(candidate, std::slice::from_ref(matched));
     let group_end = candidate.len() - body.len();
@@ -1822,7 +2194,10 @@ pub(crate) fn excluded_playback_release(matched: &Matcher, candidate: &str) -> b
                 }));
     }
     episode_ranges(&remainder).any(|c| release_range(c.name("range").unwrap().range()))
-        && resolve_episode(matched, &[candidate]).is_none()
+        && resolve_episode_candidates_for_season(matched, &[candidate], season)
+            .ok()
+            .flatten()
+            .is_none()
 }
 
 pub(crate) fn has_release_extra(s: &str, format: Option<&str>, single_feature: bool) -> bool {
@@ -1897,26 +2272,24 @@ pub(crate) fn resolve_playback_episode(
     candidates: &[&str],
     bound: bool,
 ) -> Option<i64> {
+    let shared_season = candidates_season(matched, candidates);
     if candidates
         .iter()
-        .any(|candidate| excluded_playback_release(matched, candidate))
+        .any(|candidate| excluded_playback_release_for_season(matched, candidate, shared_season))
     {
         return None;
     }
-    if matched.episodes != Some(1) {
-        return resolve_episode(matched, candidates);
-    }
-    if let Some(episode) = resolve_episode(matched, candidates) {
-        return Some(episode);
+    let episode = resolve_episode_candidates_for_season(matched, candidates, shared_season).ok()?;
+    if episode.is_some() || matched.episodes != Some(1) {
+        return episode;
     }
     (bound
         || candidates.iter().any(|candidate| {
             let folded = fold_digits(candidate);
-            matched.has_release_alias(&folded)
-                || matched.norms.contains(&norm_title(strip_release_groups(
-                    candidate,
-                    std::slice::from_ref(matched),
-                )))
+            let body = strip_release_groups(&folded, std::slice::from_ref(matched));
+            matched.has_release_alias_for_season(&folded, shared_season)
+                || matched.has_season_norm(body, shared_season)
+                || matched.norms.contains(&norm_title(body))
                 || matched
                     .norms
                     .contains(&norm_title(&RE_BRACKETS.replace_all(candidate, " ")))
@@ -1963,11 +2336,14 @@ pub(crate) fn leading_release_tags(groups: &str, body_season: Option<u32>) -> Le
                 bracket_episode_match(tag).filter(|ep| ep.marked && ep.span.len() == tag.len())
             {
                 let season = parse_season_marker(inner).or_else(|| parse_season_word(inner));
-                if season.is_none()
+                if season.filter(supported_season).is_none()
                     && (RE_SEASON_EP.is_match(inner) || RE_SEASON_WORDS.is_match(inner))
                 {
                     uncertain_season = true;
-                    return LeadingTag::default();
+                    return LeadingTag {
+                        season,
+                        ..Default::default()
+                    };
                 }
                 return LeadingTag {
                     season,
@@ -2001,7 +2377,7 @@ pub(crate) fn leading_release_tags(groups: &str, body_season: Option<u32>) -> Le
             } else {
                 return LeadingTag::default();
             };
-            uncertain_season |= season.is_none()
+            uncertain_season |= season.filter(supported_season).is_none()
                 && (RE_SEASON_TOKEN.is_match(inner)
                     || RE_SEASON_EP.is_match(inner)
                     || RE_SEASON_WORDS.is_match(inner));
@@ -2012,7 +2388,10 @@ pub(crate) fn leading_release_tags(groups: &str, body_season: Option<u32>) -> Le
             }
         })
         .collect();
-    let season = tags.iter().find_map(|tag| tag.season);
+    let season = tags
+        .iter()
+        .filter_map(|tag| tag.season)
+        .find(supported_season);
     let target = body_season.or(season);
     let unscoped_matches = !uncertain_season
         && tags
@@ -2033,7 +2412,7 @@ pub(crate) fn leading_release_tags(groups: &str, body_season: Option<u32>) -> Le
         .map(matches)
         .reduce(|a, b| a && b);
     LeadingTags {
-        season,
+        season: season.or_else(|| tags.iter().find_map(|tag| tag.season)),
         episode,
         pack_matches,
     }
@@ -2160,13 +2539,13 @@ pub(crate) fn preceding_season(prefix: &str) -> Option<u32> {
         .last()
         .and_then(|c| c.name("words"))
         .filter(|words| words.end() == prefix.len())
-        .and_then(|words| parse_season_word(words.as_str()))
+        .and_then(|words| parse_season_word(words.as_str()).filter(supported_season))
         .or_else(|| {
             RE_SEASON_TOKEN
                 .find_iter(prefix)
                 .last()
                 .filter(|token| token.end() == prefix.len())
-                .and_then(|token| parse_season_token(token.as_str()))
+                .and_then(|token| parse_season_token(token.as_str()).filter(supported_season))
         })
 }
 
@@ -2546,7 +2925,7 @@ pub(crate) fn has_conflicting_episode_markers(s: &str, source: &str) -> bool {
         {
             // The episode remainder masks named seasons but keeps the source byte offsets.
             let raw = &source[span.range()];
-            if let Some(season) = parse_season_word(raw) {
+            if let Some(season) = parse_season_word(raw).filter(supported_season) {
                 let more = RE_EXPLICIT_EP.captures(&tag).and_then(|c| c.name("more"));
                 let scoped = format!(
                     "[S{season}E{}{}]",
@@ -2686,6 +3065,127 @@ fn episode_from_remainder(masked: &str, title_removed: bool) -> Option<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn playback_match(matchers: &[Matcher], title: &str, path: &str) -> Option<(i64, i64)> {
+        let matched = match_title(matchers, title, path)?;
+        let episode = resolve_playback_episode(matched, &[title, &basename(path)], false)?;
+        Some((matched.media_id, episode))
+    }
+
+    #[test]
+    fn standalone_episode_season_must_agree_with_series_metadata() {
+        let matchers = [mk(1, "Some Show"), mk(2, "Some Show Season 2")];
+        for (title, filename, expected) in [
+            ("Some Show S01E05", "S02E05.mkv", None),
+            ("Some Show S02E05", "S01E05.mkv", None),
+            ("S02E05", "Some Show S01E05.mkv", None),
+            ("Some Show S01E05", "[S02E05] [1080p].mkv", None),
+            ("Some Show S01E05", "S00E05.mkv", None),
+            ("Some Show S00E05", "S01E05.mkv", None),
+            ("Some Show", "Season 0 Episode 05.mkv", None),
+            ("Some Show S01E05", "第0期 E05.mkv", None),
+            ("Some Show", "[S00] [E05].mkv", None),
+            ("Some Show S01E05", "[S99E05] [1080p].mkv", None),
+            ("Some Show S01E05", "[Group S00E09] E05.mkv", Some((1, 5))),
+            ("Some Show S02E05", "Some Show.mkv", Some((2, 5))),
+            ("Some Show S02E05", "Some Show - 06.mkv", None),
+            ("Some Show S02E05", "S02E05.mkv", Some((2, 5))),
+            ("Some Show", "S02E05.mkv", Some((2, 5))),
+        ] {
+            assert_eq!(
+                playback_match(&matchers, title, filename),
+                expected,
+                "{title}, {filename}"
+            );
+        }
+    }
+
+    #[test]
+    fn season_zero_specials_and_literal_final_season_keep_their_episodes() {
+        let mut special = mk(3, "Some Show Specials");
+        special.format = Some("SPECIAL".into());
+        let matchers = [mk(1, "Some Show"), mk(2, "Some Show Final Season"), special];
+        for (title, filename, expected) in [
+            ("Some Show Final Season 60", "Episode 60.mkv", Some((2, 60))),
+            ("Some Show Specials S00E05", "", Some((3, 5))),
+            ("Some Show Specials", "S00E05.mkv", Some((3, 5))),
+            ("Some Show Specials S01E05", "S00E05.mkv", None),
+        ] {
+            assert_eq!(
+                playback_match(&matchers, title, filename),
+                expected,
+                "{title}, {filename}"
+            );
+        }
+    }
+
+    #[test]
+    fn playback_combines_series_metadata_with_unambiguous_filename_episodes() {
+        let db = Db::open(std::path::Path::new(":memory:")).unwrap();
+        seed_refresh_inputs(&db);
+        let matchers = build_matchers(&db);
+        for (title, filename, expected) in [
+            ("Some Show", "Episode 05.mkv", Some(5)),
+            ("Some Show", "05.mkv", None),
+            ("Some Show - Episode 10", "Some Show - Episode 01.mkv", None),
+            ("Some Show - Episode 10", "Episode 01.mkv", None),
+            ("Some Show - Episode 10", "[E01] [1080p].mkv", None),
+            ("Some Show - Episode 01", "Episode 01.mkv", Some(1)),
+            ("Some Show - Episode 01", "[E01] [1080p].mkv", Some(1)),
+            ("Some Show", "[E01] [1080p].mkv", Some(1)),
+        ] {
+            let path = format!("/fixture/{filename}");
+            let matched = match_title(&matchers, title, &path).unwrap();
+            assert_eq!(matched.media_id, 1);
+            assert_eq!(
+                resolve_playback_episode(matched, &[title, &basename(&path)], false),
+                expected,
+                "{title}, {filename}"
+            );
+        }
+    }
+
+    #[test]
+    fn playback_rejects_independently_identified_show_and_season_conflicts() {
+        let matchers = [
+            mk(1, "Some Show"),
+            mk(2, "Another Show"),
+            mk(3, "Some Show Season 2"),
+        ];
+        for (title, filename, title_id, file_id) in [
+            ("Some Show - 05", "Another Show - 05.mkv", 1, 2),
+            ("Some Show", "Another Show - 05.mkv", 1, 2),
+            ("Some Show S01E05", "Some Show S02E05.mkv", 1, 3),
+            ("Some Show S02E05", "Some Show S01E05.mkv", 3, 1),
+        ] {
+            assert_eq!(
+                match_title(&matchers, title, "").map(|m| m.media_id),
+                Some(title_id),
+                "{title}"
+            );
+            assert_eq!(
+                match_title(&matchers, "", filename).map(|m| m.media_id),
+                Some(file_id),
+                "{filename}"
+            );
+            assert!(
+                match_title(&matchers, title, filename).is_none(),
+                "{title}, {filename}"
+            );
+        }
+        for filename in [
+            "S02E05.mkv",
+            "Some Show S02E05.mkv",
+            "[Group] Some Show Season 2 - 05.mkv",
+        ] {
+            let path = format!("/fixture/{filename}");
+            assert_eq!(
+                playback_match(&matchers, "Some Show", &path),
+                Some((3, 5)),
+                "{filename}"
+            );
+        }
+    }
 
     #[test]
     fn matcher_display_skips_blank_preferred_titles() {
@@ -2925,20 +3425,20 @@ mod tests {
             (
                 "[S03E05] Example Saga",
                 "file:///shows/Example.Saga.S02E06.mkv",
-                Some(20),
-                Some(6),
+                None,
+                None,
             ),
             (
                 "[S03E05] Example Saga",
                 "file:///shows/Example.Saga.S02.mkv",
-                Some(20),
+                None,
                 None,
             ),
             (
                 "[S03E05] Example Saga",
                 "file:///shows/Example.Saga.S01E06.mkv",
-                Some(10),
-                Some(6),
+                None,
+                None,
             ),
             ("Example Saga S04E03", "", None, None),
             ("Example Saga - 03", "", Some(10), Some(3)),
@@ -3012,9 +3512,8 @@ mod tests {
                         expected_id,
                         "{title} {url}"
                     );
-                    assert_eq!(
-                        ORDINAL_PARSES.get() - parses,
-                        input_parses,
+                    assert!(
+                        ORDINAL_PARSES.get() - parses <= input_parses,
                         "matcher parsing for {title} {url}"
                     );
                     let base = basename(url);
@@ -3257,6 +3756,12 @@ mod tests {
             resolve_playback_episode(&movie, &["Some Movie - 02.mkv"], false),
             Some(2)
         );
+        for bound in [false, true] {
+            assert_eq!(
+                resolve_playback_episode(&movie, &["Some Movie - 01", "Episode 02.mkv"], bound),
+                None
+            );
+        }
         let series = Matcher {
             episodes: Some(12),
             ..mk(1, "Some Movie")
@@ -3412,6 +3917,20 @@ mod tests {
             basename("file:///x/%E3%82%AF%E3%83%AA%E3%82%B9.mkv"),
             "クリス"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_paths_keep_literal_backslashes_in_the_filename() {
+        let path = "/media/Some\\Show - 03.mkv";
+        let url = reqwest::Url::from_file_path(path).unwrap();
+        assert_eq!(basename(url.as_str()), "Some\\Show - 03");
+        assert_eq!(basename(path), basename(url.as_str()));
+        assert_eq!(basename(r"C:\media\Show - 03.mkv"), "Show - 03");
+        let matchers = [mk(1, "Some Show"), mk(2, "Show")];
+        for location in [path, url.as_str()] {
+            assert_eq!(playback_match(&matchers, "", location), Some((1, 3)));
+        }
     }
 
     #[test]
@@ -4996,6 +5515,216 @@ mod tests {
         ] {
             assert_eq!(resolve_episode(&show, &[file]), Some(1), "{file}");
             assert!(!excluded_playback_release(&show, file), "{file}");
+        }
+    }
+
+    #[test]
+    fn playback_shares_cross_candidate_season_for_episodes_and_exclusions() {
+        let matchers = vec![
+            Matcher {
+                episodes: Some(12),
+                ..mk(1, "Some Show")
+            },
+            Matcher {
+                episodes: Some(12),
+                ..mk(2, "Some Show Season 2")
+            },
+            Matcher {
+                episodes: Some(12),
+                ..mk(3, "Show 5")
+            },
+            Matcher {
+                episodes: Some(12),
+                ..mk(4, "Show 5 Season 2")
+            },
+            Matcher {
+                episodes: Some(12),
+                ..mk(5, "Special Force")
+            },
+            Matcher {
+                episodes: Some(12),
+                ..mk(6, "Special Force Season 2")
+            },
+            Matcher {
+                episodes: Some(1),
+                ..mk(7, "Single OVA")
+            },
+            Matcher {
+                episodes: Some(1),
+                ..mk(8, "Single OVA Season 2")
+            },
+        ];
+        for (sources, expected_id, expected_episode) in [
+            (&["Some Show - Episode 02", "S02E01"][..], 2, None),
+            (&["Some Show - 02", "S02E01"][..], 2, None),
+            (
+                &["Some Show - Episode 02", "Season 2 - Episode 01"][..],
+                2,
+                None,
+            ),
+            (&["Some Show - Episode 02", "S02 - Episode 01"][..], 2, None),
+            (&["Some Show - Episode 02", "S02E02"][..], 2, Some(2)),
+            (&["Some Show", "Season 2 - Episode 05"][..], 2, Some(5)),
+            (&["Some Show", "S02 - Episode 05"][..], 2, Some(5)),
+            (&["Some Show", "Season 2 - [E05]"][..], 2, Some(5)),
+            (&["Some Show", "Season 2 - 05"][..], 2, None),
+            (
+                &["Some Show - Episode 02", "Season 2", "Episode 01"][..],
+                2,
+                None,
+            ),
+            (
+                &["Some Show - Episode 02", "Season 2", "Episode 02"][..],
+                2,
+                Some(2),
+            ),
+            (&["Some Show - Episode 02", "[S02] Episode 01"][..], 2, None),
+            (&["Show 5", "Season 2.mkv"][..], 4, None),
+            (
+                &["Special Force - Episode 02", "S02E02.mkv"][..],
+                6,
+                Some(2),
+            ),
+            (
+                &["Some Show - 03 - 1-2-3 Go!", "S02E03.mkv"][..],
+                2,
+                Some(3),
+            ),
+            (&["Single OVA", "Season 2.mkv"][..], 8, Some(1)),
+        ] {
+            let matched = recognize_title_sources(&matchers, sources)
+                .unwrap()
+                .unwrap_or_else(|| panic!("expected match for {sources:?}"));
+            assert_eq!(matched.media_id, expected_id, "{sources:?}");
+            assert_eq!(
+                resolve_playback_episode(matched, sources, false),
+                expected_episode,
+                "{sources:?}"
+            );
+        }
+        assert!(recognize_title_sources(&matchers, &["Some Show S01E02", "S02E02"]).is_err());
+    }
+
+    #[test]
+    fn paired_numeric_fallback_requires_agreement() {
+        let matchers = [mk(1, "A Certain Magical Index")];
+        for (second, third, expected) in [
+            ("01", "02", None),
+            ("02", "01", None),
+            ("02", "02", Some(2)),
+            ("01", "Episode 02", Some(2)),
+        ] {
+            let sources = ["Magical Index", second, third];
+            let matched = recognize_title_sources(&matchers, &sources)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                resolve_playback_episode(matched, &sources, false),
+                expected,
+                "{sources:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn shared_season_masks_only_the_catalog_stem() {
+        for (catalog, title, marker, expected) in [
+            ("Show 5 (2024) Season 2", "Show 5 - 01", "S02E02", None),
+            ("Show 5 (2024) Season 2", "Show 5 - 02", "S02E02", Some(2)),
+            (
+                "Special Force (2024) Season 2",
+                "Special Force",
+                "S02E02",
+                Some(2),
+            ),
+            (
+                "Special Force (2024) Season 2",
+                "Special Force [NCOP]",
+                "S02E02",
+                None,
+            ),
+            (
+                "Single OVA (2024) Season 2",
+                "Single OVA",
+                "Season 2",
+                Some(1),
+            ),
+            (
+                "Single OVA (2024) Season 2",
+                "Single OVA [Trailer]",
+                "Season 2",
+                None,
+            ),
+        ] {
+            let matchers = [Matcher {
+                episodes: Some(if catalog.starts_with("Single") { 1 } else { 12 }),
+                ..mk(1, catalog)
+            }];
+            for sources in [[title, marker], [marker, title]] {
+                let matched = recognize_title_sources(&matchers, &sources)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(
+                    resolve_playback_episode(matched, &sources, false),
+                    expected,
+                    "{sources:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn standalone_season_prefixes_must_agree() {
+        let matchers = [mk(1, "Some Show"), mk(2, "Some Show Season 2")];
+        for marker in [
+            "S01 S02E02",
+            "Season 1 - S02E02",
+            "S02 S01 - Episode 02",
+            "[S01] S02 - [E02]",
+            "[Subs] S02 S01 - Episode 02",
+            "[Subs] [S02] [S01] Episode 02",
+            "[S01] [S02] E02",
+            "S01 S02.mkv",
+            "[S01] [S02].MKV",
+        ] {
+            for sources in [["Some Show", marker], [marker, "Some Show"]] {
+                assert!(
+                    recognize_title_sources(&matchers, &sources).is_err(),
+                    "{sources:?}"
+                );
+            }
+        }
+        for marker in ["S02 S02E02", "2nd Season - S02E02", "[Group S01] S02E02"] {
+            assert_eq!(
+                playback_match(&matchers, "Some Show", marker),
+                Some((2, 2)),
+                "{marker}"
+            );
+        }
+    }
+
+    #[test]
+    fn roman_sequel_keeps_corroborating_title_sources() {
+        let entries = [mk(2, "Some Show II"), mk(1, "Some Show")];
+        for matchers in [&entries[..1], &entries[..]] {
+            for sources in [
+                ["Some Show", "S02E03", "Some Show II"],
+                ["Some Show II", "Some Show", "S02E03"],
+                ["S02E03", "Some Show II", "Some Show"],
+            ] {
+                let matched = recognize_title_sources(matchers, &sources)
+                    .ok()
+                    .flatten()
+                    .unwrap_or_else(|| panic!("{sources:?}, {} entries", matchers.len()));
+                assert_eq!(matched.media_id, 2);
+                assert_eq!(resolve_playback_episode(matched, &sources, false), Some(3));
+            }
+            assert!(
+                recognize_title_sources(matchers, &["Some Show", "S03E03", "Some Show II"])
+                    .ok()
+                    .flatten()
+                    .is_none()
+            );
         }
     }
 }

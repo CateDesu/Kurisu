@@ -160,6 +160,36 @@ pub struct EntryEditTarget {
     pub identity: EntryIdentity,
 }
 
+#[derive(Debug, Clone)]
+pub struct CustomListEdits {
+    added: Vec<String>,
+    removed: Vec<String>,
+}
+
+impl CustomListEdits {
+    pub fn between(before: &[String], after: &[String]) -> Option<Self> {
+        let difference = |left: &[String], right: &[String]| {
+            left.iter()
+                .filter(|name| !right.contains(name))
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        let added = difference(after, before);
+        let removed = difference(before, after);
+        (!added.is_empty() || !removed.is_empty()).then_some(Self { added, removed })
+    }
+
+    pub fn apply(&self, mut lists: Vec<String>) -> Vec<String> {
+        lists.retain(|name| !self.removed.contains(name));
+        for name in &self.added {
+            if !lists.contains(name) {
+                lists.push(name.clone());
+            }
+        }
+        lists
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MediaRelation {
     pub relation: String,

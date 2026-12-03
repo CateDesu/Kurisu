@@ -1,4 +1,5 @@
 use std::future::Future;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -15,14 +16,17 @@ use crate::library;
 use crate::mpvipc;
 #[cfg_attr(not(any(target_os = "linux", windows)), allow(unused_imports))]
 use crate::recognize::basename;
+#[cfg(target_os = "linux")]
+use crate::recognize::strip_ext;
 #[cfg_attr(not(any(target_os = "linux", windows)), allow(unused_imports))]
-use crate::recognize::match_title;
+use crate::recognize::{recognize_title, recognize_title_sources, TitleRecognition};
 
 #[cfg(test)]
 #[path = "playback_config_tests.rs"]
 mod config_tests;
 
 const TICK: Duration = Duration::from_secs(5);
+const MAX_POSITION_INTERVAL: Duration = TICK.saturating_mul(3);
 const AUTO_ASK_DELAY: Duration = Duration::from_secs(15);
 #[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
 const BROWSER_PLAYERS: &[&str] = &[
@@ -126,7 +130,13 @@ type ProgressTask = tokio::task::JoinHandle<Result<ProgressOutcome, String>>;
 struct ActiveTrack {
     key: TrackKey,
     accumulated: Duration,
+    unobserved_prompt_time: Duration,
     last_tick: Instant,
+    last_position: Option<i64>,
+    last_rate: f64,
+    unchanged_playback: Duration,
+    position_discontinuous: bool,
+    position_gap: bool,
     was_playing: bool,
     eof_after_playing: bool,
     prompt_watch: Option<PromptWatch>,
@@ -152,7 +162,13 @@ impl ActiveTrack {
         Self {
             key,
             accumulated: Duration::ZERO,
+            unobserved_prompt_time: Duration::ZERO,
             last_tick: Instant::now(),
+            last_position: None,
+            last_rate: 2.0,
+            unchanged_playback: Duration::ZERO,
+            position_discontinuous: false,
+            position_gap: false,
             was_playing: false,
             eof_after_playing: false,
             prompt_watch: None,
@@ -172,6 +188,67 @@ impl ActiveTrack {
             recorded: self.history_recorded.clone(),
         }
     }
+
+    fn prompt_time(&self) -> Duration {
+        self.accumulated + self.unobserved_prompt_time
+    }
+
+    fn credit_sample(&mut self, info: &TickInfo, same_mpv_eof: bool) -> bool {
+        let now = Instant::now();
+        let elapsed = now.duration_since(self.last_tick);
+        self.last_tick = now;
+        let position = (info.position_us >= 0 && (info.length_us > 0 || info.position_us > 0))
+            .then_some(info.position_us);
+        let previous = std::mem::replace(&mut self.last_position, position);
+        // A gap leaves continuity unknown but still allows elapsed prompt time.
+        self.position_gap |= position.is_none();
+        let rate = info
+            .rate
+            .filter(|rate| (0.01..=100.0).contains(rate))
+            .unwrap_or(2.0);
+        // A rate change can occur between samples.
+        let max_rate = std::mem::replace(&mut self.last_rate, rate)
+            .max(rate)
+            .max(2.0);
+        let final_frame = same_mpv_eof
+            && !info.playing
+            && info.length_us > 0
+            && position.is_some_and(|pos| pos > 0 && pos.abs_diff(info.length_us) <= 1_000_000)
+            && previous.is_some();
+        if !(info.playing || final_frame) || !self.was_playing {
+            if previous != position && previous.is_some() {
+                self.position_discontinuous = true;
+            }
+            self.unchanged_playback = Duration::ZERO;
+            return false;
+        }
+        if let Some((before, after)) = previous.zip(position) {
+            let interval = (self.unchanged_playback + elapsed).min(MAX_POSITION_INTERVAL);
+            if after == before {
+                self.unchanged_playback = interval;
+                return !self.position_discontinuous && !self.position_gap;
+            }
+            self.unchanged_playback = Duration::ZERO;
+            let advance = Duration::from_micros(after.abs_diff(before));
+            // Allow faster playback and coarse player timestamps without crediting seek jumps.
+            if after < before || advance.as_secs_f64() > interval.as_secs_f64() * max_rate + 1.0 {
+                self.position_discontinuous = true;
+                return false;
+            }
+            if info.playing {
+                self.accumulated += interval.min(advance);
+            }
+        } else {
+            self.unchanged_playback = Duration::ZERO;
+            if !self.position_discontinuous {
+                self.unobserved_prompt_time += elapsed.min(TICK * 2);
+            }
+            return false;
+        }
+        self.position_discontinuous = false;
+        self.position_gap = false;
+        true
+    }
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -179,7 +256,7 @@ struct TrackKey {
     source: TrackSource,
     player: Option<String>,
     track_id: Option<String>,
-    mpv_endpoint: Option<String>,
+    mpv_endpoint: Option<PathBuf>,
     process_id: Option<u32>,
     mpv_entry_id: Option<u64>,
     media_id: Option<i64>,
@@ -592,13 +669,16 @@ struct TickInfo {
     player: String,
     player_id: Option<String>,
     player_track_id: Option<String>,
-    mpv_endpoint: Option<String>,
+    mpv_endpoint: Option<PathBuf>,
     process_id: Option<u32>,
     mpv_entry_id: Option<u64>,
     location: String,
     title: String,
     length_us: i64,
     position_us: i64,
+    rate: Option<f64>,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    recognition_conflict: bool,
     media_id: Option<i64>,
     matched_title: Option<String>,
     episode: Option<i64>,
@@ -715,14 +795,14 @@ async fn tick(
         }),
     );
 
-    // Credit only intervals playing at both ends. Pauses between samples are invisible.
     let was_playing_before = track.was_playing;
-    if info.playing && track.was_playing {
-        track.accumulated += track.last_tick.elapsed().min(TICK * 2);
-    }
-    track.eof_after_playing = same_mpv_eof && (was_playing_before || track.eof_after_playing);
+    let watched_sample = track.credit_sample(&info, same_mpv_eof);
+    track.eof_after_playing = same_mpv_eof
+        && track.last_position.is_some()
+        && !track.position_discontinuous
+        && !track.position_gap
+        && (watched_sample || track.eof_after_playing);
     track.was_playing = info.playing;
-    track.last_tick = Instant::now();
 
     let cfg = match read_config(app) {
         Ok(cfg) => cfg,
@@ -827,7 +907,7 @@ async fn tick(
         && track.prompt_watch.is_none()
         && !track.incremented
         && track.push.is_none()
-        && track.accumulated >= AUTO_ASK_DELAY
+        && track.prompt_time() >= AUTO_ASK_DELAY
     {
         track.asked = true;
         state.emit_tracking_offer(
@@ -859,7 +939,7 @@ async fn tick(
         episode,
         progress,
     };
-    let eligible_sample = info.playing || track.eof_after_playing;
+    let eligible_sample = watched_sample || track.eof_after_playing;
     let watched_enough = eligible_sample && gate.watched_enough();
     if watched_enough && progress >= episode {
         record_history(state, origin, &track.key, &track.history_recorded);
@@ -869,7 +949,7 @@ async fn tick(
             if track.prompt_watch.is_none()
                 && !track.incremented
                 && track.push.is_none()
-                && track.accumulated >= Duration::from_secs(cfg.prompt_seconds)
+                && track.prompt_time() >= Duration::from_secs(cfg.prompt_seconds)
             {
                 state.emit_tracking_offer(
                     origin,
@@ -1017,7 +1097,7 @@ fn probe_mpv(app: &Core, matches: &PlaybackMatches<'_>) -> Vec<TickInfo> {
 }
 
 #[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
-fn mpv_socket_paths(db: &crate::db::Db) -> Vec<String> {
+fn mpv_socket_paths(db: &crate::db::Db) -> Vec<PathBuf> {
     let socket = match db.get_setting("tracking_mpv_socket") {
         Ok(socket) => socket.unwrap_or_default(),
         Err(error) => {
@@ -1025,10 +1105,10 @@ fn mpv_socket_paths(db: &crate::db::Db) -> Vec<String> {
             String::new()
         }
     };
-    let mut paths: Vec<String> = Vec::new();
-    let custom = socket.trim().to_string();
+    let mut paths: Vec<PathBuf> = Vec::new();
+    let custom = socket.trim();
     if !custom.is_empty() {
-        paths.push(custom);
+        paths.push(PathBuf::from(custom));
     }
     for p in mpvipc::default_socket_paths() {
         if !paths.contains(&p) {
@@ -1045,11 +1125,12 @@ fn mpv_snapshot_info(matches: &PlaybackMatches<'_>, snap: &mpvipc::MpvSnapshot) 
     } else {
         snap.media_title.clone()
     };
-    let matched = if is_audio_url(&snap.filename) {
-        None
+    let recognition = if is_audio_url(&snap.filename) {
+        Ok(None)
     } else {
         matches.match_playing(&title, &snap.path)
     };
+    let matched = recognition.ok().flatten();
     let base = basename(&snap.path);
     let episode = matched.and_then(|(m, binding)| playing_episode(m, &title, &base, binding));
     TickInfo {
@@ -1065,6 +1146,8 @@ fn mpv_snapshot_info(matches: &PlaybackMatches<'_>, snap: &mpvipc::MpvSnapshot) 
         title,
         length_us: snap.duration_us,
         position_us: snap.position_us,
+        rate: snap.rate,
+        recognition_conflict: recognition.is_err(),
         media_id: matched.map(|(m, _)| m.media_id),
         matched_title: matched.map(|(m, _)| m.display.clone()),
         episode,
@@ -1088,7 +1171,9 @@ struct RecognitionCache {
 struct RecognizedTitle {
     title: String,
     path: String,
-    index: Option<usize>,
+    alias: String,
+    extra_title: String,
+    result: TitleRecognition<usize>,
     created: Instant,
 }
 
@@ -1115,26 +1200,54 @@ impl RecognitionCache {
         matchers: &'a [crate::recognize::Matcher],
         title: &str,
         path: &str,
-    ) -> Option<&'a crate::recognize::Matcher> {
+    ) -> TitleRecognition<&'a crate::recognize::Matcher> {
+        self.match_unbound_sources(matchers, title, path, "", "")
+    }
+
+    fn match_unbound_sources<'a>(
+        &mut self,
+        matchers: &'a [crate::recognize::Matcher],
+        title: &str,
+        path: &str,
+        alias: &str,
+        extra_title: &str,
+    ) -> TitleRecognition<&'a crate::recognize::Matcher> {
         let now = Instant::now();
         self.entries
             .retain(|entry| now.duration_since(entry.created) < Self::LIFETIME);
-        if let Some(entry) = self
-            .entries
-            .iter()
-            .find(|entry| entry.title == title && entry.path == path)
-        {
-            return entry.index.and_then(|index| matchers.get(index));
+        if let Some(entry) = self.entries.iter().find(|entry| {
+            entry.title == title
+                && entry.path == path
+                && entry.alias == alias
+                && entry.extra_title == extra_title
+        }) {
+            return entry
+                .result
+                .map(|index| index.and_then(|index| matchers.get(index)));
         }
         #[cfg(test)]
         {
             self.recognitions += 1;
         }
-        let matched = match_title(matchers, title, path);
-        let index = matched.and_then(|matched| {
-            matchers
-                .iter()
-                .position(|candidate| std::ptr::eq(candidate, matched))
+        let matched = if alias.is_empty() && extra_title.is_empty() {
+            recognize_title(matchers, title, path)
+        } else {
+            let path_base = basename(path);
+            let alias_base = basename(alias);
+            let mut sources = Vec::with_capacity(4);
+            for source in [title, path_base.as_str(), alias_base.as_str(), extra_title] {
+                if !source.is_empty() && !sources.contains(&source) {
+                    sources.push(source);
+                }
+            }
+            recognize_title_sources(matchers, &sources)
+        };
+        let result = matched.map(|matched| {
+            matched.and_then(|matched| {
+                matchers
+                    .iter()
+                    .position(|candidate| std::ptr::eq(candidate, matched))
+            })
         });
         if self.entries.len() == Self::CAPACITY {
             self.entries.pop_front();
@@ -1142,7 +1255,9 @@ impl RecognitionCache {
         self.entries.push_back(RecognizedTitle {
             title: title.into(),
             path: path.into(),
-            index,
+            alias: alias.into(),
+            extra_title: extra_title.into(),
+            result,
             created: now,
         });
         matched
@@ -1174,25 +1289,18 @@ impl<'a> PlaybackMatches<'a> {
         }
     }
 
-    fn match_unbound(&self, title: &str, path: &str) -> Option<&'a crate::recognize::Matcher> {
+    fn match_unbound(
+        &self,
+        title: &str,
+        path: &str,
+    ) -> TitleRecognition<&'a crate::recognize::Matcher> {
         self.recognition
             .borrow_mut()
             .match_unbound(self.matchers, title, path)
     }
 
-    fn match_playing(
-        &self,
-        title: &str,
-        path: &str,
-    ) -> Option<(
-        &'a crate::recognize::Matcher,
-        Option<library::LibraryBinding>,
-    )> {
-        if is_audio_url(path) {
-            return None;
-        }
-        let bindings = self
-            .bindings
+    fn bindings(&self) -> Option<&library::BindingPaths> {
+        self.bindings
             .get_or_init(|| match library::get_bindings(self.db) {
                 Ok(bindings) => Some(library::BindingPaths::new(&bindings)),
                 Err(error) => {
@@ -1200,11 +1308,60 @@ impl<'a> PlaybackMatches<'a> {
                     None
                 }
             })
-            .as_ref()?;
-        bindings
-            .bound_match(self.matchers, path)
-            .map(|(m, binding)| (m, Some(binding)))
-            .or_else(|| self.match_unbound(title, path).map(|m| (m, None)))
+            .as_ref()
+    }
+
+    fn match_playing(
+        &self,
+        title: &str,
+        path: &str,
+    ) -> TitleRecognition<(
+        &'a crate::recognize::Matcher,
+        Option<library::LibraryBinding>,
+    )> {
+        if is_audio_url(path) {
+            return Ok(None);
+        }
+        let Some(bindings) = self.bindings() else {
+            return Ok(None);
+        };
+        if let Some((matched, binding)) = bindings.bound_match(self.matchers, path) {
+            return Ok(Some((matched, Some(binding))));
+        }
+        self.match_unbound(title, path)
+            .map(|matched| matched.map(|m| (m, None)))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn match_paired_playing(
+        &self,
+        title: &str,
+        mpris_location: &str,
+        ipc_location: &str,
+        ipc_title: &str,
+    ) -> TitleRecognition<(
+        &'a crate::recognize::Matcher,
+        Option<library::LibraryBinding>,
+    )> {
+        if is_audio_url(ipc_location) || is_audio_url(mpris_location) {
+            return Ok(None);
+        }
+        let Some(bindings) = self.bindings() else {
+            return Ok(None);
+        };
+        if let Some((matched, binding)) = bindings.bound_match(self.matchers, ipc_location) {
+            return Ok(Some((matched, Some(binding))));
+        }
+        self.recognition
+            .borrow_mut()
+            .match_unbound_sources(
+                self.matchers,
+                title,
+                mpris_location,
+                ipc_location,
+                ipc_title,
+            )
+            .map(|matched| matched.map(|m| (m, None)))
     }
 }
 
@@ -1219,6 +1376,29 @@ fn playing_episode(
     } else {
         [title, filename]
     };
+    library::resolve_bound_episode(matched, &candidates, binding)
+}
+
+#[cfg(target_os = "linux")]
+fn playing_episode_paired(
+    matched: &crate::recognize::Matcher,
+    title: &str,
+    mpris_filename: &str,
+    ipc_filename: &str,
+    ipc_title: &str,
+    binding: Option<library::LibraryBinding>,
+) -> Option<i64> {
+    let raw = if binding.is_some() {
+        [ipc_filename, title, mpris_filename, ipc_title]
+    } else {
+        [title, mpris_filename, ipc_filename, ipc_title]
+    };
+    let mut candidates = Vec::with_capacity(raw.len());
+    for candidate in raw {
+        if !candidate.is_empty() && !candidates.contains(&candidate) {
+            candidates.push(candidate);
+        }
+    }
     library::resolve_bound_episode(matched, &candidates, binding)
 }
 
@@ -1319,7 +1499,8 @@ fn mpris_source(player: &mpris::Player, matches: &PlaybackMatches<'_>, playing: 
     let md = player.get_metadata().unwrap_or_default();
     let title = md.title().unwrap_or_default();
     let url = md.url().unwrap_or_default();
-    let matched = matches.match_playing(title, url);
+    let recognition = matches.match_playing(title, url);
+    let matched = recognition.ok().flatten();
     let base = basename(url);
     let episode = matched.and_then(|(m, binding)| playing_episode(m, title, &base, binding));
     let (length_us, position_us) = mpris_timeline(player, &md);
@@ -1339,6 +1520,8 @@ fn mpris_source(player: &mpris::Player, matches: &PlaybackMatches<'_>, playing: 
         title: title.to_string(),
         length_us,
         position_us,
+        rate: player.get_playback_rate().ok(),
+        recognition_conflict: recognition.is_err(),
         media_id: matched.map(|(m, _)| m.media_id),
         matched_title: matched.map(|(m, _)| m.display.clone()),
         episode,
@@ -1349,6 +1532,7 @@ fn mpris_source(player: &mpris::Player, matches: &PlaybackMatches<'_>, playing: 
 fn preferred_linux_source(
     mut sessions: Vec<TickInfo>,
     mut ipc: Vec<TickInfo>,
+    matches: &PlaybackMatches<'_>,
     previous: Option<(&TrackKey, Duration)>,
 ) -> Option<TickInfo> {
     // MPV reports the opened path and EOF over IPC even when MPRIS reports a canonical URL.
@@ -1366,13 +1550,79 @@ fn preferred_linux_source(
         snapshot.player_id = session.player_id.take();
         snapshot.player_track_id = session.player_track_id.take();
         if snapshot.media_id.is_none()
-            && session.media_id.is_some()
+            && !snapshot.recognition_conflict
+            && !session.recognition_conflict
+            && (!session.title.is_empty() || !session.location.is_empty())
             && !is_audio_url(&snapshot.location)
         {
-            snapshot.title = std::mem::take(&mut session.title);
+            let ipc_base = basename(&snapshot.location);
+            let mpris_base = basename(&session.location);
+            let ipc_title = strip_ext(&snapshot.title);
+            let extra_ipc_title = !snapshot.title.is_empty()
+                && ipc_title != ipc_base
+                && ipc_title != mpris_base
+                && ipc_title != strip_ext(&session.title);
+            if session.location.is_empty()
+                || (!ipc_base.is_empty() && mpris_base != ipc_base)
+                || extra_ipc_title
+            {
+                let extra_title = if extra_ipc_title {
+                    ipc_title.as_str()
+                } else {
+                    ""
+                };
+                let recognition = if session.location.is_empty() && !extra_ipc_title {
+                    matches.match_playing(&session.title, &snapshot.location)
+                } else {
+                    matches.match_paired_playing(
+                        &session.title,
+                        &session.location,
+                        &snapshot.location,
+                        extra_title,
+                    )
+                };
+                session.recognition_conflict = recognition.is_err();
+                let matched = recognition.ok().flatten();
+                session.media_id = matched.map(|(m, _)| m.media_id);
+                session.matched_title = matched.map(|(m, _)| m.display.clone());
+                session.episode = matched.and_then(|(m, binding)| {
+                    if session.location.is_empty() && !extra_ipc_title {
+                        playing_episode(m, &session.title, &ipc_base, binding)
+                    } else {
+                        playing_episode_paired(
+                            m,
+                            &session.title,
+                            &mpris_base,
+                            &ipc_base,
+                            extra_title,
+                            binding,
+                        )
+                    }
+                });
+            }
+            if session.media_id.is_some() && !session.title.is_empty() {
+                snapshot.title = std::mem::take(&mut session.title);
+            }
+            snapshot.recognition_conflict = session.recognition_conflict;
             snapshot.media_id = session.media_id;
             snapshot.matched_title = session.matched_title.take();
             snapshot.episode = session.episode;
+        } else if !session.location.is_empty()
+            && session.media_id == snapshot.media_id
+            && session.episode != snapshot.episode
+        {
+            if let Ok(Some((matched, None))) =
+                matches.match_playing(&snapshot.title, &snapshot.location)
+            {
+                snapshot.episode = playing_episode_paired(
+                    matched,
+                    &session.title,
+                    &basename(&session.location),
+                    &basename(&snapshot.location),
+                    &snapshot.title,
+                    None,
+                );
+            }
         }
         if snapshot.length_us <= 0 || snapshot.position_us < 0 {
             snapshot.length_us = session.length_us;
@@ -1409,6 +1659,7 @@ fn read_now(
     Ok(preferred_linux_source(
         sources,
         probe_mpv(app, &matches),
+        &matches,
         previous,
     ))
 }
@@ -1646,7 +1897,8 @@ fn read_now(
                     .and_then(|t| t.Position().ok())
                     .map(|t| t.Duration),
             );
-            let matched = matches.match_unbound(&title, "");
+            let recognition = matches.match_unbound(&title, "");
+            let matched = recognition.ok().flatten();
             let episode =
                 matched.and_then(|m| library::resolve_bound_episode(m, &[title.as_str()], None));
             sources.push(TickInfo {
@@ -1662,6 +1914,8 @@ fn read_now(
                 title,
                 length_us,
                 position_us,
+                rate: playback.PlaybackRate().and_then(|rate| rate.Value()).ok(),
+                recognition_conflict: recognition.is_err(),
                 media_id: matched.map(|m| m.media_id),
                 matched_title: matched.map(|m| m.display.clone()),
                 episode,
@@ -1783,6 +2037,7 @@ mod tests {
         let work = PlaybackWork::default();
         let mut track = ActiveTrack::new(info.key(Some("test-session".into())), work.clone());
         track.was_playing = true;
+        track.last_position = Some(info.position_us);
         track.accumulated = Duration::from_secs(60);
         let mut active = Some(track);
         let mut recognition = RecognitionCache {
@@ -2158,7 +2413,7 @@ mod tests {
             assert_eq!(paths, expected);
             assert_eq!(config.mpv_ipc_socket, custom);
         }
-        if let Some(default) = defaults.first() {
+        if let Some(default) = defaults.first().and_then(|path| path.to_str()) {
             db.set_setting("tracking_mpv_socket", default).unwrap();
             assert_eq!(mpv_socket_paths(&db), defaults);
         }
@@ -2172,7 +2427,10 @@ mod tests {
         db.set_setting("tracking_mpv_socket", "/recovered/mpv.sock")
             .unwrap();
         db.set_setting("tracking_mode", "auto").unwrap();
-        assert_eq!(mpv_socket_paths(&db)[0], "/recovered/mpv.sock");
+        assert_eq!(
+            mpv_socket_paths(&db)[0],
+            PathBuf::from("/recovered/mpv.sock")
+        );
         assert_eq!(TrackingConfig::load(&db).mode, "auto");
         db.delete_setting("tracking_mpv_socket").unwrap();
         assert_eq!(mpv_socket_paths(&db), defaults);
@@ -2205,6 +2463,7 @@ mod tests {
                     filename: format!("{title}.mkv"),
                     duration_us: 1_200_000_000 + poll,
                     position_us: poll * 5_000_000,
+                    rate: None,
                 };
                 let info = mpv_snapshot_info(&matches, &snapshot);
                 assert_eq!((info.media_id, info.episode), (media_id, episode));
@@ -2220,7 +2479,10 @@ mod tests {
             assert_eq!(cache.recognitions, 3);
         }
         assert_eq!(cache.entries.len(), 3);
-        assert!(cache.entries.iter().any(|entry| entry.index.is_none()));
+        assert!(cache
+            .entries
+            .iter()
+            .any(|entry| matches!(entry.result, Ok(None))));
         println!("3 sources over 10 polls: 3 recognitions instead of 30");
     }
 
@@ -2235,6 +2497,7 @@ mod tests {
                       path: &str| {
             PlaybackMatches::new(&db, matchers, cache)
                 .match_playing(title, path)
+                .unwrap()
                 .map(|(matched, _)| matched.media_id)
         };
         for (title, path) in [
@@ -2296,12 +2559,14 @@ mod tests {
         for index in 0..=RecognitionCache::CAPACITY {
             assert!(PlaybackMatches::new(&db, &matchers, &mut cache)
                 .match_playing(&format!("Unknown Program {index}"), "")
+                .unwrap()
                 .is_none());
             assert!(cache.entries.len() <= RecognitionCache::CAPACITY);
         }
         let before = cache.recognitions;
         assert!(PlaybackMatches::new(&db, &matchers, &mut cache)
             .match_playing("Unknown Program 0", "")
+            .unwrap()
             .is_none());
         assert_eq!(cache.recognitions, before + 1);
         assert_eq!(cache.entries.len(), RecognitionCache::CAPACITY);
@@ -2310,6 +2575,7 @@ mod tests {
         }
         assert!(PlaybackMatches::new(&db, &matchers, &mut cache)
             .match_playing("Unknown Program 0", "")
+            .unwrap()
             .is_none());
         assert_eq!(cache.recognitions, before + 2);
         assert_eq!(cache.entries.len(), 1);
@@ -2349,7 +2615,7 @@ mod tests {
             let matches = PlaybackMatches::new(&db, &matchers, &mut cache);
             for (title, media_id, episode) in cases {
                 let path = format!("/videos/{title}.mkv");
-                let matched = matches.match_playing(title, &path);
+                let matched = matches.match_playing(title, &path).unwrap();
                 let actual_episode = matched
                     .and_then(|(m, binding)| playing_episode(m, title, &basename(&path), binding));
                 assert_eq!(
@@ -2679,6 +2945,7 @@ mod tests {
                         filename: filename.into(),
                         duration_us: 1_200_000_000,
                         position_us: 1_100_000_000,
+                        rate: None,
                     },
                 );
                 assert_eq!(
@@ -2804,6 +3071,7 @@ mod tests {
             filename: "ep13.mkv".into(),
             duration_us: 1_200_000_000,
             position_us: 1_100_000_000,
+            rate: None,
         };
         let bind = |offset| {
             let bindings = std::collections::HashMap::from([(
@@ -2828,7 +3096,7 @@ mod tests {
 
         assert_eq!(
             result(&PlaybackMatches::new(&db, &matchers, &mut cache)),
-            (Some(2), Some(3))
+            (Some(2), None)
         );
         assert_eq!(cache.recognitions, 1);
         bind(-12);
@@ -2854,7 +3122,7 @@ mod tests {
         library::unbind_media(&db, 1).unwrap();
         assert_eq!(
             result(&PlaybackMatches::new(&db, &matchers, &mut cache)),
-            (Some(2), Some(3))
+            (Some(2), None)
         );
         assert_eq!(cache.recognitions, 1);
         bind(-12);
@@ -2866,7 +3134,7 @@ mod tests {
         );
         assert_eq!(
             result(&PlaybackMatches::new(&db, &current_matchers, &mut cache)),
-            (Some(2), Some(3))
+            (Some(2), None)
         );
         assert_eq!(cache.recognitions, 2);
     }
@@ -2885,7 +3153,7 @@ mod tests {
         let child_url = reqwest::Url::from_file_path(&descendant).unwrap();
         let mut playback = |url: &reqwest::Url| {
             let matches = PlaybackMatches::new(&db, &matchers, &mut cache);
-            let (matched, binding) = matches.match_playing("", url.as_str()).unwrap();
+            let (matched, binding) = matches.match_playing("", url.as_str()).unwrap().unwrap();
             (
                 matched.media_id,
                 playing_episode(matched, "", &basename(url.as_str()), binding),
@@ -2929,6 +3197,7 @@ mod tests {
         let matched = |matches: &PlaybackMatches<'_>, path: &std::path::Path| {
             matches
                 .match_playing("", path.to_str().unwrap())
+                .unwrap()
                 .map(|(matcher, binding)| (matcher.media_id, binding.unwrap().episode_offset))
         };
         let first_poll = PlaybackMatches::new(&db, &matchers, &mut cache);
@@ -2983,6 +3252,8 @@ mod tests {
             title: "Title".into(),
             length_us: 0,
             position_us: 0,
+            rate: None,
+            recognition_conflict: false,
             media_id,
             matched_title: media_id.map(|_| "Anime".into()),
             episode,
@@ -3422,42 +3693,56 @@ mod tests {
 
         let db = playback_binding_db();
         library::bind_path(&db, route.to_str().unwrap(), 1, 0).unwrap();
-        library::bind_path(&db, storage.to_str().unwrap(), 2, 1).unwrap();
         let matchers = Arc::new(crate::recognize::build_matchers(&db));
         let mut cache = RecognitionCache::default();
-        let matches = PlaybackMatches::new(&db, &matchers, &mut cache);
-        let mut session = source("mpv", true, None, None);
-        session.location = reqwest::Url::from_file_path(&target).unwrap().into();
-        session.player_id = Some("org.mpris.MediaPlayer2.mpv :1.8".into());
-        session.process_id = Some(8);
-        let (matched, binding) = matches.match_playing("", &session.location).unwrap();
-        session.media_id = Some(matched.media_id);
-        session.episode = playing_episode(matched, "", &basename(&session.location), binding);
-        assert_eq!((session.media_id, session.episode), (Some(2), Some(4)));
+        for media_id in [1, 2] {
+            library::bind_path(&db, storage.to_str().unwrap(), media_id, 1).unwrap();
+            let matches = PlaybackMatches::new(&db, &matchers, &mut cache);
+            let mut session = source("mpv", true, None, None);
+            session.location = reqwest::Url::from_file_path(&target).unwrap().into();
+            session.player_id = Some("org.mpris.MediaPlayer2.mpv :1.8".into());
+            session.process_id = Some(8);
+            let (matched, binding) = matches
+                .match_playing("", &session.location)
+                .unwrap()
+                .unwrap();
+            session.media_id = Some(matched.media_id);
+            session.episode = playing_episode(matched, "", &basename(&session.location), binding);
+            assert_eq!(
+                (session.media_id, session.episode),
+                (Some(media_id), Some(4))
+            );
 
-        let ipc = mpv_snapshot_info(
-            &matches,
-            &mpvipc::MpvSnapshot {
-                endpoint: Some("fixture-socket".into()),
-                process_id: Some(8),
-                playlist_entry_id: Some(1),
-                playing: true,
-                eof_reached: false,
-                path: alias.to_str().unwrap().into(),
-                media_title: String::new(),
-                filename: "Episode 03.mkv".into(),
-                duration_us: 100_000_000,
-                position_us: 90_000_000,
-            },
-        );
-        let selected = preferred_linux_source(vec![session], vec![ipc], None).unwrap();
-        assert_eq!((selected.media_id, selected.episode), (Some(1), Some(3)));
-        assert_eq!(selected.location, alias.to_str().unwrap());
+            let ipc = mpv_snapshot_info(
+                &matches,
+                &mpvipc::MpvSnapshot {
+                    endpoint: Some("fixture-socket".into()),
+                    process_id: Some(8),
+                    playlist_entry_id: Some(1),
+                    playing: true,
+                    eof_reached: false,
+                    path: alias.to_str().unwrap().into(),
+                    media_title: String::new(),
+                    filename: "Episode 03.mkv".into(),
+                    duration_us: 100_000_000,
+                    position_us: 90_000_000,
+                    rate: None,
+                },
+            );
+            let selected =
+                preferred_linux_source(vec![session], vec![ipc], &matches, None).unwrap();
+            assert_eq!((selected.media_id, selected.episode), (Some(1), Some(3)));
+            assert_eq!(selected.location, alias.to_str().unwrap());
+        }
     }
 
     #[cfg(target_os = "linux")]
     #[test]
     fn unmatched_ipc_keeps_paired_mpris_recognition_and_eof() {
+        let db = playback_binding_db();
+        let matchers = Arc::new(crate::recognize::build_matchers(&db));
+        let mut cache = RecognitionCache::default();
+        let matches = PlaybackMatches::new(&db, &matchers, &mut cache);
         let mut session = source("mpv", true, Some(1), Some(3));
         session.title = "Some Show - 03".into();
         session.player_id = Some("org.mpris.MediaPlayer2.mpv :1.8".into());
@@ -3476,8 +3761,13 @@ mod tests {
             for eof in [false, true] {
                 ipc.eof_reached = eof;
                 ipc.playing = !eof;
-                let selected =
-                    preferred_linux_source(vec![session.clone()], vec![ipc.clone()], None).unwrap();
+                let selected = preferred_linux_source(
+                    vec![session.clone()],
+                    vec![ipc.clone()],
+                    &matches,
+                    None,
+                )
+                .unwrap();
                 assert_eq!((selected.media_id, selected.episode), (Some(1), Some(3)));
                 assert_eq!(selected.title, session.title);
                 assert_eq!(selected.player_track_id, session.player_track_id);
@@ -3491,6 +3781,10 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn ipc_eof_suppresses_only_the_matching_mpris_sample() {
+        let db = playback_binding_db();
+        let matchers = Arc::new(crate::recognize::build_matchers(&db));
+        let mut cache = RecognitionCache::default();
+        let matches = PlaybackMatches::new(&db, &matchers, &mut cache);
         let file = std::env::temp_dir().join("episode.mkv");
         let mut session = source("mpv", true, Some(1), Some(3));
         session.player_id = Some("org.mpris.MediaPlayer2.mpv :1.8".into());
@@ -3502,12 +3796,14 @@ mod tests {
         eof.location = file.to_str().unwrap().into();
         eof.eof_reached = true;
         let selected =
-            preferred_linux_source(vec![session.clone()], vec![eof.clone()], None).unwrap();
+            preferred_linux_source(vec![session.clone()], vec![eof.clone()], &matches, None)
+                .unwrap();
         assert!(selected.eof_reached && !selected.playing);
 
         let mut no_location = session.clone();
         no_location.location.clear();
-        let selected = preferred_linux_source(vec![no_location], vec![eof.clone()], None).unwrap();
+        let selected =
+            preferred_linux_source(vec![no_location], vec![eof.clone()], &matches, None).unwrap();
         assert!(selected.eof_reached && !selected.playing);
 
         for (pid, location) in [
@@ -3521,9 +3817,13 @@ mod tests {
                 location,
                 ..session.clone()
             };
-            let selected =
-                preferred_linux_source(vec![session.clone(), other], vec![eof.clone()], None)
-                    .unwrap();
+            let selected = preferred_linux_source(
+                vec![session.clone(), other],
+                vec![eof.clone()],
+                &matches,
+                None,
+            )
+            .unwrap();
             assert!(selected.playing && !selected.eof_reached);
         }
     }
@@ -3531,6 +3831,10 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn mpv_reload_resets_watch_time_even_when_mpris_reuses_its_track_id() {
+        let db = playback_binding_db();
+        let matchers = Arc::new(crate::recognize::build_matchers(&db));
+        let mut cache = RecognitionCache::default();
+        let matches = PlaybackMatches::new(&db, &matchers, &mut cache);
         for location in ["file:///fixture/episode03.mkv", "http://localhost/stream"] {
             let mut mpris = source("mpv", true, Some(1), Some(3));
             mpris.player_id = Some("org.mpris.MediaPlayer2.mpv :1.8".into());
@@ -3543,9 +3847,10 @@ mod tests {
             mpv.mpv_endpoint = Some("fixture-socket".into());
             mpv.mpv_entry_id = Some(1);
 
-            let key = preferred_linux_source(vec![mpris.clone()], vec![mpv.clone()], None)
-                .unwrap()
-                .key(None);
+            let key =
+                preferred_linux_source(vec![mpris.clone()], vec![mpv.clone()], &matches, None)
+                    .unwrap()
+                    .key(None);
             assert_eq!(key.track_id, mpris.player_track_id);
             assert_eq!(key.mpv_entry_id, Some(1));
             let mut during_ipc_loss = mpris.key(None);
@@ -3553,7 +3858,7 @@ mod tests {
             assert!(during_ipc_loss.continues_with(&mut mpv.key(None)));
 
             mpv.mpv_entry_id = Some(2);
-            let next = preferred_linux_source(vec![mpris], vec![mpv], None).unwrap();
+            let next = preferred_linux_source(vec![mpris], vec![mpv], &matches, None).unwrap();
             assert_eq!(next.player_track_id, key.track_id);
             assert!(!during_ipc_loss.continues_with(&mut next.key(None)));
         }
@@ -3940,6 +4245,8 @@ mod tests {
             title: "Some Show - 05".into(),
             length_us: 1_440_000_000,
             position_us: 0,
+            rate: None,
+            recognition_conflict: false,
             media_id: Some(1),
             matched_title: Some("Some Show".into()),
             episode: Some(5),
@@ -4189,6 +4496,7 @@ mod tests {
             media_title: title.into(),
             duration_us: 1_200_000_000,
             position_us: 1_100_000_000,
+            rate: None,
         };
         let video = snapshot(
             reqwest::Url::from_file_path(folder.join("ep13.mkv"))
@@ -4234,6 +4542,7 @@ mod tests {
             }
             assert!(PlaybackMatches::new(&db, &matchers, &mut cache)
                 .match_playing(title, &url)
+                .unwrap()
                 .is_none());
         }
         db.set_setting("library_bindings", "{invalid").unwrap();

@@ -42,6 +42,7 @@ impl Workspace {
                 if !this.stopping
                     && !this.close_ready
                     && this.generation == generation
+                    && this.core.generation() == generation
                     && this.profile.as_ref().map(|user| user.id) == account
                     && this
                         .update
@@ -371,6 +372,17 @@ impl Workspace {
                     );
                 }
                 if item.conflict {
+                    let action_id = format!(
+                        "{}-{id}-{}-{:?}-{:?}-{:?}-{:?}-{}",
+                        item.account_id,
+                        item.revision,
+                        item.progress,
+                        item.status,
+                        item.score,
+                        item.repeat,
+                        item.missing_media,
+                    );
+                    let displayed = item.clone();
                     let remote_action = if item.missing_media {
                         "Discard saved change"
                     } else {
@@ -378,28 +390,33 @@ impl Workspace {
                     };
                     let mut actions = div().flex().gap(px(6.)).child(
                         button(
-                            format!("pending-remote-{id}"),
+                            format!("pending-remote-{action_id}"),
                             remote_action,
                             actions_disabled,
                         )
+                        .debug_selector(|| format!("pending-remote-{id}"))
                         .aria_label(format!("{remote_action} for {}", item.title))
                         .aria_description(action_description.clone())
                         .on_click(cx.listener(
-                            move |this, _, window, cx| this.resolve_pending(id, false, window, cx),
+                            move |this, _, window, cx| {
+                                this.resolve_pending(false, displayed.clone(), window, cx)
+                            },
                         )),
                     );
                     if !item.missing_media {
+                        let displayed = item.clone();
                         actions = actions.child(
                             button(
-                                format!("pending-local-{id}"),
+                                format!("pending-local-{action_id}"),
                                 "Send saved change",
                                 actions_disabled,
                             )
+                            .debug_selector(|| format!("pending-local-{id}"))
                             .aria_label(format!("Send saved change for {}", item.title))
                             .aria_description(action_description)
                             .on_click(cx.listener(
                                 move |this, _, window, cx| {
-                                    this.resolve_pending(id, true, window, cx)
+                                    this.resolve_pending(true, displayed.clone(), window, cx)
                                 },
                             )),
                         );
@@ -1080,6 +1097,23 @@ mod tests {
 
         let (tx, rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
         view.update_in(cx, |w, win, cx| {
+            w.stopping = false;
+            w.update = Some(sample_update());
+            w.open_update_release_with("v9.9.9".into(), async move { rx.await.unwrap() }, win, cx);
+            w.core.begin_login_intent();
+            assert_ne!(w.generation, w.core.generation());
+            cx.notify();
+        });
+        tx.send(Err("browser launch failed".into())).unwrap();
+        settle(cx, &runtime);
+        view.read_with(cx, |w, _| {
+            assert!(w.update_failed.is_empty());
+            assert_ne!(w.active_modal(), Some(ModalLayer::UpdateFailed));
+        });
+
+        let (tx, rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
+        view.update_in(cx, |w, win, cx| {
+            w.generation = w.core.generation();
             w.stopping = false;
             w.update = Some(sample_update());
             w.open_update_release_with("v9.9.9".into(), async move { rx.await.unwrap() }, win, cx);

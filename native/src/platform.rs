@@ -29,23 +29,60 @@ impl Platform for NativePlatform {
     }
 
     fn open_path(&self, path: &Path) -> Result<(), String> {
-        open::that_detached(path).map_err(|error| error.to_string())
+        let target = open_path_target(path)?;
+        open::that_detached(target).map_err(|error| error.to_string())
     }
 
     fn reveal_path(&self, path: &Path) -> Result<(), String> {
-        let parent = path.parent().ok_or("Path has no parent")?;
-        match reveal_with_file_manager(path)? {
-            RevealOutcome::Selected => Ok(()),
-            RevealOutcome::Unsupported => {
-                open::that_detached(parent).map_err(|error| error.to_string())
-            }
-        }
+        reveal_path_with(path, reveal_with_file_manager, |parent| {
+            #[cfg(target_os = "windows")]
+            let parent = normalize_windows_open_path(parent)?;
+            open::that_detached(parent).map_err(|error| error.to_string())
+        })
+    }
+}
+
+fn open_path_target(path: &Path) -> Result<PathBuf, String> {
+    let absolute = std::path::absolute(path).map_err(|error| error.to_string())?;
+    #[cfg(target_os = "windows")]
+    {
+        normalize_windows_open_path(&absolute)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Ok(absolute)
+    }
+}
+
+fn reveal_path_with(
+    path: &Path,
+    reveal_manager: impl FnOnce(&Path) -> Result<RevealOutcome, String>,
+    open_parent: impl FnOnce(&Path) -> Result<(), String>,
+) -> Result<(), String> {
+    let absolute = std::path::absolute(path).map_err(|error| error.to_string())?;
+    let parent = absolute
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .ok_or("Path has no parent")?;
+    match reveal_manager(&absolute)? {
+        RevealOutcome::Selected => Ok(()),
+        RevealOutcome::Unsupported => open_parent(parent),
     }
 }
 
 enum RevealOutcome {
     Selected,
     Unsupported,
+}
+
+#[cfg(target_os = "linux")]
+fn file_manager_target_arg(absolute: &Path) -> Result<String, String> {
+    let url = Url::from_file_path(absolute)
+        .map_err(|()| "Could not form a file URL for selection".to_owned())?;
+    Ok(format!(
+        "['{}']",
+        url.as_str().replace('\\', "\\\\").replace('\'', "\\'")
+    ))
 }
 
 #[cfg(target_os = "linux")]
@@ -57,13 +94,10 @@ fn reveal_with_file_manager(path: &Path) -> Result<RevealOutcome, String> {
             .map_err(|error| error.to_string())?
             .join(path)
     };
-    let url = Url::from_file_path(&absolute)
-        .map_err(|()| "Could not form a file URL for selection".to_owned())?;
-    let target = format!(
-        "['{}']",
-        url.as_str().replace('\\', "\\\\").replace('\'', "\\'")
-    );
+    let target = file_manager_target_arg(&absolute)?;
     let output = Command::new("gdbus")
+        .env("LC_ALL", "C")
+        .env("LANGUAGE", "C")
         .args([
             "call",
             "--session",
@@ -107,6 +141,7 @@ fn file_manager_is_unsupported(message: &str) -> bool {
         "unknownobject",
         "not provided by any .service files",
         "cannot autolaunch d-bus",
+        "dbus-launch",
     ]
     .iter()
     .any(|marker| message.contains(marker))
@@ -126,39 +161,51 @@ fn reveal_with_file_manager(path: &Path) -> Result<RevealOutcome, String> {
 }
 
 #[cfg(any(target_os = "windows", test))]
+fn strip_windows_verbatim(text: &str) -> Result<String, String> {
+    let normalized = text.replace('/', r"\");
+    let Some(verbatim) = normalized.strip_prefix(r"\\?\") else {
+        return Ok(normalized);
+    };
+    if verbatim.trim_matches('\\').is_empty() || verbatim.eq_ignore_ascii_case("UNC") {
+        return Err("Path contains an unsupported verbatim prefix".into());
+    }
+    if let Some(unc) = verbatim
+        .get(..4)
+        .filter(|prefix| prefix.eq_ignore_ascii_case(r"UNC\"))
+        .and_then(|_| verbatim.get(4..))
+    {
+        if unc.trim_matches('\\').is_empty() {
+            return Err("Path contains an unsupported verbatim prefix".into());
+        }
+        return Ok(format!(r"\\{unc}"));
+    }
+    let bytes = verbatim.as_bytes();
+    let drive_path = bytes.len() >= 2
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes.len() == 2 || bytes[2] == b'\\');
+    if drive_path {
+        Ok(verbatim.to_owned())
+    } else {
+        Ok(normalized)
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn normalize_windows_open_path(path: &Path) -> Result<PathBuf, String> {
+    match path.to_str() {
+        Some(text) => strip_windows_verbatim(text).map(PathBuf::from),
+        None => Ok(path.to_path_buf()),
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
 fn explorer_select_arg(path: &Path) -> Result<String, String> {
     let text = path
         .to_str()
         .ok_or_else(|| "Path contains invalid UTF-8 for Explorer".to_owned())?;
-    let normalized = text.replace('/', r"\");
-    let stripped = if let Some(verbatim) = normalized.strip_prefix(r"\\?\") {
-        if verbatim.is_empty() {
-            return Err("Path contains unsupported characters for Explorer".into());
-        }
-        if let Some(unc) = verbatim
-            .get(..4)
-            .filter(|prefix| prefix.eq_ignore_ascii_case(r"UNC\"))
-            .and_then(|_| verbatim.get(4..))
-        {
-            if unc.trim_matches('\\').is_empty() {
-                return Err("Path contains unsupported characters for Explorer".into());
-            }
-            format!(r"\\{unc}")
-        } else {
-            let bytes = verbatim.as_bytes();
-            let drive_path = bytes.len() >= 2
-                && bytes[0].is_ascii_alphabetic()
-                && bytes[1] == b':'
-                && (bytes.len() == 2 || bytes[2] == b'\\');
-            if drive_path {
-                verbatim.to_owned()
-            } else {
-                normalized
-            }
-        }
-    } else {
-        normalized
-    };
+    let stripped = strip_windows_verbatim(text)
+        .map_err(|_| "Path contains unsupported characters for Explorer".to_owned())?;
     let trimmed = stripped.trim_end_matches('\\');
     let target = if trimmed.len() == 2
         && trimmed.as_bytes()[0].is_ascii_alphabetic()
@@ -255,7 +302,7 @@ pub fn data_dir(argument: Option<PathBuf>) -> Result<PathBuf, String> {
     }
     let path = path.canonicalize().map_err(|error| error.to_string())?;
     reject_forbidden(&path)?;
-    let _initialization = profile_init::lock(&path)?;
+    let _initialization = profile_init::lock_destination(&path)?;
     profile_init::recover(&path)?;
     if !has_native_profile_unlocked(&path)? {
         sync_parent(&path)?;
@@ -270,6 +317,17 @@ pub(crate) fn create_private_dir(path: &Path) -> Result<(), String> {
     return create_private_dir_synced(path);
     #[cfg(not(unix))]
     std::fs::create_dir_all(path).map_err(|error| error.to_string())
+}
+
+#[cfg(test)]
+pub(crate) fn create_private_test_dir(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new().mode(0o700).create(path).unwrap();
+    }
+    #[cfg(not(unix))]
+    std::fs::create_dir(path).unwrap();
 }
 
 #[cfg(unix)]
@@ -308,7 +366,7 @@ pub(crate) fn has_native_profile(path: &Path) -> Result<bool, String> {
     if !path_present(path)? {
         return Ok(false);
     }
-    let _initialization = profile_init::lock(path)?;
+    let _initialization = profile_init::lock_destination(path)?;
     profile_init::recover(path)?;
     has_native_profile_unlocked(path)
 }
@@ -991,6 +1049,12 @@ mod tests {
             "GDBus.Error:org.freedesktop.DBus.Error.ServiceUnknown"
         ));
         assert!(file_manager_is_unsupported("Cannot autolaunch D-Bus"));
+        assert!(file_manager_is_unsupported(
+            "Error connecting: Failed to execute child process “dbus-launch” (No such file or directory)"
+        ));
+        assert!(file_manager_is_unsupported(
+            "Error connecting: Error spawning command line “dbus-launch --autolaunch=abc --binary-syntax --close-stderr”: Child process exited with code 1"
+        ));
         assert!(!file_manager_is_unsupported(
             "GDBus.Error:org.freedesktop.DBus.Error.NoReply"
         ));
@@ -1142,5 +1206,160 @@ mod tests {
         assert!(explorer_exit_succeeded(Some(1)));
         assert!(!explorer_exit_succeeded(Some(2)));
         assert!(!explorer_exit_succeeded(None));
+    }
+
+    #[test]
+    fn reveal_path_resolves_relative_and_special_targets() {
+        let cwd = std::env::current_dir().unwrap();
+        let mut selected = None;
+        let mut opened = None;
+        reveal_path_with(
+            Path::new("episode01.mkv"),
+            |path| {
+                selected = Some(path.to_path_buf());
+                Ok(RevealOutcome::Unsupported)
+            },
+            |parent| {
+                opened = Some(parent.to_path_buf());
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            selected.as_deref(),
+            Some(cwd.join("episode01.mkv").as_path())
+        );
+        assert_eq!(opened.as_deref(), Some(cwd.as_path()));
+
+        let mut sub_selected = None;
+        let mut sub_opened = None;
+        reveal_path_with(
+            Path::new("sub/episode01.mkv"),
+            |path| {
+                sub_selected = Some(path.to_path_buf());
+                Ok(RevealOutcome::Unsupported)
+            },
+            |parent| {
+                sub_opened = Some(parent.to_path_buf());
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            sub_selected.as_deref(),
+            Some(cwd.join("sub/episode01.mkv").as_path())
+        );
+        assert_eq!(sub_opened.as_deref(), Some(cwd.join("sub").as_path()));
+
+        #[cfg(unix)]
+        {
+            use std::ffi::OsStr;
+            use std::os::unix::ffi::OsStrExt;
+            let raw = Path::new(OsStr::from_bytes(b"ep-\xff.mkv"));
+            let mut raw_selected = None;
+            let mut raw_opened = None;
+            reveal_path_with(
+                raw,
+                |path| {
+                    raw_selected = Some(path.to_path_buf());
+                    Ok(RevealOutcome::Unsupported)
+                },
+                |parent| {
+                    raw_opened = Some(parent.to_path_buf());
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(raw_selected.as_deref(), Some(cwd.join(raw).as_path()));
+            assert_eq!(raw_opened.as_deref(), Some(cwd.as_path()));
+            assert!(
+                reveal_path_with(Path::new("/"), |_| Ok(RevealOutcome::Selected), |_| Ok(()))
+                    .is_err()
+            );
+        }
+        #[cfg(windows)]
+        assert!(
+            reveal_path_with(
+                Path::new(r"C:\"),
+                |_| Ok(RevealOutcome::Selected),
+                |_| Ok(())
+            )
+            .is_err()
+        );
+        assert!(
+            reveal_path_with(Path::new(""), |_| Ok(RevealOutcome::Selected), |_| Ok(())).is_err()
+        );
+        #[cfg(target_os = "linux")]
+        {
+            use std::ffi::OsStr;
+            use std::os::unix::ffi::OsStrExt;
+            let escaped =
+                file_manager_target_arg(Path::new(r"/tmp/O'Brien\100% [日本語]/ep 01.mkv"))
+                    .unwrap();
+            assert_eq!(
+                escaped,
+                r"['file:///tmp/O\'Brien%5C100%25%20[%E6%97%A5%E6%9C%AC%E8%AA%9E]/ep%2001.mkv']"
+            );
+            let non_utf8 =
+                file_manager_target_arg(Path::new(OsStr::from_bytes(b"/tmp/show-\xff/ep.mkv")))
+                    .unwrap();
+            assert_eq!(non_utf8, "['file:///tmp/show-%FF/ep.mkv']");
+        }
+    }
+
+    #[test]
+    fn open_path_target_normalizes_relative_empty_and_windows_verbatim_paths() {
+        let cwd = std::env::current_dir().unwrap();
+        assert_eq!(
+            open_path_target(Path::new("Re:Zero/ep01.mkv")).unwrap(),
+            cwd.join("Re:Zero/ep01.mkv")
+        );
+        assert_eq!(
+            open_path_target(Path::new("mailto:show/ep01.mkv")).unwrap(),
+            cwd.join("mailto:show/ep01.mkv")
+        );
+        assert!(open_path_target(Path::new("")).is_err());
+
+        #[cfg(unix)]
+        {
+            use std::ffi::OsStr;
+            use std::os::unix::ffi::OsStrExt;
+            let raw = Path::new(OsStr::from_bytes(b"Re:Zero/ep-\xff.mkv"));
+            assert_eq!(open_path_target(raw).unwrap(), cwd.join(raw));
+        }
+
+        assert_eq!(
+            normalize_windows_open_path(Path::new(r"\\?\C:\Anime\ep01.mkv")).unwrap(),
+            PathBuf::from(r"C:\Anime\ep01.mkv")
+        );
+        assert_eq!(
+            normalize_windows_open_path(Path::new(r"\\?\UNC\nas\anime\ep01.mkv")).unwrap(),
+            PathBuf::from(r"\\nas\anime\ep01.mkv")
+        );
+        assert_eq!(
+            normalize_windows_open_path(Path::new(r"\\?\Volume{1234}\ep01.mkv")).unwrap(),
+            PathBuf::from(r"\\?\Volume{1234}\ep01.mkv")
+        );
+        assert!(normalize_windows_open_path(Path::new(r"\\?\")).is_err());
+        assert!(normalize_windows_open_path(Path::new(r"\\?\UNC\")).is_err());
+        assert!(normalize_windows_open_path(Path::new(r"\\?\UNC")).is_err());
+
+        #[cfg(target_os = "windows")]
+        {
+            assert_eq!(
+                open_path_target(Path::new(r"\\?\C:\Anime\ep01.mkv")).unwrap(),
+                PathBuf::from(r"C:\Anime\ep01.mkv")
+            );
+            assert_eq!(
+                open_path_target(Path::new(r"\\?\UNC\nas\anime\ep01.mkv")).unwrap(),
+                PathBuf::from(r"\\nas\anime\ep01.mkv")
+            );
+            assert_eq!(
+                open_path_target(Path::new(r"\\?\Volume{1234}\ep01.mkv")).unwrap(),
+                PathBuf::from(r"\\?\Volume{1234}\ep01.mkv")
+            );
+            assert!(open_path_target(Path::new(r"\\?\")).is_err());
+            assert!(open_path_target(Path::new(r"\\?\UNC\")).is_err());
+        }
     }
 }

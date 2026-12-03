@@ -2,6 +2,7 @@ use super::{File, Path, PathBuf, Write, path_present, validate_profile_path};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const READY: &str = ".kurisu-native-init";
+const LOCK: &str = ".kurisu-native-init.lock";
 const MOVING: &str = ".publish-by-move";
 const MOVE_CONTENT: &[u8] = b"kurisu-native-init-move-v1\n";
 const DATABASE: &str = "kurisu.db";
@@ -9,8 +10,116 @@ const MARKER: &str = ".kurisu-native-profile";
 const CONFLICT: &str = "Existing profile data conflicts with initialization. Keep it for recovery";
 static SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
-pub(super) fn lock(path: &Path) -> Result<File, String> {
-    let name = path.join(".kurisu-native-init.lock");
+pub(super) fn lock_destination(path: &Path) -> Result<File, String> {
+    check_destination(path)?;
+    let lock = lock(path)?;
+    check_destination(path)?;
+    Ok(lock)
+}
+
+fn check_destination(path: &Path) -> Result<(), String> {
+    if path_present(&path.join(MARKER))? {
+        #[cfg(unix)]
+        kurisu_core::secure_profile_dir(path, false)?;
+        return Ok(());
+    }
+    for entry in std::fs::read_dir(path).map_err(|error| error.to_string())? {
+        let entry = entry.map_err(|error| error.to_string())?;
+        let name = entry.file_name();
+        let bootstrap = name.to_str().is_some_and(|name| {
+            matches!(
+                name,
+                READY
+                    | LOCK
+                    | DATABASE
+                    | "kurisu.db-wal"
+                    | "kurisu.db-shm"
+                    | "kurisu.db-journal"
+                    | MARKER
+            ) || (entry.file_type().is_ok_and(|kind| kind.is_dir()) && is_bootstrap_scratch(name))
+        });
+        if !bootstrap {
+            if path_present(&path.join(MARKER))? {
+                #[cfg(unix)]
+                kurisu_core::secure_profile_dir(path, false)?;
+                return Ok(());
+            }
+            #[cfg(unix)]
+            {
+                use std::io;
+                #[cfg(not(any(target_os = "solaris", target_os = "vxworks")))]
+                use std::os::fd::AsRawFd;
+                use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+
+                let directory = File::options()
+                    .read(true)
+                    .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+                    .open(path)
+                    .map_err(|error| {
+                        format!(
+                            "Could not open profile directory {}: {error}",
+                            path.display()
+                        )
+                    })?;
+                #[cfg(not(any(target_os = "solaris", target_os = "vxworks")))]
+                let lock = || {
+                    if unsafe { libc::flock(directory.as_raw_fd(), libc::LOCK_EX) } == 0 {
+                        Ok(())
+                    } else {
+                        Err(io::Error::last_os_error())
+                    }
+                };
+                #[cfg(any(target_os = "solaris", target_os = "vxworks"))]
+                let lock = || directory.lock();
+                loop {
+                    match lock() {
+                        Ok(()) => break,
+                        Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(error) => {
+                            return Err(format!(
+                                "Could not lock profile directory {}: {error}",
+                                path.display()
+                            ));
+                        }
+                    }
+                }
+                let metadata = directory.metadata().map_err(|error| error.to_string())?;
+                if metadata.uid() != unsafe { libc::geteuid() } {
+                    return Err(format!(
+                        "The profile directory must be owned by the current user: {}",
+                        path.display()
+                    ));
+                }
+                if metadata.permissions().mode() & 0o7777 == 0o700 {
+                    return Ok(());
+                }
+            }
+            return Err(format!(
+                "Choose an empty directory or an existing Kurisu profile: {}",
+                path.display()
+            ));
+        }
+    }
+    #[cfg(unix)]
+    kurisu_core::secure_profile_dir(path, true)?;
+    Ok(())
+}
+
+fn is_bootstrap_scratch(name: &str) -> bool {
+    name.strip_prefix(".kurisu-native-init-")
+        .or_else(|| name.strip_prefix(".kurisu-validate-"))
+        .and_then(|suffix| suffix.split_once('-'))
+        .is_some_and(|(pid, sequence)| {
+            pid.parse::<u32>()
+                .is_ok_and(|value| value > 0 && value.to_string() == pid)
+                && sequence
+                    .parse::<u64>()
+                    .is_ok_and(|value| value.to_string() == sequence)
+        })
+}
+
+fn lock(path: &Path) -> Result<File, String> {
+    let name = path.join(LOCK);
     validate_profile_path(&name)?;
     let mut options = File::options();
     options.read(true).write(true).create(true).truncate(false);
@@ -298,19 +407,20 @@ fn links_unavailable(error: &std::io::Error) -> bool {
 #[cfg(target_os = "linux")]
 fn rename_new(source: &Path, destination: &Path) -> std::io::Result<()> {
     use std::{ffi::CString, os::unix::ffi::OsStrExt};
-    unsafe extern "C" {
-        fn renameat2(
-            old_dir: i32,
-            old: *const std::ffi::c_char,
-            new_dir: i32,
-            new: *const std::ffi::c_char,
-            flags: u32,
-        ) -> i32;
-    }
     let source = CString::new(source.as_os_str().as_bytes())?;
     let destination = CString::new(destination.as_os_str().as_bytes())?;
     // RENAME_NOREPLACE preserves a destination created outside the initialization lock.
-    if unsafe { renameat2(-100, source.as_ptr(), -100, destination.as_ptr(), 1) } == 0 {
+    let result = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            libc::AT_FDCWD as libc::c_long,
+            source.as_ptr(),
+            libc::AT_FDCWD as libc::c_long,
+            destination.as_ptr(),
+            libc::RENAME_NOREPLACE as libc::c_long,
+        )
+    };
+    if result == 0 {
         Ok(())
     } else {
         Err(std::io::Error::last_os_error())

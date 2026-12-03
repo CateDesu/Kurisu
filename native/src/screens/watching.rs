@@ -1153,6 +1153,7 @@ impl Workspace {
                     .role(gpui::Role::Button)
                     .aria_label("Open details")
                     .focusable()
+                    .focus_visible(|style| style.border_1().border_color(rgb(ACCENT)))
                     .tab_stop(true)
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, window, cx| {
@@ -1620,6 +1621,7 @@ fn watching_row(
         .role(gpui::Role::Button)
         .aria_label(format!("Open details for {title}"))
         .focusable()
+        .focus_visible(|style| style.border_1().border_color(rgb(ACCENT)))
         .tab_stop(true)
         .cursor_pointer()
         .flex_shrink_0()
@@ -1637,6 +1639,7 @@ fn watching_row(
         .role(gpui::Role::Button)
         .aria_label(format!("Open details for {title}"))
         .focusable()
+        .focus_visible(|style| style.border_1().border_color(rgb(ACCENT)))
         .tab_stop(true)
         .cursor_pointer()
         .flex_1()
@@ -1716,7 +1719,11 @@ fn watching_row(
         .id(stepper_key)
         .debug_selector(move || format!("watching-stepper-{id}"))
         .tab_stop(!progress_locked)
-        .when(!progress_locked, |stepper| stepper.focusable())
+        .when(!progress_locked, |stepper| {
+            stepper
+                .focusable()
+                .focus_visible(|style| style.border_1().border_color(rgb(ACCENT)))
+        })
         .flex_shrink_0()
         .flex()
         .items_center()
@@ -1859,52 +1866,8 @@ mod tests {
     use gpui::{Entity, Modifiers, Subscription, TestAppContext, VisualTestContext};
     use kurisu_core::models::{Media, NowPlaying, User};
     use kurisu_core::{Core, Event, EventKind};
-    use std::path::{Path, PathBuf};
-    use std::time::{SystemTime, UNIX_EPOCH};
 
-    struct TestPlatform;
-
-    impl Platform for TestPlatform {
-        fn open_url(&self, _: &str) -> Result<(), String> {
-            Ok(())
-        }
-        fn open_path(&self, _: &Path) -> Result<(), String> {
-            Ok(())
-        }
-        fn reveal_path(&self, _: &Path) -> Result<(), String> {
-            Ok(())
-        }
-    }
-
-    struct FixtureDir(PathBuf);
-
-    impl Drop for FixtureDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
-    fn fixture() -> (Core, tokio::runtime::Runtime, FixtureDir) {
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let path = std::env::temp_dir().join(format!(
-            "kurisu-native-watching-{}-{nonce}",
-            std::process::id()
-        ));
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let core = Core::open(
-            path.clone(),
-            runtime.handle().clone(),
-            Arc::new(TestPlatform),
-        )
-        .unwrap();
-        (core, runtime, FixtureDir(path))
-    }
+    use crate::screens::workspace_tests::{FixtureDir, TestPlatform, database_fixture, fixture};
 
     fn playing(id: i64) -> NowPlaying {
         NowPlaying {
@@ -1951,21 +1914,14 @@ mod tests {
         kurisu_core::Db,
         User,
     ) {
-        let (initial, runtime, dir) = fixture();
-        drop(initial);
-        let db = kurisu_core::Db::open(&dir.0.join("kurisu.db")).unwrap();
+        let (dir, runtime, db) = database_fixture();
         let profile = User {
             id,
             offline: true,
             ..Default::default()
         };
         db.replace_account("fixture-session", &profile).unwrap();
-        let core = Core::open(
-            dir.0.clone(),
-            runtime.handle().clone(),
-            Arc::new(TestPlatform),
-        )
-        .unwrap();
+        let core = dir.open_core(&runtime);
         (core, runtime, dir, db, profile)
     }
 
@@ -3574,9 +3530,7 @@ mod tests {
 
     #[gpui::test]
     fn watching_episode_index_follows_library_scans_and_account_changes(cx: &mut TestAppContext) {
-        let (core, runtime, dir) = fixture();
-        drop(core);
-        let db = kurisu_core::Db::open(&dir.0.join("kurisu.db")).unwrap();
+        let (dir, runtime, db) = database_fixture();
         let user = User {
             id: 47,
             ..Default::default()

@@ -149,6 +149,7 @@ pub struct Shell {
     workspace: Entity<Workspace>,
     route: Route,
     profile: Option<User>,
+    profile_generation: u64,
     profile_avatar: Option<Arc<RenderImage>>,
     profile_error: Option<String>,
     profile_open_request: u64,
@@ -200,6 +201,7 @@ impl Shell {
         let workspace = cx.new(|cx| Workspace::new(core.clone(), window, cx));
         let route = workspace.read(cx).route().clone();
         let profile = workspace.read(cx).profile().cloned();
+        let profile_generation = workspace.read(cx).generation();
         let profile_avatar = workspace.read(cx).profile_avatar();
         let offline = workspace.read(cx).is_offline();
         let fenced = workspace.read(cx).is_edits_fenced();
@@ -331,6 +333,7 @@ impl Shell {
             workspace,
             route,
             profile,
+            profile_generation,
             profile_avatar,
             profile_error: None,
             profile_open_request: 0,
@@ -451,13 +454,16 @@ impl Shell {
                 let view = workspace.read(cx);
                 self.route = view.route().clone();
                 let next_profile = view.profile().cloned();
+                let next_generation = view.generation();
                 if self.profile.as_ref().map(|user| user.id)
                     != next_profile.as_ref().map(|user| user.id)
+                    || self.profile_generation != next_generation
                 {
                     self.profile_error = None;
                     self.profile_open_request = self.profile_open_request.wrapping_add(1);
                 }
                 self.profile = next_profile;
+                self.profile_generation = next_generation;
                 self.offline = view.is_offline();
                 cx.notify();
             }
@@ -736,7 +742,13 @@ impl Shell {
     }
 
     fn open_profile(&mut self, window: &Window, cx: &mut Context<Self>) {
-        if self.stopping || self.closing || self.modal_layer.is_some() {
+        let generation = self.workspace.read(cx).generation();
+        if self.stopping
+            || self.closing
+            || self.fenced
+            || self.modal_layer.is_some()
+            || self.core.generation() != generation
+        {
             return;
         }
         let Some(user) = &self.profile else {
@@ -775,6 +787,8 @@ impl Shell {
                     || this.closing
                     || this.hidden_to_tray
                     || this.profile_open_request != request
+                    || this.core.generation() != generation
+                    || this.workspace.read(cx).generation() != generation
                     || this.profile.as_ref().map(|user| user.id) != Some(account)
                 {
                     return;
@@ -1059,14 +1073,13 @@ impl Shell {
                             frame.child(img(image).size_full().object_fit(gpui::ObjectFit::Cover))
                         }),
                 )
-                .child(
-                    div()
+                .child({
+                    let mut link = div()
                         .id("profile-link")
+                        .debug_selector(|| "profile-link".into())
                         .role(Role::Button)
                         .aria_label(format!("Open {}'s AniList profile", user.name))
-                        .focusable()
-                        .tab_stop(!modal_open)
-                        .cursor_pointer()
+                        .tab_stop(!modal_open && !self.fenced)
                         .flex_1()
                         .min_w_0()
                         .child(
@@ -1082,10 +1095,26 @@ impl Shell {
                                 .text_size(px(12.))
                                 .text_color(rgb(DIM))
                                 .child("AniList profile ↗"),
-                        )
-                        .debug_selector(|| "profile-link".into())
-                        .on_click(cx.listener(|this, _, window, cx| this.open_profile(window, cx))),
-                )
+                        );
+                    if self.fenced {
+                        link = link
+                            .opacity(0.45)
+                            .aria_description("Unavailable")
+                            .a11y_synthetic_children(|builder| {
+                                crate::components::disable_control_node(builder.parent_node())
+                            })
+                            .capture_any_mouse_down(|_, _, cx| cx.stop_propagation());
+                    } else {
+                        link = link
+                            .focusable()
+                            .focus_visible(|style| style.border_1().border_color(rgb(ACCENT)))
+                            .cursor_pointer()
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.open_profile(window, cx)),
+                            );
+                    }
+                    link
+                })
                 .child({
                     let mut logout = div()
                         .id("logout")
@@ -1112,6 +1141,7 @@ impl Shell {
                     } else {
                         logout = logout
                             .focusable()
+                            .focus_visible(|style| style.border_1().border_color(rgb(ACCENT)))
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _, window, cx| this.logout(window, cx)));
                     }
@@ -1762,6 +1792,9 @@ mod tests {
             s.closing = true;
             s.open_profile(win, cx);
             s.closing = false;
+            s.fenced = true;
+            s.open_profile(win, cx);
+            s.fenced = false;
             s.modal_layer = Some(ModalLayer::Editor);
             s.open_profile(win, cx);
             s.modal_layer = None;
@@ -1771,6 +1804,26 @@ mod tests {
             assert!(s.profile_open_result.is_some());
         });
         shell.read_with(cx, |s, _| assert!(s.profile_opened_urls.is_empty()));
+
+        shell.update(cx, |s, cx| {
+            s.fenced = true;
+            cx.notify();
+        });
+        cx.simulate_accessibility_activation();
+        cx.run_until_parked();
+        cx.update(|win, app| win.draw(app).clear(app));
+        let fenced_tree = cx.take_accessibility_tree_update().unwrap();
+        let (_, profile_link) = fenced_tree
+            .nodes
+            .iter()
+            .find(|(_, node)| node.label() == Some("Open Cate/Desu's AniList profile"))
+            .expect("profile-link node while fenced");
+        assert!(profile_link.is_disabled());
+        assert!(!profile_link.supports_action(gpui::AccessibleAction::Click));
+        shell.update(cx, |s, cx| {
+            s.fenced = false;
+            cx.notify();
+        });
 
         let (tx, rx) = tokio::sync::oneshot::channel();
         shell.update_in(cx, |s, win, cx| {
@@ -1835,6 +1888,71 @@ mod tests {
                 assert!(s.profile_error.is_none(), "error leaked during {state}");
             });
         }
+
+        // Advancing core generation suppresses a pending error and blocks new opens.
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        shell.update_in(cx, |s, win, cx| {
+            s.closing = false;
+            s.hidden_to_tray = false;
+            s.stopping = false;
+            s.fenced = false;
+            s.profile_error = None;
+            s.profile_open_result = Some(rx);
+            s.open_profile(win, cx);
+            assert_ne!(s.core.begin_login_intent(), 0);
+            let (_blocked_tx, blocked_rx) = tokio::sync::oneshot::channel();
+            s.profile_open_result = Some(blocked_rx);
+            s.open_profile(win, cx);
+            assert!(s.profile_open_result.is_some());
+            s.profile_open_result = None;
+        });
+        tx.send(Err("stale core generation".into())).unwrap();
+        settle(cx);
+        shell.read_with(cx, |s, _| {
+            assert!(
+                s.profile_error.is_none(),
+                "error leaked across core generation"
+            );
+        });
+
+        // A same-account generation change clears profile_error and invalidates in-flight opens.
+        let same_user = User {
+            id: 7,
+            name: "Cate/Desu".into(),
+            ..Default::default()
+        };
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        shell.update_in(cx, |s, win, cx| {
+            s.workspace.update(cx, |w, cx| {
+                w.set_profile_for_test(Some(same_user.clone()), win, cx);
+            });
+        });
+        settle(cx);
+        shell.update_in(cx, |s, win, cx| {
+            s.profile_open_result = Some(rx);
+            s.open_profile(win, cx);
+            s.profile_error = Some("Previous generation error".into());
+            assert_ne!(s.core.begin_login_intent(), 0);
+            s.workspace.update(cx, |w, cx| {
+                w.set_profile_for_test(Some(same_user.clone()), win, cx);
+            });
+        });
+        settle(cx);
+        shell.read_with(cx, |s, _| {
+            assert!(
+                s.profile_error.is_none(),
+                "same-account generation change left stale profile_error"
+            );
+        });
+        tx.send(Err("same-account previous generation".into()))
+            .unwrap();
+        settle(cx);
+        shell.read_with(cx, |s, _| {
+            assert!(
+                s.profile_error.is_none(),
+                "same-account generation change leaked in-flight error"
+            );
+        });
 
         cx.update(|win, _| win.remove_window());
         drop(shell);

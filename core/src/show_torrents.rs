@@ -579,9 +579,6 @@ fn classify(entry: &ListEntry, matchers: &[Matcher], items: Vec<RawItem>) -> Sho
         ) else {
             continue;
         };
-        if !seen.insert(item_key(&raw)) {
-            continue;
-        }
         let episode = if ranges.is_empty() {
             recognize::resolve_episode(matched, &[&folded])
         } else {
@@ -616,6 +613,9 @@ fn classify(entry: &ListEntry, matchers: &[Matcher], items: Vec<RawItem>) -> Sho
             .is_some_and(|first| seasons.any(|season| season != first))
             || ranges.iter().any(|r| total.is_some_and(|t| r.last > t))
         {
+            continue;
+        }
+        if !seen.insert(item_key(&raw)) {
             continue;
         }
         let batch = episode.is_none()
@@ -735,6 +735,62 @@ mod tests {
         media.title_english = Some(title.into());
         media.title_romaji = None;
         entry
+    }
+
+    #[test]
+    fn an_out_of_range_duplicate_does_not_hide_a_valid_episode() {
+        let entry = entry();
+        let matchers = matchers(&entry);
+        let hex_hash = "abcdef0123456789abcdef0123456789abcdef01";
+        let base32_hash = "VPG66AJDIVTYTK6N54ASGRLHRGV433YB";
+
+        let leading_pack_reject = "[S02 Batch] Some Show S01";
+        assert!(strict_match(&matchers, leading_pack_reject, 1, &[], &[], false).is_some());
+        assert_eq!(
+            recognize::leading_release_tags("[S02 Batch] ", Some(1)).pack_matches,
+            Some(false)
+        );
+
+        for (invalid_title, share_hash) in [
+            ("Some Show - 13", false),
+            ("Some Show - 13", true),
+            ("Some Show 01-13", false),
+            ("Some Show 01-13", true),
+            (leading_pack_reject, false),
+            (leading_pack_reject, true),
+        ] {
+            let mut valid = raw("Some Show - 05", 10);
+            let mut invalid = raw(invalid_title, 10);
+            if share_hash {
+                valid.info_hash = Some(hex_hash.into());
+                invalid.info_hash = Some(base32_hash.into());
+            } else {
+                invalid.link.clone_from(&valid.link);
+            }
+
+            let rejected = classify(&entry, &matchers, vec![invalid.clone()]);
+            assert!(
+                rejected.episodes.is_empty()
+                    && rejected.batches.is_empty()
+                    && rejected.other.is_empty(),
+                "{invalid_title} should be rejected"
+            );
+
+            for items in [
+                vec![invalid.clone(), valid.clone(), valid.clone()],
+                vec![valid.clone(), invalid.clone(), valid.clone()],
+            ] {
+                let result = classify(&entry, &matchers, items);
+                assert_eq!(
+                    result.episodes.len(),
+                    1,
+                    "title={invalid_title} share_hash={share_hash}"
+                );
+                assert_eq!(result.episodes[0].title, valid.title);
+                assert!(result.batches.is_empty());
+                assert!(result.other.is_empty());
+            }
+        }
     }
 
     #[test]

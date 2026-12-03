@@ -26,6 +26,8 @@ class BuildVersionTests(unittest.TestCase):
             {"tagName": "v2.0.0", "isDraft": True, "isPrerelease": False},
             {"tagName": "v3.0.0", "isDraft": False, "isPrerelease": True},
             {"tagName": "v4.0.0-beta", "isDraft": False, "isPrerelease": False},
+            {"tagName": "6.0.0", "isDraft": False, "isPrerelease": False},
+            {"tagName": "v65536.0.0", "isDraft": False, "isPrerelease": False},
             {"tagName": "v5.0.0"},
         ]
         self.assertEqual(BUILD.latest_stable(releases), "1.0.0.77")
@@ -48,8 +50,9 @@ class BuildVersionTests(unittest.TestCase):
         self.assertEqual(BUILD.latest_stable(major), "1.1.0")
 
     def test_missing_release_never_falls_back_to_package_version(self):
-        with self.assertRaises(ValueError):
-            BUILD.latest_stable([])
+        for releases in ([], [{"tag_name": "6.0.0", "draft": False, "prerelease": False}]):
+            with self.subTest(releases=releases), self.assertRaises(ValueError):
+                BUILD.latest_stable(releases)
 
     def test_invalid_stamp_is_rejected(self):
         for value in ["", "v1.0.0", "1.0", "1.0.0.0.1", "1.0.0\n", "1.0.65536", "1.0.0-beta"]:
@@ -665,6 +668,17 @@ class PackagingTests(unittest.TestCase):
         self.assertIn('${OrIf} ${FileExists} "$SMPROGRAMS\\Kurisu.lnk"', shortcut_block)
         self.assertIn("StrCpy $RestoreFailed 1", shortcut_block)
         self.assertNotIn("StrCpy $RegFailed 1", shortcut_block)
+        shortcut_ownership = registration_nsh.split("!macro ShortcutOwnership Prefix", 1)[1].split("!macroend", 1)[0]
+        self.assertIn("Function ${Prefix}SplitPath", shortcut_ownership)
+        self.assertEqual(shortcut_ownership.count("Call ${Prefix}SplitPath"), 2)
+        self.assertEqual(shortcut_ownership.count("kernel32::GetShortPathNameW"), 4)
+        self.assertNotIn("GetFullPathName /SHORT", shortcut_ownership)
+        directory_identity = windows_nsi.split("!macro DirectoryIdentity Path Result", 1)[1].split("!macroend", 1)[0]
+        self.assertIn("${If} $3 != 0", directory_identity)
+        self.assertIn("${OrIf} $4 != 0", directory_identity)
+        self.assertIn("${If} $3 != -1", directory_identity)
+        self.assertIn("${OrIf} $4 != -1", directory_identity)
+        self.assertIn("Goto candidate_identity_unavailable", windows_nsi)
 
         for mode in ("product-owned-arp-no-location", "arp-owned-product-no-location"):
             self.assertIn(mode, proof_ps1)
@@ -674,9 +688,11 @@ class PackagingTests(unittest.TestCase):
 
 
 class InstallerVersionTests(unittest.TestCase):
-    def run_installed_check(self, output, exit_code=0):
+    def run_installed_check(self, output, exit_code=0, version="7.8.9"):
         script = (BUILD.ROOT.parent / ".github/test-native-installer.ps1").read_text()
-        code = script.split("\n'@ | python - $binary", 1)[0].rsplit("@'\n", 1)[1]
+        before, invocation, _ = script.partition("\n'@ | python - $binary ($installer[0].Name)\n")
+        self.assertTrue(invocation, "Installer proof must pass the binary path and installer filename")
+        code = before.rsplit("@'\n", 1)[1]
         original_run = BUILD.subprocess.run
 
         def version_process(command, **options):
@@ -687,12 +703,14 @@ class InstallerVersionTests(unittest.TestCase):
                 **options,
             )
 
-        with patch.object(sys, "argv", ["-", "/fixture/kurisu.exe"]), \
+        with patch.object(sys, "argv", ["-", "/fixture/kurisu.exe", f"Kurisu-Native_{version}_x64-install.exe"]), \
                 patch.object(BUILD.subprocess, "run", side_effect=version_process):
             exec(compile(code, "installer-version-check", "exec"), {"__name__": "__main__"})
 
     def test_installed_version_accepts_completed_native_output(self):
-        self.run_installed_check("kurisu-native 7.8.9\n")
+        for version in ("7.8.9", "1.2.3.4"):
+            with self.subTest(version=version):
+                self.run_installed_check(f"kurisu-native {version}\n", version=version)
 
     def test_installed_version_rejects_failed_process_even_with_valid_output(self):
         with self.assertRaises(BUILD.subprocess.CalledProcessError) as error:
@@ -701,9 +719,10 @@ class InstallerVersionTests(unittest.TestCase):
         self.assertEqual(error.exception.stdout, "kurisu-native 7.8.9\n")
 
     def test_installed_version_rejects_empty_or_wrong_output(self):
-        for output in ("", "kurisu 7.8.9\n", "kurisu-native 7.8.9\nunexpected\n"):
+        for output in ("", "kurisu 7.8.9\n", "kurisu-native 7.8.9\nunexpected\n",
+                       "kurisu-native 7.8.8\n", "kurisu-native ...\n"):
             with self.subTest(output=output), self.assertRaisesRegex(
-                    SystemExit, "Installed executable did not report a native version"):
+                    SystemExit, "Installed executable version differs from the installer filename"):
                 self.run_installed_check(output)
 
 

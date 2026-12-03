@@ -376,6 +376,7 @@ pub struct Workspace {
     library_request: u64,
     pending: Vec<PendingChange>,
     pending_error: String,
+    pending_error_media: Option<i64>,
     pending_busy: bool,
     pending_expanded: bool,
     pending_refresh_deferred: bool,
@@ -603,6 +604,7 @@ impl Workspace {
             library_request: 0,
             pending: Vec::new(),
             pending_error: String::new(),
+            pending_error_media: None,
             pending_busy: false,
             pending_expanded: false,
             pending_refresh_deferred: false,
@@ -697,6 +699,15 @@ impl Workspace {
     pub fn profile(&self) -> Option<&User> {
         self.profile.as_ref()
     }
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+    pub(super) fn read_scope_current(&self, generation: u64, account: Option<i64>) -> bool {
+        !self.stopping
+            && self.generation == generation
+            && self.core.generation() == generation
+            && self.profile.as_ref().map(|user| user.id) == account
+    }
     pub fn is_restoring_session(&self) -> bool {
         self.restoring_session && self.profile.is_none()
     }
@@ -720,6 +731,16 @@ impl Workspace {
     pub(crate) fn set_update_busy_for_test(&mut self, busy: bool, cx: &mut Context<Self>) {
         self.update_busy = busy;
         cx.notify();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_profile_for_test(
+        &mut self,
+        user: Option<User>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_profile(user, window, cx);
     }
 
     pub(crate) fn set_tray_error(&mut self, error: Option<String>, cx: &mut Context<Self>) {
@@ -1804,6 +1825,7 @@ impl Workspace {
             self.pending.clear();
             self.pending_busy = false;
             self.pending_error.clear();
+            self.pending_error_media = None;
             self.editor = None;
             self.editor_status_open = false;
             self.added_recommendations.clear();
@@ -2334,7 +2356,7 @@ impl Workspace {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
-        if self.stopping || self.profile.is_none() {
+        if self.stopping || self.profile.is_none() || self.core.generation() != self.generation {
             return;
         }
         if self.close_ready {
@@ -2367,7 +2389,11 @@ impl Workspace {
                 let _ = gate.await;
             }
             let _ = this.update_in(cx, |this, window, cx| {
-                if this.stopping || generation != this.generation || request != this.list_request {
+                if this.stopping
+                    || generation != this.generation
+                    || this.core.generation() != generation
+                    || request != this.list_request
+                {
                     return;
                 }
                 this.list.loading = false;
@@ -2492,6 +2518,11 @@ impl Workspace {
                 {
                     if result.is_ok() {
                         this.mark_list_synced(window, cx);
+                        if this.route == Route::Torrents {
+                            this.load_torrent_entries(window, cx);
+                        } else if this.torrents.entries_loaded || this.torrents.entries_loading {
+                            this.torrents.entries_reload_pending = true;
+                        }
                     }
                     this.load_list(window, cx);
                     this.check_barrier(window, cx);
@@ -2513,6 +2544,9 @@ impl Workspace {
                         this.prefetch_covers(0..32, window, cx);
                         this.list.error.clear();
                         this.finish_pending_editor_refresh(None, None, window, cx);
+                        if this.route == Route::Torrents {
+                            this.load_torrent_entries(window, cx);
+                        }
                     }
                     Err(_) => match cancelled_read {
                         Some(ListReadScope::Full) => this.load_list(window, cx),
@@ -2541,6 +2575,9 @@ impl Workspace {
             return;
         }
         if self.close_ready {
+            if self.torrents.entries_loaded || self.torrents.entries_loading {
+                self.torrents.entries_reload_pending = true;
+            }
             self.list_epoch += 1;
             self.list_scope = None;
             self.list_refresh_deferred = true;
@@ -2548,6 +2585,8 @@ impl Workspace {
         }
         if self.route == Route::Torrents {
             self.load_torrent_entries(window, cx);
+        } else if self.torrents.entries_loaded || self.torrents.entries_loading {
+            self.torrents.entries_reload_pending = true;
         }
         self.list_epoch += 1;
         self.list_scope = match (self.list_scope.take(), scope) {
@@ -2603,7 +2642,7 @@ impl Workspace {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
-        if self.stopping || self.profile.is_none() {
+        if self.stopping || self.profile.is_none() || self.core.generation() != self.generation {
             return;
         }
         if self.close_ready {
@@ -2646,7 +2685,11 @@ impl Workspace {
                 let _ = gate.await;
             }
             let _ = this.update_in(cx, |this, window, cx| {
-                if this.stopping || generation != this.generation || request != this.list_request {
+                if this.stopping
+                    || generation != this.generation
+                    || this.core.generation() != generation
+                    || request != this.list_request
+                {
                     return;
                 }
                 if epoch != this.list_epoch {
@@ -2975,6 +3018,9 @@ impl Workspace {
                         this.apply_list_change(change);
                         this.discovery_list_changed();
                         this.reconcile_open_entries(Some(&[id]), cx);
+                        if conflict && this.route == Route::Torrents {
+                            this.load_torrent_entries(window, cx);
+                        }
                     }
                     if !conflict {
                         // An unchanged baseline may belong to an earlier read of this entry.
@@ -3095,7 +3141,7 @@ impl Workspace {
     }
 
     fn load_detail(&mut self, id: i64, window: &Window, cx: &mut Context<Self>) {
-        if self.stopping || self.writes_fenced() {
+        if self.stopping || self.writes_fenced() || self.core.generation() != self.generation {
             return;
         }
         self.cancel_reads("detail-entry");
@@ -3125,9 +3171,7 @@ impl Workspace {
         cx.spawn_in(window, async move |this, cx| {
             let mut result = joined(detail_job.await);
             let _ = this.update_in(cx, |this, window, cx| {
-                if this.stopping
-                    || generation != this.generation
-                    || this.profile.as_ref().map(|user| user.id) != account
+                if !this.read_scope_current(generation, account)
                     || this.route != Route::Anime(id)
                     || !this.detail.current(id, request)
                 {
@@ -3166,9 +3210,7 @@ impl Workspace {
         cx.spawn_in(window, async move |this, cx| {
             let result = joined(recs_job.await);
             let _ = this.update_in(cx, |this, window, cx| {
-                if this.stopping
-                    || generation != this.generation
-                    || this.profile.as_ref().map(|user| user.id) != account
+                if !this.read_scope_current(generation, account)
                     || this.route != Route::Anime(id)
                     || !this.detail.current(id, request)
                 {
@@ -3316,6 +3358,7 @@ impl Workspace {
                     Ok(None) => return,
                     Err(error) => {
                         this.pending_error = error.to_string();
+                        this.pending_error_media = None;
                         cx.notify();
                         return;
                     }
@@ -3340,9 +3383,20 @@ impl Workspace {
                 match result {
                     Ok(items) => {
                         this.pending = items;
-                        this.pending_error.clear();
+                        if this.pending_error_media.is_none_or(|id| {
+                            !this
+                                .pending
+                                .iter()
+                                .any(|item| item.media_id == id && item.conflict)
+                        }) {
+                            this.pending_error.clear();
+                            this.pending_error_media = None;
+                        }
                     }
-                    Err(error) => this.pending_error = error,
+                    Err(error) => {
+                        this.pending_error = error;
+                        this.pending_error_media = None;
+                    }
                 }
                 cx.notify();
             });
@@ -3359,6 +3413,8 @@ impl Workspace {
             return;
         }
         self.pending_busy = true;
+        self.pending_error.clear();
+        self.pending_error_media = None;
         self.active_writes += 1;
         cx.notify();
         let generation = self.generation;
@@ -3386,8 +3442,12 @@ impl Workspace {
                     Ok(items) => {
                         this.pending = items;
                         this.pending_error.clear();
+                        this.pending_error_media = None;
                     }
-                    Err(error) => this.pending_error = error,
+                    Err(error) => {
+                        this.pending_error = error;
+                        this.pending_error_media = None;
+                    }
                 }
                 this.queue_list_refresh(None, window, cx);
                 this.check_barrier(window, cx);
@@ -3399,29 +3459,39 @@ impl Workspace {
 
     fn resolve_pending(
         &mut self,
-        id: i64,
         keep_local: bool,
+        displayed: PendingChange,
         window: &Window,
         cx: &mut Context<Self>,
     ) {
-        if self.pending_actions_disabled()
-            || !self.pending.iter().any(|item| {
-                item.media_id == id && item.conflict && (!keep_local || !item.missing_media)
-            })
+        if self.pending_actions_disabled() {
+            return;
+        }
+        let id = displayed.media_id;
+        let account = displayed.account_id;
+        if self.profile.as_ref().map(|user| user.id) != Some(account)
+            || !self
+                .pending
+                .iter()
+                .any(|item| item.matches_action(&displayed, keep_local))
         {
+            self.refresh_pending(window, cx);
             return;
         }
         self.pending_busy = true;
+        self.pending_error.clear();
+        self.pending_error_media = None;
         self.active_writes += 1;
         cx.notify();
         let generation = self.generation;
-        let account = self.profile.as_ref().map(|user| user.id);
         let core = self.core.clone();
         cx.spawn_in(window, async move |this, cx| {
             let worker = core.clone();
             let result = joined(
-                core.spawn(async move { worker.resolve_pending_change(id, keep_local).await })
-                    .await,
+                core.spawn(
+                    async move { worker.resolve_pending_change(keep_local, &displayed).await },
+                )
+                .await,
             );
             let _ = this.update_in(cx, |this, window, cx| {
                 this.active_writes = this.active_writes.saturating_sub(1);
@@ -3429,14 +3499,21 @@ impl Workspace {
                     return;
                 }
                 if generation != this.generation
-                    || account != this.profile.as_ref().map(|user| user.id)
+                    || Some(account) != this.profile.as_ref().map(|user| user.id)
                 {
                     this.check_barrier(window, cx);
                     return;
                 }
                 this.pending_busy = false;
-                if let Err(error) = result {
-                    this.pending_error = error;
+                match result {
+                    Ok(()) => {
+                        this.pending_error.clear();
+                        this.pending_error_media = None;
+                    }
+                    Err(error) => {
+                        this.pending_error = error;
+                        this.pending_error_media = Some(id);
+                    }
                 }
                 this.refresh_pending(window, cx);
                 this.queue_list_refresh(Some(vec![id]), window, cx);
@@ -3632,6 +3709,12 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.profile.is_some()
+            && replay_list
+            && (self.torrents.entries_loaded || self.torrents.entries_loading)
+        {
+            self.torrents.entries_reload_pending = true;
+        }
         let entered = self.route_entry_deferred;
         if entered {
             self.enter_active_route(window, cx);
@@ -3642,8 +3725,11 @@ impl Workspace {
         if !entered {
             match self.route {
                 Route::Torrents => {
-                    if replay_list || self.torrents.entries_reload_pending {
-                        self.torrents.entries_reload_pending = false;
+                    if replay_list
+                        || self.torrents.entries_reload_pending
+                        || (self.torrents.entries_loaded
+                            && self.torrents.list_revision != self.list.revision())
+                    {
                         self.load_torrent_entries(window, cx);
                     }
                     self.ensure_torrent_feed_loaded(window, cx);
@@ -3665,9 +3751,6 @@ impl Workspace {
                 }
                 _ => {}
             }
-        } else if replay_list && self.route == Route::Torrents && !self.torrents.entries_loading {
-            self.torrents.entries_reload_pending = false;
-            self.load_torrent_entries(window, cx);
         }
         if self.library_screen.refresh_after_scan
             || (self.route == Route::Library
@@ -4299,57 +4382,160 @@ impl Render for Workspace {
 mod menu_focus_tests {
     use super::*;
     use gpui::{Focusable, Modifiers, MouseButton, TestAppContext, VisualTestContext};
-    use kurisu_core::Platform;
     use kurisu_core::models::ListEntry;
-    use std::path::{Path, PathBuf};
-    use std::time::{SystemTime, UNIX_EPOCH};
 
-    struct TestPlatform;
-
-    impl Platform for TestPlatform {
-        fn open_url(&self, _: &str) -> Result<(), String> {
-            Ok(())
-        }
-        fn open_path(&self, _: &Path) -> Result<(), String> {
-            Ok(())
-        }
-        fn reveal_path(&self, _: &Path) -> Result<(), String> {
-            Ok(())
-        }
-    }
-
-    struct FixtureDir(PathBuf);
-
-    impl Drop for FixtureDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
-    fn fixture() -> (Core, tokio::runtime::Runtime, FixtureDir) {
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let path = std::env::temp_dir().join(format!(
-            "kurisu-native-menu-focus-{}-{nonce}",
-            std::process::id()
-        ));
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let core = Core::open(
-            path.clone(),
-            runtime.handle().clone(),
-            Arc::new(TestPlatform),
-        )
-        .unwrap();
-        (core, runtime, FixtureDir(path))
-    }
+    use crate::screens::workspace_tests::fixture;
 
     fn draw(cx: &mut VisualTestContext) {
         cx.update(|window, app| window.draw(app).clear(app));
+    }
+
+    #[gpui::test]
+    fn conflict_button_cancels_a_press_after_the_review_changes(cx: &mut TestAppContext) {
+        let (core, _runtime, _dir) = fixture();
+        let (workspace, cx) = cx.add_window_view(|window, cx| Workspace::new(core, window, cx));
+        workspace.update(cx, |workspace, cx| {
+            workspace.profile = Some(User {
+                id: 47,
+                ..Default::default()
+            });
+            workspace.pending_expanded = true;
+            workspace.pending.push(PendingChange {
+                account_id: 47,
+                media_id: 9,
+                revision: "first".into(),
+                title: "Synthetic series".into(),
+                progress: Some(4),
+                status: None,
+                score: None,
+                repeat: None,
+                error: None,
+                conflict: true,
+                missing_media: false,
+            });
+            cx.notify();
+        });
+        for (selector, revision_changed) in [("pending-remote-9", true), ("pending-local-9", false)]
+        {
+            draw(cx);
+            let button = cx.debug_bounds(selector).unwrap().center();
+            cx.simulate_mouse_down(button, MouseButton::Left, Modifiers::default());
+            draw(cx);
+            workspace.update(cx, |workspace, cx| {
+                if revision_changed {
+                    workspace.pending[0].revision = "second".into();
+                } else {
+                    workspace.pending[0].progress = Some(5);
+                }
+                cx.notify();
+            });
+            draw(cx);
+            cx.simulate_mouse_up(button, MouseButton::Left, Modifiers::default());
+            assert!(!workspace.read_with(cx, |workspace, _| workspace.pending_busy));
+        }
+        let button = cx.debug_bounds("pending-local-9").unwrap().center();
+        cx.simulate_click(button, Modifiers::default());
+        assert!(workspace.read_with(cx, |workspace, _| workspace.pending_busy));
+    }
+
+    #[cfg(feature = "fixture-runtime")]
+    #[gpui::test]
+    fn resolve_pending_keeps_its_review_error_across_pending_refresh(cx: &mut TestAppContext) {
+        if crate::screens::workspace_tests::prompt_restore_tests::fixture_server("route").is_none()
+        {
+            return;
+        }
+        let (dir, runtime, db) = crate::screens::workspace_tests::database_fixture();
+        let user = User {
+            id: 7,
+            name: "Saved".into(),
+            score_format: Some("POINT_5".into()),
+            ..Default::default()
+        };
+        db.replace_account("synthetic-token", &user).unwrap();
+        db.0.lock()
+            .execute(
+                "INSERT INTO pending_change (account_id,media_id,payload) VALUES (7,9,?1)",
+                [serde_json::json!({
+                    "media_id": 9,
+                    "base": null,
+                    "patch": {"status": "CURRENT", "progress": 5},
+                    "error": "Conflict",
+                    "conflict": true,
+                    "revision": "current-revision",
+                })
+                .to_string()],
+            )
+            .unwrap();
+        let core = dir.open_core(&runtime);
+        let user = runtime.block_on(core.current_user()).unwrap().unwrap();
+        let (workspace, cx) = cx.add_window_view(|window, cx| {
+            Workspace::new_with_session_restore(core, window, cx, false)
+        });
+        workspace.update_in(cx, |w, window, cx| {
+            w.profile = Some(user);
+            w.pending_expanded = true;
+            w.pending = vec![PendingChange {
+                account_id: 7,
+                media_id: 9,
+                revision: "stale-revision".into(),
+                title: "Synthetic series".into(),
+                progress: Some(4),
+                status: Some("CURRENT".into()),
+                score: None,
+                repeat: None,
+                error: Some("Conflict".into()),
+                conflict: true,
+                missing_media: false,
+            }];
+            w.resolve_pending(true, w.pending[0].clone(), window, cx);
+        });
+        crate::screens::workspace_tests::settle(cx, &runtime);
+        workspace.read_with(cx, |w, _| {
+            assert!(!w.pending_busy);
+            assert_eq!(w.pending.len(), 1);
+            assert_eq!(w.pending[0].revision, "current-revision");
+            assert_eq!(w.pending[0].progress, Some(5));
+            assert!(
+                w.pending_error.contains("Review it before choosing"),
+                "{}",
+                w.pending_error
+            );
+        });
+        db.0.lock()
+            .execute(
+                "UPDATE pending_change SET payload = ?1 WHERE account_id = 7 AND media_id = 9",
+                [serde_json::json!({
+                    "media_id": 9,
+                    "base": null,
+                    "patch": {"status": "CURRENT", "progress": 6},
+                    "error": null,
+                    "conflict": false,
+                    "revision": "cleared-revision",
+                })
+                .to_string()],
+            )
+            .unwrap();
+        workspace.update_in(cx, |w, window, cx| w.refresh_pending(window, cx));
+        crate::screens::workspace_tests::settle(cx, &runtime);
+        workspace.read_with(cx, |w, _| {
+            assert_eq!(w.pending.len(), 1);
+            assert!(!w.pending[0].conflict);
+            assert!(w.pending_error.is_empty());
+        });
+        workspace.update_in(cx, |w, _, _| {
+            w.pending_error = "Review error".into();
+            w.pending_error_media = Some(9);
+        });
+        db.0.lock()
+            .execute("DELETE FROM pending_change WHERE account_id = 7", [])
+            .unwrap();
+        workspace.update_in(cx, |w, window, cx| w.refresh_pending(window, cx));
+        crate::screens::workspace_tests::settle(cx, &runtime);
+        workspace.read_with(cx, |w, _| {
+            assert!(w.pending.is_empty());
+            assert!(w.pending_error.is_empty());
+        });
     }
 
     #[gpui::test]
@@ -4602,6 +4788,8 @@ mod menu_focus_tests {
                 ..Default::default()
             });
             w.pending = vec![PendingChange {
+                account_id: 7,
+                revision: String::new(),
                 media_id: 42,
                 title: "Steins;Gate".into(),
                 status: Some("CURRENT".into()),
@@ -4637,6 +4825,8 @@ mod menu_focus_tests {
                 ..Default::default()
             });
             w.pending = vec![PendingChange {
+                account_id: 7,
+                revision: String::new(),
                 media_id: 42,
                 title: "Steins;Gate".into(),
                 status: Some("CURRENT".into()),
@@ -4648,7 +4838,7 @@ mod menu_focus_tests {
                 error: Some("Conflict".into()),
             }];
             let generation = w.generation;
-            w.resolve_pending(42, false, window, cx);
+            w.resolve_pending(false, w.pending[0].clone(), window, cx);
             assert!(w.pending_busy);
             w.set_profile_at(None, generation, window, cx);
             assert_eq!(w.generation, generation);
@@ -4757,5 +4947,232 @@ mod menu_focus_tests {
             assert!(w.update_failed.is_empty());
         });
         assert!(core.pending_update_failed().is_none());
+    }
+
+    #[gpui::test]
+    fn stale_core_generation_ignores_held_list_read_and_preserves_drafts(tc: &mut TestAppContext) {
+        let (core, runtime, _dir) = workspace_tests::fixture();
+        let (workspace, cx) = tc.add_window_view(|window, cx| {
+            Workspace::new_with_session_restore(core.clone(), window, cx, false)
+        });
+        let entry = ListEntry {
+            id: Some(11),
+            media_id: 9,
+            status: "CURRENT".into(),
+            progress: 2,
+            media: Some(kurisu_core::models::Media {
+                id: 9,
+                title_english: Some("Draft Show".into()),
+                episodes: Some(12),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let stepped = ListEntry {
+            id: Some(12),
+            media_id: 10,
+            status: "CURRENT".into(),
+            progress: 2,
+            media: Some(kurisu_core::models::Media {
+                id: 10,
+                title_english: Some("Progress Show".into()),
+                episodes: Some(12),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let (release, gate) = tokio::sync::oneshot::channel();
+        let read_job = workspace.update_in(cx, |w, window, cx| {
+            w.profile = Some(User {
+                id: 7,
+                name: "Alice".into(),
+                ..Default::default()
+            });
+            w.list.replace(vec![entry.clone(), stepped.clone()], 0);
+            assert!(
+                w.progress
+                    .entry(w.generation, &stepped)
+                    .step(1, Instant::now())
+            );
+            w.open_editor(9, window, cx);
+            w.cancel_reads("editor-recs");
+            w.editor.as_mut().unwrap().status = "PAUSED".into();
+            assert!(w.editor.as_ref().unwrap().is_dirty(true));
+            w.list_response_gate = Some(gate);
+            w.load_list_with_visibility(true, window, cx);
+            w.read_aborts["list"][0].clone()
+        });
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !read_job.is_finished() {
+            assert!(Instant::now() < deadline, "list read did not finish");
+            runtime.block_on(async { tokio::time::sleep(Duration::from_millis(1)).await });
+        }
+        assert_ne!(core.begin_login_intent(), 0);
+        release.send(()).unwrap();
+        workspace_tests::settle(cx, &runtime);
+
+        workspace.update_in(cx, |w, window, cx| {
+            assert!(w.list.entry(9).is_some(), "stale empty read wiped list");
+            assert_eq!(w.progress.edit(0, 10).map(|edit| edit.pending), Some(3));
+            let editor = w.editor.as_ref().expect("open editor preserved");
+            assert_eq!(editor.status, "PAUSED");
+            assert!(editor.is_dirty(true));
+
+            // Superseded Core generation also refuses new list reads.
+            let before = w.list_request;
+            w.load_list_with_visibility(true, window, cx);
+            w.refresh_scoped(vec![9], 7, window, cx);
+            assert_eq!(w.list_request, before);
+        });
+    }
+
+    #[cfg(feature = "fixture-runtime")]
+    #[gpui::test]
+    fn stale_core_generation_suppresses_search_and_editor_details_auth_replaced_errors(
+        tc: &mut TestAppContext,
+    ) {
+        use std::io::Write;
+        use workspace_tests::prompt_restore_tests::signed_in_fixture;
+
+        const CHILD: &str = "KURISU_STALE_READS_GATE";
+        let Some(gate) = fixture_server::child_gate(CHILD) else {
+            let mut held: Vec<(String, fixture_server::Request)> = Vec::new();
+            fixture_server::serve(
+                std::thread::current().name().unwrap(),
+                CHILD,
+                "KURISU_FIXTURE_GRAPHQL",
+                |mut request, child| {
+                    if request.target == "/release" {
+                        for (_, mut held_req) in held.drain(..) {
+                            let _ = held_req.reply_json(200, serde_json::json!({"data":{}}));
+                        }
+                        let _ = write!(
+                            request.stream,
+                            "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        );
+                        return;
+                    }
+                    let body = request.json();
+                    let query = body["query"].as_str().unwrap_or("");
+                    if body["variables"].get("search").is_some() {
+                        held.push(("search".into(), request));
+                    } else if query.contains("Viewer") || query.contains("mediaListEntry") {
+                        held.push(("details".into(), request));
+                    } else {
+                        let _ = request.reply_json(200, serde_json::json!({"data":{}}));
+                        return;
+                    }
+                    if held.iter().any(|(kind, _)| kind == "search")
+                        && held.iter().any(|(kind, _)| kind == "details")
+                    {
+                        std::fs::write(&child.gate, []).unwrap();
+                    }
+                },
+            );
+            return;
+        };
+
+        let entry = ListEntry {
+            id: Some(22),
+            media_id: 9,
+            status: "CURRENT".into(),
+            progress: 2,
+            media: Some(kurisu_core::models::Media {
+                id: 9,
+                title_english: Some("Detail Show".into()),
+                episodes: Some(12),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let (core, runtime, user) = signed_in_fixture(Some(&entry));
+        let (workspace, cx) = tc.add_window_view(|window, cx| {
+            Workspace::new_with_session_restore(core.clone(), window, cx, false)
+        });
+        let (search_job, details_job) = workspace.update_in(cx, |w, window, cx| {
+            w.profile = Some(user);
+            w.list.replace(vec![entry], 0);
+            w.route = Route::Search;
+            w.search.resume = Some(("Original".into(), false));
+            w.enter_search(window, cx);
+            assert_eq!(w.search.resume, Some(("Original".into(), false)));
+            w.open_editor(9, window, cx);
+            w.cancel_reads("editor-recs");
+            w.editor_details_open = true;
+            w.resume_editor_details(window, cx);
+            (
+                w.read_aborts["search"][0].clone(),
+                w.read_aborts["editor-details"][0].clone(),
+            )
+        });
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !gate.is_file() {
+            assert!(
+                Instant::now() < deadline,
+                "graphql reads did not reach gate"
+            );
+            cx.run_until_parked();
+            runtime.block_on(async { tokio::time::sleep(Duration::from_millis(1)).await });
+        }
+        assert_ne!(core.begin_login_intent(), 0);
+        let origin = std::env::var("KURISU_FIXTURE_GRAPHQL").unwrap();
+        let address = origin
+            .strip_prefix("http://")
+            .unwrap()
+            .split('/')
+            .next()
+            .unwrap();
+        let mut trigger = std::net::TcpStream::connect(address).unwrap();
+        trigger
+            .write_all(b"GET /release HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let mut response = Vec::new();
+        let _ = std::io::Read::read_to_end(&mut trigger, &mut response);
+        while !search_job.is_finished() || !details_job.is_finished() {
+            assert!(Instant::now() < deadline, "held reads did not finish");
+            runtime.block_on(async { tokio::time::sleep(Duration::from_millis(1)).await });
+        }
+        workspace_tests::settle(cx, &runtime);
+
+        workspace.update_in(cx, |w, window, cx| {
+            assert!(
+                w.search.error.is_empty(),
+                "stale search error leaked: {}",
+                w.search.error
+            );
+            assert_eq!(
+                w.search.resume,
+                Some(("Original".into(), false)),
+                "stale search cleared resume"
+            );
+            let editor = w.editor.as_ref().unwrap();
+            assert!(
+                editor.details_error.is_empty(),
+                "stale editor details error leaked: {}",
+                editor.details_error
+            );
+
+            // Superseded Core generation refuses new auth-scoped read starts.
+            w.search.searching = false;
+            w.editor_details_loading = false;
+            w.read_aborts.clear();
+            w.enter_search(window, cx);
+            w.enter_seasons(window, cx);
+            w.enter_calendar(window, cx);
+            w.enter_stats(window, cx);
+            w.enter_notifications(window, cx);
+            w.ensure_library_fresh(window, cx);
+            w.resume_editor_details(window, cx);
+            w.load_detail(9, window, cx);
+            assert!(!w.read_aborts.contains_key("search"));
+            assert!(!w.read_aborts.contains_key("seasons"));
+            assert!(!w.read_aborts.contains_key("calendar"));
+            assert!(!w.read_aborts.contains_key("stats"));
+            assert!(!w.read_aborts.contains_key("notifications-page"));
+            assert!(!w.read_aborts.contains_key("library-data"));
+            assert!(!w.read_aborts.contains_key("editor-details"));
+            assert!(!w.read_aborts.contains_key("detail"));
+            assert!(!w.editor_details_loading);
+        });
     }
 }

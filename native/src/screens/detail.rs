@@ -4,7 +4,7 @@ use gpui::{
     linear_color_stop, linear_gradient, prelude::*, px, rgb, rgba, svg,
 };
 use kurisu_core::Platform;
-use kurisu_core::models::Media;
+use kurisu_core::models::{LibraryFile, ListEntry, Media};
 use std::sync::Arc;
 
 use super::Workspace;
@@ -17,6 +17,22 @@ use crate::theme::{ACCENT, BASE, DIM, EDGE, ERROR, PANEL, PANEL_2, serif_font};
 pub(super) const DETAIL_PERSON_LIMIT: usize = 40;
 
 impl Workspace {
+    fn detail_progress(&self, entry: &ListEntry) -> i64 {
+        self.progress
+            .edit(self.generation, entry.media_id)
+            .map_or(entry.progress, |edit| edit.pending)
+    }
+
+    fn detail_next_file(&self, id: i64) -> Option<&LibraryFile> {
+        let entry = self
+            .detail
+            .entry
+            .as_ref()
+            .filter(|entry| entry.media_id == id)?;
+        self.library_files
+            .episode(id, self.detail_progress(entry).checked_add(1)?)
+    }
+
     fn open_detail_external_with(
         &mut self,
         open: impl std::future::Future<Output = Result<(), String>> + Send + 'static,
@@ -32,6 +48,7 @@ impl Workspace {
                 if !this.stopping
                     && !this.close_ready
                     && this.generation == generation
+                    && this.core.generation() == generation
                     && this.profile.as_ref().map(|user| user.id) == account
                     && let Err(error) = result
                 {
@@ -52,6 +69,7 @@ impl Workspace {
     ) -> bool {
         !self.stopping
             && generation == self.generation
+            && self.core.generation() == generation
             && self.route == Route::Anime(id)
             && self.detail.current(id, request)
             && self.detail.entry_revision == entry_revision
@@ -311,7 +329,7 @@ impl Workspace {
             .gap(px(8.));
         let pending_edit = self.progress.edit(self.generation, id);
         if let Some(entry) = entry {
-            let progress = pending_edit.map_or(entry.progress, |edit| edit.pending);
+            let progress = self.detail_progress(&entry);
             let review = pending_edit.is_some_and(|edit| edit.requires_review);
             let stepper_locked = edits_fenced || self.progress.busy(self.generation, id) || review;
             let edit_locked = edits_fenced || self.progress.deleting(self.generation, id) || review;
@@ -360,18 +378,28 @@ impl Workspace {
                 list_card =
                     list_card.child(div().text_size(px(14.)).text_color(rgb(DIM)).child(score));
             }
-            if let Some(episode) = entry.progress.checked_add(1)
-                && let Some(file) = self.library_files.episode(id, episode)
+            if let Some(file) = self.detail_next_file(id)
+                && let Some(episode) = file.episode
             {
                 let path = file.path.clone();
+                let generation = self.generation;
                 list_card = list_card.child(
                     button(
-                        "play-next-local",
+                        format!("play-next-local-{generation}-{id}-{episode}-{path}"),
                         format!("Play Ep {episode}"),
                         edits_fenced,
                     )
+                    .debug_selector(|| "play-next-local".into())
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        if this.edits_fenced() || this.modal_open() {
+                        if this.edits_fenced()
+                            || this.modal_open()
+                            || this.generation != generation
+                            || this.core.generation() != generation
+                            || this.route != Route::Anime(id)
+                            || !this.detail_next_file(id).is_some_and(|file| {
+                                file.path == path && file.episode == Some(episode)
+                            })
+                        {
                             return;
                         }
                         let path = std::path::PathBuf::from(&path);
@@ -474,6 +502,7 @@ impl Workspace {
                         .role(gpui::Role::Button)
                         .aria_label(format!("Open {}", relation.media.display_title()))
                         .focusable()
+                        .focus_visible(|style| style.border_1().border_color(rgb(ACCENT)))
                         .tab_stop(true)
                         .w(px(112.))
                         .flex_shrink_0()
@@ -666,6 +695,7 @@ impl Workspace {
                             .role(gpui::Role::Button)
                             .aria_label(format!("Open {}", recommendation.display_title()))
                             .focusable()
+                            .focus_visible(|style| style.border_1().border_color(rgb(ACCENT)))
                             .tab_stop(true)
                             .cursor_pointer()
                             .capture_key_down(cx.listener(
@@ -788,6 +818,7 @@ impl Workspace {
     ) {
         if self.stopping
             || self.writes_fenced()
+            || self.core.generation() != self.generation
             || self.route != Route::Anime(id)
             || self.detail.media_id != Some(id)
             || self.detail.entry_error.is_empty()
@@ -828,6 +859,7 @@ impl Workspace {
     ) {
         if self.stopping
             || self.writes_fenced()
+            || self.core.generation() != self.generation
             || self.detail.recommendations_loading
             || self.route != Route::Anime(id)
             || self.detail.media_id != Some(id)
@@ -846,9 +878,7 @@ impl Workspace {
         cx.spawn_in(window, async move |this, cx| {
             let result = super::joined(job.await);
             let _ = this.update_in(cx, |this, window, cx| {
-                if this.stopping
-                    || generation != this.generation
-                    || this.profile.as_ref().map(|user| user.id) != account
+                if !this.read_scope_current(generation, account)
                     || this.route != Route::Anime(id)
                     || !this.detail.current(id, request)
                 {
@@ -1038,54 +1068,8 @@ mod tests {
         px, size,
     };
     use kurisu_core::models::{ListEntry, Media, MediaDetail, User};
-    use kurisu_core::{Core, Platform};
-    use std::path::{Path, PathBuf};
-    use std::sync::Arc;
-    use std::time::{SystemTime, UNIX_EPOCH};
 
-    struct TestPlatform;
-
-    impl Platform for TestPlatform {
-        fn open_url(&self, _: &str) -> Result<(), String> {
-            Ok(())
-        }
-        fn open_path(&self, _: &Path) -> Result<(), String> {
-            Ok(())
-        }
-        fn reveal_path(&self, _: &Path) -> Result<(), String> {
-            Ok(())
-        }
-    }
-
-    struct FixtureDir(PathBuf);
-
-    impl Drop for FixtureDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
-    fn fixture() -> (Core, tokio::runtime::Runtime, FixtureDir) {
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let path = std::env::temp_dir().join(format!(
-            "kurisu-native-detail-heading-{}-{nonce}",
-            std::process::id()
-        ));
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let core = Core::open(
-            path.clone(),
-            runtime.handle().clone(),
-            Arc::new(TestPlatform),
-        )
-        .unwrap();
-        (core, runtime, FixtureDir(path))
-    }
+    use crate::screens::workspace_tests::fixture;
 
     fn accessible_control(cx: &mut VisualTestContext, label: &str) -> NodeId {
         cx.simulate_accessibility_activation();
@@ -1964,7 +1948,7 @@ mod tests {
                 }),
             );
             w.library_files.replace(
-                [i64::MIN, i64::MAX]
+                [i64::MIN, 2, 3, i64::MAX]
                     .into_iter()
                     .map(|episode| kurisu_core::models::LibraryFile {
                         path: format!("/fixture/episode-{episode}.mkv"),
@@ -1977,14 +1961,42 @@ mod tests {
             cx.notify();
         });
         cx.simulate_accessibility_activation();
+        workspace.update_in(cx, |w, _, cx| {
+            let entry = ListEntry {
+                media_id: 9,
+                status: "CURRENT".into(),
+                progress: 1,
+                ..Default::default()
+            };
+            w.detail.reconcile_entry(Some(entry.clone()));
+            assert_eq!(w.detail_next_file(9).unwrap().episode, Some(2));
+            w.progress.entry(w.generation, &entry).pending = 2;
+            assert_eq!(w.detail_next_file(9).unwrap().episode, Some(3));
+            cx.notify();
+        });
+        cx.update(|window, app| window.draw(app).clear(app));
+        let tree = cx.take_accessibility_tree_update().unwrap();
+        assert!(
+            tree.nodes
+                .iter()
+                .any(|(_, node)| node.label() == Some("Play Ep 3"))
+        );
+        assert!(
+            !tree
+                .nodes
+                .iter()
+                .any(|(_, node)| node.label() == Some("Play Ep 2"))
+        );
         for (progress, play_next) in [(i64::MAX, false), (i64::MAX - 1, true)] {
             workspace.update_in(cx, |w, _, cx| {
-                w.detail.reconcile_entry(Some(ListEntry {
+                let entry = ListEntry {
                     media_id: 9,
                     status: "CURRENT".into(),
                     progress,
                     ..Default::default()
-                }));
+                };
+                w.progress = Default::default();
+                w.detail.reconcile_entry(Some(entry));
                 cx.notify();
             });
             cx.update(|window, app| window.draw(app).clear(app));
@@ -2178,7 +2190,6 @@ mod tests {
     fn disabled_detail_retry_progress_blocks_retry_while_entry_is_busy(
         cx: &mut gpui::TestAppContext,
     ) {
-        use super::super::workspace_tests::fixture;
         use kurisu_core::models::{ListEntry, Media, MediaDetail, User};
         use std::time::Instant;
 
@@ -2280,10 +2291,10 @@ mod tests {
     }
 
     #[gpui::test]
-    fn detail_external_launch_failure_is_ignored_after_expiry_or_close(
+    fn detail_external_launch_failure_is_ignored_after_session_change_or_close(
         cx: &mut gpui::TestAppContext,
     ) {
-        use super::super::workspace_tests::{fixture, settle};
+        use super::super::workspace_tests::settle;
         use kurisu_core::models::User;
 
         let (core, runtime, _dir) = fixture();
@@ -2322,6 +2333,17 @@ mod tests {
         let (tx, rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
         view.update_in(cx, |w, window, cx| {
             w.close_ready = false;
+            w.open_detail_external_with(async move { rx.await.unwrap() }, window, cx);
+            w.core.begin_login_intent();
+            assert_ne!(w.generation, w.core.generation());
+        });
+        tx.send(Err("stale launch failure".into())).unwrap();
+        settle(cx, &runtime);
+        view.read_with(cx, |w, _| assert!(w.global_error.is_empty()));
+
+        let (tx, rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
+        view.update_in(cx, |w, window, cx| {
+            w.generation = w.core.generation();
             w.open_detail_external_with(async move { rx.await.unwrap() }, window, cx);
         });
         tx.send(Err("open failed".into())).unwrap();

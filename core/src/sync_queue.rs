@@ -17,7 +17,20 @@ pub(crate) struct Patch {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub automatic_completion: Option<AutomaticCompletion>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub explicit_completion: Option<ExplicitCompletion>,
+    // A score or retry error can supersede the message that flagged an older completion.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) legacy_completion_review: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub completion_baseline: Option<CompletionBaseline>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) review_status: Option<ReviewStatus>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ReviewStatus {
+    total: Option<i64>,
+    status: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -28,6 +41,59 @@ pub(crate) struct CompletionBaseline {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     progress: Option<i64>,
     repeat: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct ExplicitCompletion {
+    progress: Option<i64>,
+    repeat: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    prior_repeat: Option<i64>,
+    // Older completions can contain an inferred rewatch count alongside a newly entered episode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    legacy_repeat: Option<i64>,
+    rewatch: Option<(i64, i64)>,
+}
+
+impl ExplicitCompletion {
+    pub(crate) fn new(
+        progress: Option<i64>,
+        repeat: Option<i64>,
+        before: Option<&ListEntry>,
+    ) -> Self {
+        Self {
+            progress: progress.map(|progress| progress.max(0)),
+            repeat,
+            prior_repeat: None,
+            legacy_repeat: None,
+            rewatch: before
+                .filter(|entry| entry.status == "REPEATING")
+                .map(|entry| (entry.progress, entry.repeat)),
+        }
+    }
+
+    pub(crate) fn values(&self, total: Option<i64>) -> (Option<i64>, Option<i64>) {
+        let repeat = if total
+            .zip(self.rewatch)
+            .is_some_and(|(total, (progress, _))| progress < total)
+        {
+            self.projected_repeat()
+        } else {
+            self.repeat
+                .or(self.prior_repeat)
+                .or(self.legacy_repeat.filter(|_| total.is_some()))
+        };
+        (total.or(self.progress), repeat)
+    }
+
+    fn projected_repeat(&self) -> Option<i64> {
+        self.repeat
+            .or_else(|| {
+                self.rewatch
+                    .map(|(_, repeat)| repeat.saturating_add(1).min(1000))
+            })
+            .or(self.prior_repeat)
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -142,6 +208,8 @@ const PROGRESS_EXCEEDS_TOTAL: &str =
     "The saved progress exceeds AniList's episode total. Edit the progress before syncing.";
 const ENTRY_REPLACED: &str =
     "AniList replaced this entry while a change was waiting. Choose which version to keep.";
+const LEGACY_COMPLETION_UNKNOWN: &str =
+    "AniList has no episode total. Review this older completion before syncing. The saved episode and rewatch values may have been filled in automatically.";
 
 impl Pending {
     pub(crate) fn needs_cleanup_only(&self) -> bool {
@@ -274,6 +342,7 @@ impl Pending {
 
     fn merge_entry_patch(&mut self, patch: &Patch, episode: Option<i64>, total: Option<i64>) {
         self.apply_playback_total(total);
+        let explicit_completion = self.merge_explicit_completion(patch, episode, total);
         self.merge_automatic_completion(patch, episode, total);
         if let Some(episode) = episode {
             let playback = self.patch.playback.get_or_insert_with(|| {
@@ -336,7 +405,138 @@ impl Pending {
             self.playback = false;
         }
         self.patch.merge(patch);
+        self.patch.review_status = None;
+        self.patch.explicit_completion = explicit_completion;
+        if let Some(completion) = &self.patch.explicit_completion {
+            (self.patch.progress, self.patch.repeat) = completion.values(total);
+        }
         self.apply_playback_total(total);
+    }
+
+    fn merge_explicit_completion(
+        &mut self,
+        patch: &Patch,
+        episode: Option<i64>,
+        total: Option<i64>,
+    ) -> Option<ExplicitCompletion> {
+        if let Some(mut completion) = patch.explicit_completion.clone() {
+            let previous = self.patch.explicit_completion.as_ref();
+            let previous_progress = previous.map_or(self.patch.progress, |intent| intent.progress);
+            let previous_repeat = if let Some(previous) = previous {
+                previous.prior_repeat
+            } else if let Some(automatic) = &self.patch.automatic_completion {
+                automatic.repeat
+            } else if let Some(playback) = &self.patch.playback {
+                if playback.manual_repeat {
+                    self.patch.repeat
+                } else {
+                    playback.prior_repeat
+                }
+            } else if self.playback || self.allows_completion_adjustment() {
+                None
+            } else {
+                self.patch.repeat
+            };
+            completion.progress = completion.progress.or(previous_progress
+                .filter(|_| previous.is_some() || !self.allows_completion_adjustment()));
+            completion.repeat = completion
+                .repeat
+                .or_else(|| previous.and_then(|p| p.repeat));
+            completion.prior_repeat = previous_repeat;
+            completion.rewatch = completion
+                .rewatch
+                .or_else(|| previous.and_then(|p| p.rewatch))
+                .or_else(|| self.inferred_rewatch(total));
+            return Some(completion);
+        }
+        if let Some(mut previous) = self.patch.explicit_completion.take() {
+            if episode.is_none() && patch.status.is_none() {
+                previous.progress = patch
+                    .progress
+                    .map(|progress| progress.max(0))
+                    .or(previous.progress);
+                previous.repeat = patch.repeat.or(previous.repeat);
+                if patch.repeat.is_some()
+                    || patch.progress.is_some()
+                        && (total.is_none() || self.patch.legacy_completion_review)
+                {
+                    previous.legacy_repeat = None;
+                }
+                return Some(previous);
+            }
+            self.patch.progress = previous.progress;
+            self.patch.repeat = previous.repeat.or(previous.prior_repeat);
+            return None;
+        }
+        if self.allows_completion_adjustment()
+            && (episode.is_some()
+                || patch.status.is_some()
+                || patch.progress.is_some()
+                || patch.repeat.is_some())
+        {
+            let known = total.is_some() && !self.patch.legacy_completion_review;
+            if episode.is_none() && patch.status.is_none() {
+                let mut edited = ExplicitCompletion::new(patch.progress, patch.repeat, None);
+                if known && patch.repeat.is_none() {
+                    edited.legacy_repeat = self.patch.repeat;
+                }
+                return Some(edited);
+            }
+            if !known || self.patch.progress.is_some() && self.patch.progress != total {
+                // Superseding an obsolete finale must not turn its old values into literal edits.
+                self.patch.progress = None;
+                self.patch.repeat = None;
+            }
+        }
+        None
+    }
+
+    fn inferred_rewatch(&self, total: Option<i64>) -> Option<(i64, i64)> {
+        if self.patch.status.as_deref() != Some("COMPLETED") {
+            return None;
+        }
+        let (progress, repeat) = if let Some(automatic) = &self.patch.automatic_completion {
+            if total != self.patch.progress {
+                return None;
+            }
+            let baseline = self.patch.completion_baseline.as_ref();
+            let base = self.base.as_ref();
+            let status = automatic
+                .status
+                .as_deref()
+                .or_else(|| baseline.map(|entry| entry.status.as_str()))
+                .or_else(|| base.map(|entry| entry.status.as_str()));
+            if status != Some("REPEATING") {
+                return None;
+            }
+            (
+                baseline
+                    .and_then(|entry| entry.progress)
+                    .or_else(|| base.map(|entry| entry.progress))?,
+                automatic
+                    .repeat
+                    .or_else(|| baseline.map(|entry| entry.repeat))
+                    .or_else(|| base.map(|entry| entry.repeat))?,
+            )
+        } else {
+            let base = self.playback_baseline()?;
+            if base.status != "REPEATING"
+                || self
+                    .patch
+                    .playback
+                    .as_ref()
+                    .is_some_and(|playback| playback.manual_repeat)
+            {
+                return None;
+            }
+            (base.progress, base.repeat)
+        };
+        (Some(repeat.saturating_add(1).min(1000)) == self.patch.repeat
+            && self
+                .patch
+                .progress
+                .is_some_and(|episode| progress < episode))
+        .then_some((progress, repeat))
     }
 
     fn merge_automatic_completion(
@@ -419,13 +619,62 @@ impl Pending {
             && self.patch.status.as_deref() == Some("COMPLETED")
     }
 
+    fn has_unverified_completion_values(&self) -> bool {
+        self.allows_completion_adjustment()
+            && self.patch.explicit_completion.as_ref().map_or_else(
+                || self.patch.progress.is_some() || self.patch.repeat.is_some(),
+                |intent| intent.legacy_repeat.is_some(),
+            )
+    }
+
+    fn snapshot_progress(&self, snapshot: &CompletionBaseline) -> Option<i64> {
+        snapshot.progress.or_else(|| {
+            self.base
+                .as_ref()
+                .filter(|base| {
+                    base.id == Some(snapshot.id)
+                        && snapshot.updated_at.is_some()
+                        && base.updated_at == snapshot.updated_at
+                })
+                .map(|base| base.progress)
+        })
+    }
+
     fn progress_for_total(&self, total: Option<i64>) -> Option<i64> {
         if self.allows_completion_adjustment() {
-            if let Some(total) = total.filter(|total| *total > 0) {
-                return Some(total);
-            }
+            return self.completion_values(total).0;
         }
         self.patch.progress
+    }
+
+    fn completion_values(&self, total: Option<i64>) -> (Option<i64>, Option<i64>) {
+        if let Some(completion) = &self.patch.explicit_completion {
+            completion.values(total)
+        } else {
+            // Legacy completions did not distinguish entered values from the cached finale.
+            (total, self.patch.repeat.filter(|_| total.is_some()))
+        }
+    }
+
+    fn projected_completion_repeat(&self) -> Option<i64> {
+        self.patch
+            .explicit_completion
+            .as_ref()
+            .map_or(self.patch.repeat, |intent| {
+                intent.projected_repeat().or(intent.legacy_repeat)
+            })
+    }
+
+    fn replay_total(
+        &self,
+        db: &Db,
+        reported: anilist::ReportedEpisodes,
+    ) -> Result<Option<i64>, String> {
+        if let Some(total) = reported {
+            Ok(total)
+        } else {
+            db.episode_total(self.media_id).map_err(|e| e.to_string())
+        }
     }
 
     fn replay_at_total(
@@ -436,6 +685,10 @@ impl Pending {
     ) -> Self {
         let mut replay = self.clone();
         replay.patch.apply_completion_total(total);
+        replay.apply_playback_total(total);
+        if replay.allows_completion_adjustment() {
+            replay.patch.repeat = self.completion_values(total).1;
+        }
         replay.reopen_after_lookup(remote, fresh_total, total);
         replay
     }
@@ -566,12 +819,23 @@ thread_local! {
 fn parse_pending(payload: &str) -> Result<Pending> {
     #[cfg(test)]
     PENDING_DESERIALIZATIONS.set(PENDING_DESERIALIZATIONS.get() + 1);
-    Ok(serde_json::from_str(payload)?)
+    let mut pending: Pending = serde_json::from_str(payload)?;
+    pending.patch.legacy_completion_review |= match pending.error.as_deref() {
+        Some(LEGACY_COMPLETION_UNKNOWN) => true,
+        // Older rows could replace their completion review with a score error.
+        Some(SCORE_BASELINE_ERROR | SCORE_FORMAT_ERROR) => {
+            pending.has_unverified_completion_values()
+        }
+        _ => false,
+    };
+    Ok(pending)
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct PendingChange {
+    pub account_id: i64,
     pub media_id: i64,
+    pub revision: String,
     pub title: String,
     pub progress: Option<i64>,
     pub status: Option<String>,
@@ -580,6 +844,33 @@ pub struct PendingChange {
     pub error: Option<String>,
     pub conflict: bool,
     pub missing_media: bool,
+}
+
+impl PendingChange {
+    pub fn matches_action(&self, displayed: &Self, keep_local: bool) -> bool {
+        self.account_id == displayed.account_id
+            && self.media_id == displayed.media_id
+            && self.revision == displayed.revision
+            && self.conflict
+            && (!keep_local
+                || !self.missing_media
+                    && (self.progress, &self.status, self.score, self.repeat)
+                        == (
+                            displayed.progress,
+                            &displayed.status,
+                            displayed.score,
+                            displayed.repeat,
+                        ))
+    }
+
+    fn check_patch(&self, progress: Option<i64>, patch: &Patch) -> Result<(), String> {
+        if (self.progress, &self.status, self.score, self.repeat)
+            != (progress, &patch.status, patch.score, patch.repeat)
+        {
+            return Err(PENDING_CHANGED.into());
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -641,11 +932,11 @@ impl Db {
                       json_extract(p.payload, '$.playback') = 1
                       OR json_type(p.payload, '$.patch.playback') = 'object'
                       OR json_type(p.payload, '$.patch.automatic_completion') = 'object'
+                      OR json_type(p.payload, '$.patch.explicit_completion') = 'object'
                       OR (
                           COALESCE(json_extract(p.payload, '$.deleting'), 0) = 0
                           AND COALESCE(json_extract(p.payload, '$.missing_media'), 0) = 0
                           AND json_extract(p.payload, '$.patch.status') = 'COMPLETED'
-                          AND json_extract(p.payload, '$.patch.progress') IS NULL
                       )
                   END
              ), changed AS (
@@ -660,7 +951,8 @@ impl Db {
             let written = tx.execute(
                 &format!(
                     "{baselines} UPDATE pending_change AS p
-                     SET payload = json_set(p.payload, '$.patch.completion_baseline', json(b.baseline))
+                     SET payload = json_set(p.payload, '$.patch.completion_baseline', json(b.baseline),
+                                            '$.revision', lower(hex(randomblob(16))))
                      FROM changed b
                      WHERE p.media_id = b.media_id AND p.account_id = b.account_id"
                 ),
@@ -764,9 +1056,14 @@ impl Db {
         Ok(())
     }
 
-    fn write_pending(conn: &rusqlite::Connection, account: i64, pending: &Pending) -> Result<()> {
+    pub(crate) fn write_pending(
+        conn: &rusqlite::Connection,
+        account: i64,
+        pending: &Pending,
+    ) -> Result<()> {
         let written = conn.execute(
-            "INSERT OR REPLACE INTO pending_change (account_id,media_id,payload) VALUES (?,?,?)",
+            "INSERT OR REPLACE INTO pending_change (account_id,media_id,payload)
+             VALUES (?,?,json_set(?, '$.revision', lower(hex(randomblob(16)))))",
             rusqlite::params![account, pending.media_id, serde_json::to_string(pending)?],
         )?;
         anyhow::ensure!(written == 1, "the pending change was not saved");
@@ -1045,13 +1342,15 @@ fn prepare_entry_inner(
     }
     let current = local_current.as_deref().or(remote_current);
     let entering_dynamic_completion = (patch.automatic_completion.is_some()
+        || patch.explicit_completion.is_some()
         || playback_episode.is_some()
         || (patch.status.as_deref() == Some("COMPLETED")
             && patch.progress.is_none()
             && pending.patch.progress.is_none()))
         && pending.patch.automatic_completion.is_none()
         && !pending.is_playback()
-        && !(pending.allows_completion_adjustment() && pending.patch.progress.is_none());
+        && pending.patch.explicit_completion.is_none()
+        && !pending.allows_completion_adjustment();
     if already_pending && entering_dynamic_completion {
         // A list refresh can advance the cached entry while an unrelated edit is queued.
         pending.patch.completion_baseline = current.and_then(|entry| {
@@ -1136,12 +1435,25 @@ fn prepare_entry_inner(
             pending.retry_error = None;
         }
     }
+    pending.patch.legacy_completion_review = (pending.patch.legacy_completion_review
+        || already_pending && total.is_none())
+        && pending.has_unverified_completion_values();
+    if pending.patch.legacy_completion_review && !pending.conflict {
+        pending.record_conflict(LEGACY_COMPLETION_UNKNOWN.into());
+    } else if !pending.patch.legacy_completion_review
+        && pending.error.as_deref() == Some(LEGACY_COMPLETION_UNKNOWN)
+    {
+        pending.conflict = false;
+        pending.error = None;
+        pending.retry_error = None;
+    }
     if let (Some(previous), Some(entry)) = (previous.as_ref(), local_current) {
         unwind_projected_entry(previous, &pending, entry);
     }
     if !pending.is_playback()
         && pending.patch.automatic_completion.is_none()
-        && !(pending.allows_completion_adjustment() && pending.patch.progress.is_none())
+        && pending.patch.explicit_completion.is_none()
+        && !pending.allows_completion_adjustment()
     {
         pending.patch.completion_baseline = None;
     }
@@ -1162,32 +1474,44 @@ fn unwind_projected_entry(previous: &Pending, pending: &Pending, entry: &mut Lis
     if !matches_base {
         return;
     }
-    if (previous.patch.automatic_completion.is_some() || previous.is_playback())
+    if (previous.patch.automatic_completion.is_some()
+        || previous.patch.explicit_completion.is_some()
+        || previous.is_playback())
         && pending.patch.automatic_completion.is_none()
+        && pending.patch.explicit_completion.is_none()
         && !pending.is_playback()
+        && pending.patch.status.is_none()
+        && Some(&entry.status) == previous.patch.status.as_ref()
     {
-        if pending.patch.status.is_none() && Some(&entry.status) == previous.patch.status.as_ref() {
-            entry.status = snapshot.map(|base| base.status.clone()).unwrap_or_else(|| {
-                previous
-                    .base
-                    .as_ref()
-                    .map_or_else(|| "CURRENT".into(), |base| base.status.clone())
-            });
-        }
-        if pending.patch.repeat.is_none() && Some(entry.repeat) == previous.patch.repeat {
-            entry.repeat = snapshot.map_or_else(
-                || previous.base.as_ref().map_or(0, |base| base.repeat),
-                |base| base.repeat,
-            );
-        }
+        entry.status = snapshot.map(|base| base.status.clone()).unwrap_or_else(|| {
+            previous
+                .base
+                .as_ref()
+                .map_or_else(|| "CURRENT".into(), |base| base.status.clone())
+        });
+    }
+    if (previous.patch.automatic_completion.is_some()
+        || previous.allows_completion_adjustment()
+        || previous.is_playback())
+        && pending.patch.repeat.is_none()
+        && Some(entry.repeat) == previous.projected_completion_repeat()
+    {
+        entry.repeat = snapshot.map_or_else(
+            || previous.base.as_ref().map_or(0, |base| base.repeat),
+            |base| base.repeat,
+        );
     }
     if previous.allows_completion_adjustment()
-        && previous.patch.progress.is_none()
+        && previous
+            .patch
+            .explicit_completion
+            .as_ref()
+            .is_none_or(|intent| intent.progress.is_none())
         && pending.patch.progress.is_none()
         && !pending.allows_completion_adjustment()
     {
         let restored_progress = if let Some(base) = snapshot {
-            base.progress
+            previous.snapshot_progress(base)
         } else if let Some(base) = previous.base.as_ref() {
             Some(base.progress)
         } else {
@@ -1316,19 +1640,27 @@ fn apply_display_patch(
                     entry.repeat = snapshot.map_or(base.repeat, |base| base.repeat);
                 }
             }
-        } else {
-            patch.progress = pending.progress_for_total(total);
-            if pending.allows_completion_adjustment() && patch.progress.is_none() {
-                let restored_progress = if let Some(base) = snapshot {
-                    base.progress
-                } else if let Some(base) = pending.base.as_ref() {
-                    (entry.id == base.id && entry.updated_at == base.updated_at)
-                        .then_some(base.progress)
-                } else {
-                    (entry.id.is_none() && entry.queued_creation == patch.creation_key).then_some(0)
-                };
-                if let Some(progress) = restored_progress {
+        } else if pending.allows_completion_adjustment() {
+            (patch.progress, patch.repeat) = pending.completion_values(total);
+            let base = snapshot
+                .map(|base| (pending.snapshot_progress(base), base.repeat))
+                .or_else(|| {
+                    if let Some(base) = pending.base.as_ref() {
+                        (entry.id == base.id && entry.updated_at == base.updated_at)
+                            .then_some((Some(base.progress), base.repeat))
+                    } else {
+                        (entry.id.is_none() && entry.queued_creation == patch.creation_key)
+                            .then_some((Some(0), 0))
+                    }
+                });
+            if let Some((progress, repeat)) = base {
+                if let Some(progress) = progress.filter(|_| patch.progress.is_none()) {
                     entry.progress = progress;
+                }
+                if patch.repeat.is_none()
+                    && Some(entry.repeat) == pending.projected_completion_repeat()
+                {
+                    entry.repeat = repeat;
                 }
             }
         }
@@ -1984,13 +2316,10 @@ async fn flush_one_unlocked(
         .await;
     let _guard = state.entry_lock.lock().await;
     crate::commands::check_write_origin(state, origin, &token)?;
-    let (remote, remote_episodes) = match result {
+    let (remote, reported_episodes) = match result {
         Ok((remote, episodes)) => {
             cache_reported_episodes(state, origin, &token, pending.media_id, episodes)?;
-            (
-                remote.map(|e| remote_entry(pending.media_id, e)),
-                episodes.flatten(),
-            )
+            (remote.map(|e| remote_entry(pending.media_id, e)), episodes)
         }
         Err(e) if anilist::media_not_found(&e) => {
             let intent = crate::commands::write_origin_guard(state, origin, &token)?;
@@ -2046,7 +2375,22 @@ async fn flush_one_unlocked(
     if cache_entry_replacement(state, origin, &token, account, &pending, remote.as_ref())? {
         return Ok(());
     }
-    let total = remote_episodes.or_else(|| state.db.episode_total(pending.media_id).ok().flatten());
+    let remote_episodes = reported_episodes.flatten();
+    let total = pending.replay_total(&state.db, reported_episodes)?;
+    if (total.is_none() || pending.patch.legacy_completion_review)
+        && pending.has_unverified_completion_values()
+    {
+        let intent = crate::commands::write_origin_guard(state, origin, &token)?;
+        pending.patch.legacy_completion_review = true;
+        pending.record_conflict(LEGACY_COMPLETION_UNKNOWN.into());
+        state
+            .db
+            .put_pending(account, &pending)
+            .map_err(|e| e.to_string())?;
+        drop(intent);
+        entry_changed_from(state, origin, pending.media_id);
+        return Ok(());
+    }
     if !reconcile_queued_playback(
         state,
         origin,
@@ -2106,8 +2450,9 @@ async fn flush_one_unlocked(
         account,
         pending,
         remote,
-        remote_episodes,
+        reported_episodes,
         true,
+        None,
     )
     .await
     .map(drop)
@@ -2587,20 +2932,25 @@ async fn send_pending(
     account: i64,
     mut pending: Pending,
     remote: Option<ListEntry>,
-    remote_episodes: Option<i64>,
+    reported_episodes: anilist::ReportedEpisodes,
     advance_retry_position: bool,
+    displayed: Option<&PendingChange>,
 ) -> Result<Option<String>, EntryFlushError> {
     if pending.missing_media {
         return Err(EntryFlushError::Batch(
             "AniList no longer has this anime. Its saved change can be discarded.".into(),
         ));
     }
-    let total = remote_episodes.or_else(|| state.db.episode_total(pending.media_id).ok().flatten());
+    let remote_episodes = reported_episodes.flatten();
+    let total = pending.replay_total(&state.db, reported_episodes)?;
     let replay = pending.replay_at_total(remote.as_ref(), remote_episodes, total);
     if pending.patch.automatic_completion.is_none() {
         pending.patch.status.clone_from(&replay.patch.status);
     }
     let progress = replay.progress_for_total(total);
+    if let Some(displayed) = displayed {
+        displayed.check_patch(progress, &replay.patch)?;
+    }
     let token = al.token();
     let overshoot = pending.overshoot_total(progress, remote_episodes, total);
     let rejection = overshoot
@@ -2627,6 +2977,12 @@ async fn send_pending(
         .map(crate::commands::parse_status)
         .transpose()?;
     let score_format = state.cached_score_format()?;
+    if displayed.is_some()
+        && p.score.is_some_and(|score| score != 0.0)
+        && score_format != pending.score_format
+    {
+        return Err(EntryFlushError::Batch(PENDING_CHANGED.into()));
+    }
     crate::commands::check_write_origin(state, origin, &token)?;
     let saved = al
         .save_entry(
@@ -2781,6 +3137,13 @@ pub(crate) async fn read_pending_changes(
 }
 
 fn summaries(state: &AppState) -> Result<Vec<PendingChange>, String> {
+    pending_summaries(state, None)
+}
+
+fn pending_summaries(
+    state: &AppState,
+    media_id: Option<i64>,
+) -> Result<Vec<PendingChange>, String> {
     let Some(account) = account_id(&state.db) else {
         return Ok(vec![]);
     };
@@ -2792,27 +3155,41 @@ fn summaries(state: &AppState) -> Result<Vec<PendingChange>, String> {
     let conn = state.db.0.lock();
     let mut stmt = conn
         .prepare(
-            "SELECT p.payload,m.title_english,m.title_romaji,m.title_native,m.episodes
+            "SELECT p.payload,m.title_english,m.title_romaji,m.title_native,m.episodes,
+                    CASE WHEN json_valid(p.payload) THEN COALESCE(json_extract(p.payload, '$.revision'), '') END
              FROM pending_change p LEFT JOIN media m ON m.id = p.media_id
-             WHERE p.account_id = ? ORDER BY p.media_id",
+             WHERE p.account_id = ? AND p.media_id BETWEEN ? AND ? ORDER BY p.media_id",
         )
         .map_err(|e| e.to_string())?;
     let rows = stmt
-        .query_map([account], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                cached_title(row, 1)?,
-                row.get::<_, Option<i64>>(4)?,
-            ))
-        })
+        .query_map(
+            [
+                account,
+                media_id.unwrap_or(i64::MIN),
+                media_id.unwrap_or(i64::MAX),
+            ],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    cached_title(row, 1)?,
+                    row.get::<_, Option<i64>>(4)?,
+                    row.get::<_, Option<String>>(5)?,
+                ))
+            },
+        )
         .map_err(|e| e.to_string())?;
     rows.map(|row| {
-        let (payload, cached_title, episodes) = row.map_err(|e| e.to_string())?;
+        let (payload, cached_title, episodes, revision) = row.map_err(|e| e.to_string())?;
         let episodes = episodes.filter(|total| *total > 0);
-        let mut p = parse_pending(&payload).map_err(|e| e.to_string())?;
-        p.patch.apply_completion_total(episodes);
-        p.patch.reopen_completed(episodes, p.base.as_ref());
-        p.apply_playback_total(episodes);
+        let mut p = parse_pending(&payload)
+            .map_err(|e| e.to_string())?
+            .replay_at_total(None, None, episodes);
+        if let Some(review) = p.patch.review_status.take().filter(|review| review.total == episodes) {
+            p.patch.status = review.status;
+        }
+        if episodes.is_some() && p.error.as_deref() == Some(LEGACY_COMPLETION_UNKNOWN) {
+            p.error = Some("Review the episode and rewatch values for this older completion against AniList's current episode total before syncing.".into());
+        }
         let title = cached_title.unwrap_or_else(|| {
             p
                 .base
@@ -2825,7 +3202,9 @@ fn summaries(state: &AppState) -> Result<Vec<PendingChange>, String> {
             .then(|| p.progress_for_total(episodes))
             .flatten();
         Ok(PendingChange {
+            account_id: account,
             media_id: p.media_id,
+            revision: revision.unwrap_or_default(),
             title,
             progress,
             status: (!p.deleting).then_some(p.patch.status).flatten(),
@@ -2859,17 +3238,32 @@ pub async fn sync_pending_changes(state: &AppState) -> Result<Vec<PendingChange>
     summaries(state)
 }
 
-pub async fn resolve_pending_change(
+pub async fn resolve_displayed_pending_change(
+    keep_local: bool,
+    displayed: &PendingChange,
+    state: &AppState,
+) -> Result<(), String> {
+    resolve_pending_target(displayed.media_id, keep_local, Some(displayed), state).await
+}
+
+#[cfg(test)]
+pub(crate) async fn resolve_pending_change(
     media_id: i64,
     keep_local: bool,
     state: &AppState,
 ) -> Result<(), String> {
-    resolve_pending_inner(media_id, keep_local, state).await
+    resolve_pending_target(media_id, keep_local, None, state).await
 }
 
-async fn resolve_pending_inner(
+#[cfg(test)]
+use resolve_pending_change as resolve_pending_inner;
+
+const PENDING_CHANGED: &str = "This saved change was updated. Review it before choosing a version.";
+
+async fn resolve_pending_target(
     media_id: i64,
     keep_local: bool,
+    displayed: Option<&PendingChange>,
     state: &AppState,
 ) -> Result<(), String> {
     let origin = state.origin();
@@ -2882,6 +3276,19 @@ async fn resolve_pending_inner(
     let _guard = state.entry_lock.lock().await;
     crate::commands::check_write_origin(state, origin, &token).map_err(|_| "Account changed")?;
     let account = account_id(&state.db).ok_or("Not signed in")?;
+    let check_displayed = || -> Result<(), String> {
+        if let Some(displayed) = displayed {
+            if account != displayed.account_id
+                || !pending_summaries(state, Some(media_id))?
+                    .first()
+                    .is_some_and(|current| current.matches_action(displayed, keep_local))
+            {
+                return Err(PENDING_CHANGED.into());
+            }
+        }
+        Ok(())
+    };
+    check_displayed()?;
     let Some(mut pending) = state
         .db
         .pending_change(account, media_id)
@@ -2889,6 +3296,9 @@ async fn resolve_pending_inner(
     else {
         return Ok(());
     };
+    if displayed.is_some() && !pending.conflict {
+        return Err(PENDING_CHANGED.into());
+    }
     if pending.needs_cleanup_only() {
         return remove_acknowledged_pending(state, origin, &token, account, media_id);
     }
@@ -2916,7 +3326,8 @@ async fn resolve_pending_inner(
             .await;
         let _guard = state.entry_lock.lock().await;
         crate::commands::check_write_origin(state, origin, &token)?;
-        let (remote, remote_episodes) = match result {
+        check_displayed()?;
+        let (remote, reported_episodes) = match result {
             Ok(pair) => pair,
             Err(e) => {
                 if anilist::media_not_found(&e) {
@@ -2927,8 +3338,8 @@ async fn resolve_pending_inner(
                 return Err(crate::commands::write_err(state, origin, &token, &e));
             }
         };
-        cache_reported_episodes(state, origin, &token, media_id, remote_episodes)?;
-        let remote_episodes = remote_episodes.flatten();
+        cache_reported_episodes(state, origin, &token, media_id, reported_episodes)?;
+        let remote_episodes = reported_episodes.flatten();
         if !reconcile_queued_playback(
             state,
             origin,
@@ -2940,17 +3351,36 @@ async fn resolve_pending_inner(
             return Err(crate::commands::EPISODE_EXCEEDS_TOTAL.into());
         }
         let remote = remote.map(|entry| remote_entry(media_id, entry));
-        if pending.rejected_progress.is_some() {
-            let total = remote_episodes.or(state
-                .db
-                .episode_total(media_id)
-                .map_err(|e| e.to_string())?);
+        if displayed.is_some() || pending.rejected_progress.is_some() {
+            let total = pending.replay_total(&state.db, reported_episodes)?;
             let replay = pending.replay_at_total(remote.as_ref(), remote_episodes, total);
             let progress = replay.progress_for_total(total);
+            if let Some(displayed) = displayed {
+                if let Err(error) = displayed.check_patch(progress, &replay.patch) {
+                    let cached = pending.replay_at_total(None, None, total);
+                    let review =
+                        (cached.patch.status != replay.patch.status).then(|| ReviewStatus {
+                            total,
+                            status: replay.patch.status.clone(),
+                        });
+                    if pending.patch.review_status != review {
+                        let intent = crate::commands::write_origin_guard(state, origin, &token)?;
+                        pending.patch.review_status = review;
+                        state
+                            .db
+                            .put_pending(account, &pending)
+                            .map_err(|e| e.to_string())?;
+                        drop(intent);
+                        entry_changed_from(state, origin, media_id);
+                    }
+                    return Err(error);
+                }
+            }
             if let Some(entry) = remote.as_ref().filter(|entry| {
-                pending
-                    .overshoot_total(progress, remote_episodes, total)
-                    .is_none()
+                pending.rejected_progress.is_some()
+                    && pending
+                        .overshoot_total(progress, remote_episodes, total)
+                        .is_none()
                     && already_applied_at_progress(&replay, entry, progress)
             }) {
                 drop(_guard);
@@ -2967,8 +3397,9 @@ async fn resolve_pending_inner(
             account,
             pending,
             remote,
-            remote_episodes,
+            reported_episodes,
             false,
+            displayed,
         )
         .await?
         .map_or(Ok(()), Err);
@@ -2987,6 +3418,7 @@ async fn resolve_pending_inner(
         .await;
     let _guard = state.entry_lock.lock().await;
     crate::commands::check_write_origin(state, origin, &token)?;
+    check_displayed()?;
     let (remote, total) = match result {
         Ok(pair) => pair,
         Err(e) if anilist::media_not_found(&e) => (None, None),
@@ -3066,6 +3498,655 @@ mod tests {
 
     fn viewer(format: &str) -> serde_json::Value {
         json!({"data":{"Viewer":{"id":7,"name":"Tester","mediaListOptions":{"scoreFormat":format}}}})
+    }
+
+    #[tokio::test]
+    async fn conflict_actions_are_bound_to_the_displayed_account_and_revision() {
+        let (api, mut requests) = anilist::mock_api(vec![]).await;
+        let state = state(api, Db::open(Path::new(":memory:")).unwrap());
+        seed(&state);
+        let (_, mut pending, _) = stage(
+            &state,
+            1,
+            Patch {
+                status: Some("COMPLETED".into()),
+                progress: Some(14),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .unwrap();
+        pending.record_conflict(PROGRESS_EXCEEDS_TOTAL.into());
+        state.db.put_pending(7, &pending).unwrap();
+        let displayed = summaries(&state).unwrap().remove(0);
+        assert_eq!(displayed.account_id, 7);
+        assert!(displayed.conflict);
+        assert_eq!(
+            resolve_displayed_pending_change(
+                false,
+                &PendingChange {
+                    account_id: 8,
+                    ..displayed.clone()
+                },
+                &state
+            )
+            .await
+            .unwrap_err(),
+            PENDING_CHANGED
+        );
+
+        let corrected = crate::commands::save_entry_inner(
+            &state,
+            1,
+            Some("PAUSED".into()),
+            Some(4),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(corrected.status, "PAUSED");
+        let current = summaries(&state).unwrap().remove(0);
+        assert_ne!(current.revision, displayed.revision);
+        assert!(!current.conflict);
+        for keep_local in [false, true] {
+            assert_eq!(
+                resolve_displayed_pending_change(keep_local, &displayed, &state)
+                    .await
+                    .unwrap_err(),
+                PENDING_CHANGED
+            );
+        }
+        assert_eq!(summaries(&state).unwrap()[0].revision, current.revision);
+        assert_eq!(state.db.get_entry(1).unwrap().unwrap().status, "PAUSED");
+        assert!(requests.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn conflict_send_rechecks_displayed_fields_after_episode_total_changes() {
+        for refresh_before_click in [false, true] {
+            let mut current = remote(3);
+            current["status"] = json!("REPEATING");
+            current["repeat"] = json!(2);
+            let mut completed = current.clone();
+            completed["status"] = json!("COMPLETED");
+            completed["progress"] = json!(12);
+            completed["repeat"] = json!(3);
+            let lookup = (
+                200,
+                json!({"data":{"Media":{"id":1,"episodes":12,"mediaListEntry":current}}}),
+            );
+            let mut replies = vec![lookup.clone()];
+            if !refresh_before_click {
+                replies.push(lookup);
+            }
+            replies.push((200, json!({"data":{"SaveMediaListEntry":completed}})));
+            let (api, mut requests) = anilist::mock_api(replies).await;
+            let state = state(api, Db::open(Path::new(":memory:")).unwrap());
+            seed(&state);
+            state
+                .db
+                .upsert_entry(&ListEntry {
+                    status: "REPEATING".into(),
+                    repeat: 2,
+                    ..state.db.get_entry(1).unwrap().unwrap()
+                })
+                .unwrap();
+            let (_, mut pending, _) = stage(
+                &state,
+                1,
+                Patch {
+                    status: Some("COMPLETED".into()),
+                    progress: Some(12),
+                    repeat: Some(3),
+                    automatic_completion: Some(AutomaticCompletion::new(None)),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .unwrap();
+            pending.record_conflict("AniList changed while this update was waiting.".into());
+            state.db.put_pending(7, &pending).unwrap();
+            state.db.cache_episode_total(1, Some(24)).unwrap();
+            let displayed = summaries(&state).unwrap().remove(0);
+            assert_eq!(
+                (
+                    displayed.progress,
+                    displayed.status.as_deref(),
+                    displayed.repeat
+                ),
+                (Some(12), None, None)
+            );
+            if refresh_before_click {
+                state.db.cache_episode_total(1, Some(12)).unwrap();
+            }
+
+            assert_eq!(
+                resolve_displayed_pending_change(true, &displayed, &state)
+                    .await
+                    .unwrap_err(),
+                PENDING_CHANGED
+            );
+            if !refresh_before_click {
+                assert!(requests.try_recv().unwrap()["query"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("query"));
+            }
+            assert!(requests.try_recv().is_err());
+            let refreshed = summaries(&state).unwrap().remove(0);
+            assert_eq!(refreshed.revision, displayed.revision);
+            assert_eq!(
+                (
+                    refreshed.progress,
+                    refreshed.status.as_deref(),
+                    refreshed.repeat
+                ),
+                (Some(12), Some("COMPLETED"), Some(3))
+            );
+            resolve_displayed_pending_change(true, &refreshed, &state)
+                .await
+                .unwrap();
+            requests.try_recv().unwrap();
+            let write = requests.try_recv().unwrap();
+            assert_eq!(
+                write["variables"],
+                json!({"id":22,"progress":12,"status":"COMPLETED","repeat":3,"scoreFormat":"POINT_100"})
+            );
+            assert!(requests.try_recv().is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn conflict_send_surfaces_status_inferred_from_remote_completion() {
+        let mut completed = remote(12);
+        completed["status"] = json!("COMPLETED");
+        let lookup = (
+            200,
+            json!({"data":{"Media":{"id":1,"episodes":12,"mediaListEntry":completed}}}),
+        );
+        let (api, mut requests) = anilist::mock_api(vec![
+            lookup.clone(),
+            lookup.clone(),
+            lookup,
+            (200, json!({"data":{"SaveMediaListEntry":remote(4)}})),
+        ])
+        .await;
+        let state = state(api, Db::open(Path::new(":memory:")).unwrap());
+        seed(&state);
+        stage(
+            &state,
+            1,
+            Patch {
+                progress: Some(4),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .unwrap();
+
+        flush_unlocked(&state).await.unwrap();
+        requests.try_recv().unwrap();
+        let displayed = summaries(&state).unwrap().remove(0);
+        assert!(displayed.conflict);
+        assert_eq!(
+            (displayed.progress, displayed.status.as_deref()),
+            (Some(4), None)
+        );
+        assert_eq!(
+            resolve_displayed_pending_change(true, &displayed, &state)
+                .await
+                .unwrap_err(),
+            PENDING_CHANGED
+        );
+        requests.try_recv().unwrap();
+        assert!(requests.try_recv().is_err());
+
+        let refreshed = summaries(&state).unwrap().remove(0);
+        assert_ne!(refreshed.revision, displayed.revision);
+        assert_eq!(
+            (refreshed.progress, refreshed.status.as_deref()),
+            (Some(4), Some("CURRENT"))
+        );
+        resolve_displayed_pending_change(true, &refreshed, &state)
+            .await
+            .unwrap();
+        requests.try_recv().unwrap();
+        let write = requests.try_recv().unwrap();
+        assert_eq!(write["variables"]["status"], "CURRENT");
+        assert_eq!(write["variables"]["progress"], 4);
+        assert!(state.db.pending(7).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn reselecting_completed_preserves_an_inferred_rewatch() {
+        for playback in [false, true] {
+            let mut repeating = remote(11);
+            repeating["status"] = json!("REPEATING");
+            repeating["repeat"] = json!(2);
+            let mut completed = remote(12);
+            completed["status"] = json!("COMPLETED");
+            completed["repeat"] = json!(3);
+            let (api, mut requests) = anilist::mock_api(vec![
+                (
+                    200,
+                    json!({"data":{"Media":{"id":1,"episodes":12,"mediaListEntry":repeating}}}),
+                ),
+                (200, json!({"data":{"SaveMediaListEntry":completed}})),
+            ])
+            .await;
+            let state = state(api, Db::open(Path::new(":memory:")).unwrap());
+            seed(&state);
+            state.db.cache_episode_total(1, Some(12)).unwrap();
+            let mut before = state.db.get_entry(1).unwrap().unwrap();
+            before.status = "REPEATING".into();
+            before.progress = 11;
+            before.repeat = 2;
+            state.db.upsert_entry(&before).unwrap();
+            let patch = Patch {
+                progress: Some(12),
+                status: Some("COMPLETED".into()),
+                repeat: Some(3),
+                automatic_completion: (!playback).then(AutomaticCompletion::default),
+                ..Default::default()
+            };
+            let mut pending = stage(&state, 1, patch).unwrap().unwrap().1;
+            if playback {
+                pending.playback = true;
+                state.db.put_pending(7, &pending).unwrap();
+            }
+            let projected = current_entry(&state, 1).unwrap().unwrap();
+            assert_eq!(
+                (
+                    projected.status.as_str(),
+                    projected.progress,
+                    projected.repeat
+                ),
+                ("COMPLETED", 12, 3)
+            );
+            let saved = crate::commands::save_entry_inner(
+                &state,
+                1,
+                Some("COMPLETED".into()),
+                Some(12),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                (saved.status.as_str(), saved.progress, saved.repeat),
+                ("COMPLETED", 12, 3)
+            );
+            assert_eq!(summaries(&state).unwrap()[0].repeat, Some(3));
+            flush_unlocked(&state).await.unwrap();
+            requests.try_recv().unwrap();
+            assert_eq!(requests.try_recv().unwrap()["variables"]["repeat"], 3);
+            assert!(state.db.pending(7).unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn an_older_completion_with_no_total_waits_for_review() {
+        let mut current = remote(3);
+        current["status"] = json!("REPEATING");
+        current["repeat"] = json!(2);
+        let mut completed = current.clone();
+        completed["status"] = json!("COMPLETED");
+        let lookup = (
+            200,
+            json!({"data":{"Media":{"id":1,"episodes":null,"mediaListEntry":current}}}),
+        );
+        let (api, mut requests) = anilist::mock_api(vec![
+            lookup.clone(),
+            lookup,
+            (200, json!({"data":{"SaveMediaListEntry":completed}})),
+        ])
+        .await;
+        let state = state(api, Db::open(Path::new(":memory:")).unwrap());
+        seed(&state);
+        state
+            .db
+            .upsert_entry(&ListEntry {
+                status: "REPEATING".into(),
+                repeat: 2,
+                ..state.db.get_entry(1).unwrap().unwrap()
+            })
+            .unwrap();
+        stage(
+            &state,
+            1,
+            Patch {
+                status: Some("COMPLETED".into()),
+                progress: Some(12),
+                repeat: Some(3),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .unwrap();
+
+        flush_unlocked(&state).await.unwrap();
+        requests.try_recv().unwrap();
+        assert!(requests.try_recv().is_err());
+        let saved = state.db.pending_change(7, 1).unwrap().unwrap();
+        assert_eq!(
+            (saved.patch.progress, saved.patch.repeat),
+            (Some(12), Some(3))
+        );
+        let displayed = summaries(&state).unwrap().remove(0);
+        assert!(displayed.conflict);
+        assert_eq!(displayed.error.as_deref(), Some(LEGACY_COMPLETION_UNKNOWN));
+        assert_eq!((displayed.progress, displayed.repeat), (None, None));
+        resolve_displayed_pending_change(true, &displayed, &state)
+            .await
+            .unwrap();
+        requests.try_recv().unwrap();
+        assert_eq!(
+            requests.try_recv().unwrap()["variables"],
+            json!({"id":22,"status":"COMPLETED","scoreFormat":"POINT_100"})
+        );
+        assert!(state.db.pending(7).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_total_change_reverts_the_derived_rewatch_and_keeps_a_prior_repeat_edit() {
+        let (api, _) = anilist::mock_api(vec![]).await;
+        let state = state(api, Db::open(Path::new(":memory:")).unwrap());
+        seed(&state);
+        let base = ListEntry {
+            status: "REPEATING".into(),
+            repeat: 2,
+            ..state.db.get_entry(1).unwrap().unwrap()
+        };
+        state.db.upsert_entry(&base).unwrap();
+        state.db.cache_episode_total(1, Some(2)).unwrap();
+        let (_, pending, _) = stage(
+            &state,
+            1,
+            Patch {
+                repeat: Some(7),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .unwrap();
+        let before = local_entry(&state, &pending).unwrap();
+        let (_, pending, _) = stage(
+            &state,
+            1,
+            Patch {
+                status: Some("COMPLETED".into()),
+                progress: Some(2),
+                explicit_completion: Some(ExplicitCompletion::new(None, None, Some(&before))),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .unwrap();
+        let projected = local_entry(&state, &pending).unwrap();
+        assert_eq!((projected.progress, projected.repeat), (2, 7));
+        state.db.cache_episode_total(1, Some(15)).unwrap();
+        overlay(&state).unwrap();
+        let projected = state.db.get_entry(1).unwrap().unwrap();
+        assert_eq!((projected.progress, projected.repeat), (15, 8));
+        state.db.cache_episode_total(1, None).unwrap();
+        overlay(&state).unwrap();
+        let projected = state.db.get_entry(1).unwrap().unwrap();
+        assert_eq!((projected.progress, projected.repeat), (3, 7));
+    }
+
+    #[tokio::test]
+    async fn unknown_total_progress_edit_on_queued_completion_preserves_explicit_values() {
+        for use_stepper in [false, true] {
+            let mut completed = remote(if use_stepper { 4 } else { 5 });
+            completed["status"] = json!("COMPLETED");
+            if !use_stepper {
+                completed["repeat"] = json!(4);
+            }
+            let (api, mut requests) = anilist::mock_api(vec![
+                (503, json!({"errors":[{"message":"Offline"}]})),
+                (
+                    200,
+                    json!({"data":{"Media":{"id":1,"episodes":null,"mediaListEntry":remote(3)}}}),
+                ),
+                (200, json!({"data":{"SaveMediaListEntry":completed}})),
+            ])
+            .await;
+            let state = state(api, Db::open(Path::new(":memory:")).unwrap());
+            seed(&state);
+            state.db.cache_episode_total(1, None).unwrap();
+
+            let queued = crate::commands::save_entry_inner(
+                &state,
+                1,
+                Some("COMPLETED".into()),
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+            assert_eq!((queued.status.as_str(), queued.progress), ("COMPLETED", 3));
+            requests.try_recv().unwrap();
+
+            let edited = if use_stepper {
+                crate::commands::set_progress_inner(&state, 1, 4, Some(3))
+                    .await
+                    .unwrap()
+            } else {
+                crate::commands::save_entry_inner(&state, 1, None, Some(5), None, Some(4))
+                    .await
+                    .unwrap()
+            };
+            let expected_progress = if use_stepper { 4 } else { 5 };
+            let expected_repeat = if use_stepper { 0 } else { 4 };
+            assert_eq!(
+                (edited.status.as_str(), edited.progress, edited.repeat),
+                ("COMPLETED", expected_progress, expected_repeat)
+            );
+            let displayed = summaries(&state).unwrap().remove(0);
+            assert!(!displayed.conflict);
+            assert_eq!(displayed.progress, Some(expected_progress));
+            assert_eq!(displayed.status.as_deref(), Some("COMPLETED"));
+            assert_eq!(displayed.repeat, (!use_stepper).then_some(4));
+
+            flush_unlocked(&state).await.unwrap();
+            requests.try_recv().unwrap();
+            let write = requests.try_recv().unwrap();
+            assert_eq!(write["variables"]["status"], "COMPLETED");
+            assert_eq!(write["variables"]["progress"], expected_progress);
+            assert_eq!(
+                write["variables"].get("repeat"),
+                (!use_stepper).then_some(json!(4)).as_ref()
+            );
+            assert!(state.db.pending(7).unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn legacy_completion_snapshot_preserves_refreshed_baseline_when_total_clears_or_edited() {
+        for returned_total in [None, Some(24)] {
+            let mut refreshed = remote(6);
+            refreshed["status"] = json!("REPEATING");
+            refreshed["repeat"] = json!(2);
+            refreshed["updatedAt"] = json!(101);
+            let mut replies = vec![
+                (
+                    200,
+                    json!({"data":{"Media":{"id":1,"episodes":12,"mediaListEntry":refreshed}}}),
+                ),
+                (
+                    200,
+                    json!({"data":{"MediaListCollection":{"user":{"id":7},
+                    "hasNextChunk":false,"lists":[{"entries":[refreshed]}]}}}),
+                ),
+                (200, viewer("POINT_100")),
+            ];
+            if returned_total.is_some() {
+                replies.push((
+                    200,
+                    json!({"data":{"Media":{"id":1,"episodes":null,"mediaListEntry":refreshed}}}),
+                ));
+            }
+            let (api, mut requests) = anilist::mock_api(replies).await;
+            let state = Arc::new(state(api, Db::open(Path::new(":memory:")).unwrap()));
+            seed(&state);
+            state
+                .db
+                .upsert_entry(&ListEntry {
+                    status: "REPEATING".into(),
+                    repeat: 2,
+                    updated_at: Some(100),
+                    ..state.db.get_entry(1).unwrap().unwrap()
+                })
+                .unwrap();
+            stage(
+                &state,
+                1,
+                Patch {
+                    status: Some("COMPLETED".into()),
+                    progress: Some(12),
+                    repeat: Some(3),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .unwrap();
+
+            let entries = crate::commands::sync_my_list(&state).await.unwrap();
+            assert_eq!(
+                (
+                    entries[0].status.as_str(),
+                    entries[0].progress,
+                    entries[0].repeat
+                ),
+                ("COMPLETED", 12, 3),
+                "{returned_total:?}"
+            );
+            assert_eq!(entries[0].updated_at, Some(101), "{returned_total:?}");
+            for query in ["mediaListEntry", "MediaListCollection", "Viewer"] {
+                let request = requests.try_recv().unwrap();
+                assert!(
+                    request["query"].as_str().unwrap().contains(query),
+                    "{request}"
+                );
+            }
+
+            if let Some(total) = returned_total {
+                // Clear the sync conflict so flush flags the unknown-total legacy completion.
+                let mut pending = state.db.pending_change(7, 1).unwrap().unwrap();
+                pending.conflict = false;
+                pending.error = None;
+                state.db.put_pending(7, &pending).unwrap();
+                flush_unlocked(&state).await.unwrap();
+                requests.try_recv().unwrap();
+                assert_eq!(
+                    summaries(&state).unwrap()[0].error.as_deref(),
+                    Some(LEGACY_COMPLETION_UNKNOWN)
+                );
+                state.db.cache_episode_total(1, Some(total)).unwrap();
+                let projected = crate::commands::local_entries(&state).await.unwrap();
+                assert_eq!(
+                    (
+                        projected[0].status.as_str(),
+                        projected[0].progress,
+                        projected[0].repeat
+                    ),
+                    ("COMPLETED", total, 3)
+                );
+            } else {
+                state.db.cache_episode_total(1, None).unwrap();
+                let projected = current_entry(&state, 1).unwrap().unwrap();
+                assert_eq!(
+                    (
+                        projected.status.as_str(),
+                        projected.progress,
+                        projected.repeat
+                    ),
+                    ("COMPLETED", 6, 2)
+                );
+                let local = crate::commands::local_entries(&state).await.unwrap();
+                assert_eq!(
+                    (local[0].status.as_str(), local[0].progress, local[0].repeat),
+                    ("COMPLETED", 6, 2)
+                );
+            }
+
+            let edited = crate::commands::save_entry_inner(
+                &state,
+                1,
+                Some("PAUSED".into()),
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                (edited.status.as_str(), edited.progress, edited.repeat),
+                ("PAUSED", 6, 2),
+                "{returned_total:?}"
+            );
+            let stored = state.db.get_entry(1).unwrap().unwrap();
+            assert_eq!(
+                (stored.status.as_str(), stored.progress, stored.repeat),
+                ("PAUSED", 6, 2),
+                "{returned_total:?}"
+            );
+            let displayed = summaries(&state).unwrap().remove(0);
+            assert_eq!(
+                (displayed.progress, displayed.repeat),
+                (None, None),
+                "{returned_total:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn unwound_automatic_completion_does_not_carry_rewatch_into_later_completion() {
+        let (api, _) = anilist::mock_api(vec![]).await;
+        let state = state(api, Db::open(Path::new(":memory:")).unwrap());
+        seed(&state);
+        state.db.cache_episode_total(1, Some(12)).unwrap();
+        state
+            .db
+            .upsert_entry(&ListEntry {
+                status: "REPEATING".into(),
+                repeat: 2,
+                ..state.db.get_entry(1).unwrap().unwrap()
+            })
+            .unwrap();
+        stage(
+            &state,
+            1,
+            Patch {
+                status: Some("COMPLETED".into()),
+                progress: Some(12),
+                repeat: Some(3),
+                automatic_completion: Some(AutomaticCompletion::new(None)),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .unwrap();
+        state.db.cache_episode_total(1, Some(24)).unwrap();
+
+        let saved = crate::commands::save_entry_inner(
+            &state,
+            1,
+            Some("COMPLETED".into()),
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            (saved.status.as_str(), saved.progress, saved.repeat),
+            ("COMPLETED", 24, 2)
+        );
+        assert_eq!(summaries(&state).unwrap()[0].repeat, None);
     }
 
     #[tokio::test]

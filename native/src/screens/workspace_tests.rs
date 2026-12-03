@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use gpui::{AppContext, EntityInputHandler, Focusable, TestAppContext, WindowVisibility};
 use kurisu_core::models::{EntryDetails, ListEntry, Media, User};
@@ -316,6 +316,54 @@ impl Drop for FixtureDir {
     }
 }
 
+impl FixtureDir {
+    pub(super) fn open_core(&self, runtime: &tokio::runtime::Runtime) -> Core {
+        Core::open(
+            self.0.clone(),
+            runtime.handle().clone(),
+            Arc::new(TestPlatform),
+        )
+        .unwrap()
+    }
+}
+
+fn profile_fixture() -> (tokio::runtime::Runtime, FixtureDir) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    #[cfg(not(unix))]
+    let builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    let dir = loop {
+        let sequence = NEXT.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "kurisu-native-workspace-{}-{sequence}",
+            std::process::id()
+        ));
+        match builder.create(&path) {
+            Ok(()) => break FixtureDir(path),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => panic!("create workspace fixture: {error}"),
+        }
+    };
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    (runtime, dir)
+}
+
+pub(super) fn database_fixture() -> (FixtureDir, tokio::runtime::Runtime, kurisu_core::Db) {
+    let (runtime, dir) = profile_fixture();
+    let db = kurisu_core::Db::open(&dir.0.join("kurisu.db")).unwrap();
+    (dir, runtime, db)
+}
+
 pub(super) fn fixture() -> (Core, tokio::runtime::Runtime, FixtureDir) {
     fixture_with_platform(Arc::new(TestPlatform))
 }
@@ -323,20 +371,9 @@ pub(super) fn fixture() -> (Core, tokio::runtime::Runtime, FixtureDir) {
 fn fixture_with_platform(
     platform: Arc<dyn Platform>,
 ) -> (Core, tokio::runtime::Runtime, FixtureDir) {
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let path = std::env::temp_dir().join(format!(
-        "kurisu-native-workspace-{}-{nonce}",
-        std::process::id()
-    ));
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    let core = Core::open(path.clone(), runtime.handle().clone(), platform).unwrap();
-    (core, runtime, FixtureDir(path))
+    let (runtime, dir) = profile_fixture();
+    let core = Core::open(dir.0.clone(), runtime.handle().clone(), platform).unwrap();
+    (core, runtime, dir)
 }
 
 pub(super) fn settle(cx: &mut TestAppContext, runtime: &tokio::runtime::Runtime) {
@@ -416,9 +453,7 @@ fn quick_close_flushes_latest_query_before_the_debounce(cx: &mut TestAppContext)
 
 #[gpui::test]
 fn query_reset_and_new_edit_settle_after_an_older_write(cx: &mut TestAppContext) {
-    let (seed_core, runtime, dir) = fixture();
-    drop(seed_core);
-    let db = kurisu_core::Db::open(&dir.0.join("kurisu.db")).unwrap();
+    let (dir, runtime, db) = database_fixture();
     db.replace_account(
         "token-47",
         &User {
@@ -429,12 +464,7 @@ fn query_reset_and_new_edit_settle_after_an_older_write(cx: &mut TestAppContext)
     .unwrap();
     db.set_setting("native_preference:kurisu.list.q", "old account")
         .unwrap();
-    let core = Core::open(
-        dir.0.clone(),
-        runtime.handle().clone(),
-        Arc::new(TestPlatform),
-    )
-    .unwrap();
+    let core = dir.open_core(&runtime);
     let (workspace, cx) = cx.add_window_view(|window, cx| {
         Workspace::new_with_session_restore(core.clone(), window, cx, false)
     });
@@ -716,11 +746,29 @@ fn torrent_preference_failures_block_transitions_until_explicit_retry(cx: &mut T
 
 #[gpui::test]
 fn nonquery_close_waits_for_locked_sqlite_writer(cx: &mut TestAppContext) {
-    let (core, runtime, dir) = fixture();
+    static BLOCKER: std::sync::Mutex<Option<kurisu_core::Db>> = std::sync::Mutex::new(None);
+    let (dir, runtime, db) = database_fixture();
+    let path = dir.0.join("kurisu.db");
+    db.0.lock()
+        .busy_handler(Some(|_| {
+            BLOCKER
+                .lock()
+                .unwrap()
+                .take()
+                .is_some_and(|blocker| blocker.0.lock().execute_batch("ROLLBACK").is_ok())
+        }))
+        .unwrap();
+    let core = Core::from_db(
+        db,
+        dir.0.clone(),
+        runtime.handle().clone(),
+        Arc::new(TestPlatform),
+    );
     let (workspace, cx) = cx.add_window_view(|window, cx| Workspace::new(core.clone(), window, cx));
     settle(cx, &runtime);
-    let lock_db = kurisu_core::Db::open(&dir.0.join("kurisu.db")).unwrap();
-    lock_db.0.lock().execute_batch("BEGIN IMMEDIATE;").unwrap();
+    let blocker = kurisu_core::Db::open(&path).unwrap();
+    blocker.0.lock().execute_batch("BEGIN IMMEDIATE").unwrap();
+    *BLOCKER.lock().unwrap() = Some(blocker);
     workspace.update_in(cx, |workspace, window, cx| {
         workspace.select_sort(SortKey::Score, window, cx);
         workspace.request_close(CloseIntent::Quit, window, cx);
@@ -731,15 +779,11 @@ fn nonquery_close_waits_for_locked_sqlite_writer(cx: &mut TestAppContext) {
         assert!(matches!(workspace.barrier, Some(BarrierAction::Close(_))));
         assert_eq!(workspace.preference_active, Some("kurisu.list.sort"));
     });
-    let unlock = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(120));
-        lock_db.0.lock().execute_batch("ROLLBACK;").unwrap();
-    });
-    let started = Instant::now();
-    runtime.block_on(async { tokio::task::yield_now().await });
-    unlock.join().unwrap();
-    assert!(started.elapsed() >= Duration::from_millis(80));
     settle(cx, &runtime);
+    assert!(
+        BLOCKER.lock().unwrap().take().is_none(),
+        "sort write never reached the lock"
+    );
     workspace.read_with(cx, |workspace, _| assert!(workspace.barrier.is_none()));
     assert_eq!(
         runtime
@@ -752,9 +796,7 @@ fn nonquery_close_waits_for_locked_sqlite_writer(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn nonquery_reset_deletion_settles_after_older_value(cx: &mut TestAppContext) {
-    let (seed_core, runtime, dir) = fixture();
-    drop(seed_core);
-    let db = kurisu_core::Db::open(&dir.0.join("kurisu.db")).unwrap();
+    let (dir, runtime, db) = database_fixture();
     db.replace_account(
         "token-47",
         &User {
@@ -767,12 +809,7 @@ fn nonquery_reset_deletion_settles_after_older_value(cx: &mut TestAppContext) {
         .unwrap();
     db.set_setting("native_preference:kurisu.list.synced", "123")
         .unwrap();
-    let core = Core::open(
-        dir.0.clone(),
-        runtime.handle().clone(),
-        Arc::new(TestPlatform),
-    )
-    .unwrap();
+    let core = dir.open_core(&runtime);
     let (workspace, cx) = cx.add_window_view(|window, cx| {
         Workspace::new_with_session_restore(core.clone(), window, cx, false)
     });
@@ -839,9 +876,7 @@ fn nonquery_reset_deletion_settles_after_older_value(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn nonquery_selection_after_reset_supersedes_pending_delete(cx: &mut TestAppContext) {
-    let (seed_core, runtime, dir) = fixture();
-    drop(seed_core);
-    let db = kurisu_core::Db::open(&dir.0.join("kurisu.db")).unwrap();
+    let (dir, runtime, db) = database_fixture();
     db.replace_account(
         "token-47",
         &User {
@@ -852,12 +887,7 @@ fn nonquery_selection_after_reset_supersedes_pending_delete(cx: &mut TestAppCont
     .unwrap();
     db.set_setting("native_preference:kurisu.list.filter", "COMPLETED")
         .unwrap();
-    let core = Core::open(
-        dir.0.clone(),
-        runtime.handle().clone(),
-        Arc::new(TestPlatform),
-    )
-    .unwrap();
+    let core = dir.open_core(&runtime);
     let (workspace, cx) = cx.add_window_view(|window, cx| {
         Workspace::new_with_session_restore(core.clone(), window, cx, false)
     });
@@ -2244,12 +2274,7 @@ fn my_list_progress_conflict_keeps_the_two_buffered_steps(cx: &mut TestAppContex
     db.upsert_media(&media).unwrap();
     db.upsert_entry(&before).unwrap();
     drop(first);
-    let core = Core::open(
-        dir.0.clone(),
-        runtime.handle().clone(),
-        Arc::new(TestPlatform),
-    )
-    .unwrap();
+    let core = dir.open_core(&runtime);
     let (workspace, cx) = cx
         .add_window_view(|window, cx| Workspace::new_with_session_restore(core, window, cx, false));
     workspace.update_in(cx, |w, window, cx| {
@@ -2320,12 +2345,7 @@ fn episode_event_reconciles_open_views_from_the_current_account_cache(cx: &mut T
     })
     .unwrap();
     drop(first);
-    let core = Core::open(
-        dir.0.clone(),
-        runtime.handle().clone(),
-        Arc::new(TestPlatform),
-    )
-    .unwrap();
+    let core = dir.open_core(&runtime);
     let (workspace, cx) = cx
         .add_window_view(|window, cx| Workspace::new_with_session_restore(core, window, cx, false));
     workspace.update_in(cx, |w, win, cx| {
@@ -2410,12 +2430,7 @@ fn scoped_episode_total_clear_updates_discovery_and_unblocks_detail_progress(
     };
     db.replace_account("synthetic-token", &user).unwrap();
     drop(first);
-    let core = Core::open(
-        dir.0.clone(),
-        runtime.handle().clone(),
-        Arc::new(TestPlatform),
-    )
-    .unwrap();
+    let core = dir.open_core(&runtime);
     let media = Media {
         id: 9,
         title_english: Some("Episode total fixture".into()),
@@ -3723,12 +3738,7 @@ fn set_profile_and_reconnect_recover_dropped_tracking_ask_without_resurrecting_d
     })
     .unwrap();
     drop(first);
-    let core = Core::open(
-        dir.0.clone(),
-        runtime.handle().clone(),
-        Arc::new(TestPlatform),
-    )
-    .unwrap();
+    let core = dir.open_core(&runtime);
     let (workspace, cx) = cx.add_window_view(|win, cx| {
         Workspace::new_with_session_restore(core.clone(), win, cx, false)
     });
@@ -3811,12 +3821,7 @@ fn dismissed_tracking_ask_lag_replay_does_not_navigate_or_resurrect_while_ack_is
     })
     .unwrap();
     drop(first);
-    let core = Core::open(
-        dir.0.clone(),
-        runtime.handle().clone(),
-        Arc::new(TestPlatform),
-    )
-    .unwrap();
+    let core = dir.open_core(&runtime);
     let (workspace, cx) = cx.add_window_view(|win, cx| {
         Workspace::new_with_session_restore(core.clone(), win, cx, false)
     });
@@ -3920,12 +3925,7 @@ fn library_add_folder_and_watching_update_button_respect_busy_and_close_fences(
     })
     .unwrap();
     drop(core);
-    let core = Core::open(
-        dir.0.clone(),
-        runtime.handle().clone(),
-        Arc::new(TestPlatform),
-    )
-    .unwrap();
+    let core = dir.open_core(&runtime);
     let folder = dir.0.join("anime");
     std::fs::create_dir(&folder).unwrap();
     let (workspace, cx) =
@@ -4035,12 +4035,7 @@ fn recovery_prompts_defer_during_close_ready_and_replay_on_resume(cx: &mut TestA
     })
     .unwrap();
     drop(first);
-    let core = Core::open(
-        dir.0.clone(),
-        runtime.handle().clone(),
-        Arc::new(TestPlatform),
-    )
-    .unwrap();
+    let core = dir.open_core(&runtime);
     core.emit(EventKind::TrackingAsk(tracking_fixture(4)));
     let expected = retained_prompt(&core);
     let (workspace, cx) = cx.add_window_view(|win, cx| {
@@ -4120,12 +4115,7 @@ fn post_quit_events_do_not_spawn_reads_on_watching_route(cx: &mut TestAppContext
     })
     .unwrap();
     drop(first);
-    let core = Core::open(
-        dir.0.clone(),
-        runtime.handle().clone(),
-        Arc::new(TestPlatform),
-    )
-    .unwrap();
+    let core = dir.open_core(&runtime);
     let (workspace, cx) = cx.add_window_view(|win, cx| {
         Workspace::new_with_session_restore(core.clone(), win, cx, false)
     });
@@ -4392,12 +4382,7 @@ fn hidden_resume_after_close_skips_cover_prefetch_and_list_sync_on_replayed_list
     })
     .unwrap();
     drop(first);
-    let core = Core::open(
-        dir.0.clone(),
-        runtime.handle().clone(),
-        Arc::new(TestPlatform),
-    )
-    .unwrap();
+    let core = dir.open_core(&runtime);
     let (workspace, cx) =
         cx.add_window_view(|win, cx| Workspace::new_with_session_restore(core, win, cx, false));
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -4457,12 +4442,7 @@ fn bucket_b_stale_recovery_keeps_new_live_prompt(cx: &mut TestAppContext) {
     };
     db.replace_account("synthetic-token", &user).unwrap();
     drop(first);
-    let core = Core::open(
-        dir.0.clone(),
-        runtime.handle().clone(),
-        Arc::new(TestPlatform),
-    )
-    .unwrap();
+    let core = dir.open_core(&runtime);
     let (workspace, cx) = cx.add_window_view(|win, cx| {
         Workspace::new_with_session_restore(core.clone(), win, cx, false)
     });

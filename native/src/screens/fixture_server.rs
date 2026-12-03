@@ -107,6 +107,15 @@ pub(super) fn serve(
     test_name: &str,
     child_flag: &str,
     endpoint: &str,
+    respond: impl FnMut(Request, &mut FixtureChild),
+) {
+    serve_endpoints(test_name, child_flag, &[endpoint], respond);
+}
+
+pub(super) fn serve_endpoints(
+    test_name: &str,
+    child_flag: &str,
+    endpoints: &[&str],
     mut respond: impl FnMut(Request, &mut FixtureChild),
 ) {
     assert_eq!(
@@ -128,17 +137,19 @@ pub(super) fn serve(
     let log_path = dir.0.join("child.log");
     // A verbose child must be able to finish while the parent serves requests.
     let log = File::create(&log_path).unwrap();
-    let process = Command::new(std::env::current_exe().unwrap())
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command
         .args([test_name, "--exact", "--test-threads=1", "--nocapture"])
         .env(child_flag, &gate)
         .env("TMPDIR", &dir.0)
         .env("TMP", &dir.0)
         .env("TEMP", &dir.0)
-        .env(endpoint, format!("http://{address}"))
         .stdout(log.try_clone().unwrap())
-        .stderr(log)
-        .spawn()
-        .unwrap();
+        .stderr(log);
+    for endpoint in endpoints {
+        command.env(endpoint, format!("http://{address}"));
+    }
+    let process = command.spawn().unwrap();
     let mut child = FixtureChild {
         gate,
         process,

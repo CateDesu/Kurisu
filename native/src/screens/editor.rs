@@ -5,7 +5,9 @@ use gpui::{
     rgb,
 };
 use kurisu_core::Platform;
-use kurisu_core::models::{EntryDetails, EntryEditTarget, FuzzyDate, ListEntry, Media};
+use kurisu_core::models::{
+    EntryDetails, EntryEditTarget, FuzzyDate, LibraryFile, ListEntry, Media,
+};
 
 use super::covers::CoverOwner;
 use super::state::{EditorState, EntryPatch, STATUSES, status_label};
@@ -109,7 +111,13 @@ impl EditorSubmission {
                 } else {
                     saved_details
                 };
-                if accepted && field.read(cx).value() == submitted {
+                let matches = if index == 3 {
+                    field.read(cx).value()
+                        == crate::components::input::normalize_line_endings(submitted).as_ref()
+                } else {
+                    field.read(cx).value() == submitted
+                };
+                if accepted && matches {
                     field.update(cx, |input, cx| input.set_value(value, cx));
                 }
             }
@@ -371,6 +379,7 @@ impl Workspace {
             let _ = this.update_in(cx, |this, window, cx| {
                 if this.stopping
                     || this.generation != generation
+                    || this.core.generation() != generation
                     || this
                         .editor_inputs
                         .as_ref()
@@ -516,7 +525,7 @@ impl Workspace {
     }
 
     fn load_editor_details(&mut self, window: &Window, cx: &mut Context<Self>) {
-        if self.stopping {
+        if self.stopping || self.core.generation() != self.generation {
             return;
         }
         let Some(editor) = self.editor.as_mut() else {
@@ -547,6 +556,7 @@ impl Workspace {
             let _ = this.update_in(cx, |this, _window, cx| {
                 if this.stopping
                     || generation != this.generation
+                    || this.core.generation() != generation
                     || this
                         .read_aborts
                         .get("editor-details")
@@ -646,7 +656,7 @@ impl Workspace {
             .filter(|value| (0..=1000).contains(value))
             .ok_or_else(|| "Enter a valid rewatch count.".to_string())?;
         if editor.progress != progress {
-            editor.set_progress(progress);
+            editor.edit_progress(progress);
         }
         editor.repeat = repeat;
         if editor.score_available() {
@@ -698,12 +708,13 @@ impl Workspace {
     pub(super) fn editor_basic_patch(&self, editor: &EditorState) -> EntryPatch {
         let mut basic_patch = editor.basic_patch(editor.score_available());
         if basic_patch.status.is_none()
-            && let Some(status @ ("CURRENT" | "REPEATING")) = editor.chosen_status()
+            && let Some(status @ ("CURRENT" | "REPEATING" | "COMPLETED")) = editor.chosen_status()
             && self.pending.iter().any(|change| {
                 change.media_id == editor.media_id
                     && change.conflict
                     && change.status.as_deref() == Some(status)
-                    && change.progress == Some(editor.progress)
+                    && (change.progress == Some(editor.progress)
+                        || status == "COMPLETED" && change.progress.is_none())
             })
         {
             basic_patch.status = Some(status.into());
@@ -1081,12 +1092,34 @@ impl Workspace {
         self.navigate(Route::Anime(id), window, cx);
     }
 
-    fn open_editor_episode(&mut self, path: &str, window: &Window, cx: &mut Context<Self>) {
-        if self.editor_controls_disabled() {
+    fn editor_next_file(&self, id: i64) -> Option<&LibraryFile> {
+        let editor = self
+            .editor
+            .as_ref()
+            .filter(|editor| editor.media_id == id)?;
+        self.library_files
+            .episode(id, editor.progress.checked_add(1)?)
+    }
+
+    fn open_editor_episode(
+        &mut self,
+        id: i64,
+        episode: i64,
+        path: &str,
+        generation: u64,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.editor_controls_disabled()
+            || self.generation != generation
+            || self.core.generation() != generation
+            || !self
+                .editor_next_file(id)
+                .is_some_and(|file| file.episode == Some(episode) && file.path == path)
+        {
             return;
         }
         let path = std::path::PathBuf::from(path);
-        let generation = self.generation;
         let account = self.profile.as_ref().map(|user| user.id);
         let core = self.core.clone();
         #[cfg(test)]
@@ -1110,6 +1143,7 @@ impl Workspace {
                 if !this.stopping
                     && !this.close_ready
                     && this.generation == generation
+                    && this.core.generation() == generation
                     && this.profile.as_ref().map(|user| user.id) == account
                     && let Err(error) = result
                 {
@@ -1128,10 +1162,11 @@ impl Workspace {
         let Some(editor) = self.editor.as_mut().filter(|editor| !editor.busy) else {
             return;
         };
-        editor.choose_status(status);
-        if status == "COMPLETED"
-            && editor.total().is_some()
+        let previous = editor.progress;
+        if editor.choose_status(status)
             && let Some(inputs) = self.editor_inputs.as_ref()
+            && (status == "COMPLETED"
+                || inputs.progress.read(cx).value().trim().parse::<i64>() == Ok(previous))
         {
             inputs.progress.update(cx, |input, cx| {
                 input.set_value(editor.progress.to_string(), cx)
@@ -1222,30 +1257,32 @@ impl Workspace {
                             })
                             .capture_any_mouse_down(|_, _, cx| cx.stop_propagation());
                     } else {
-                        heading = heading.focusable().cursor_pointer().on_click(cx.listener(
-                            move |this, _, window, cx| this.open_editor_detail(id, window, cx),
-                        ));
+                        heading = heading
+                            .focusable()
+                            .focus_visible(|style| style.border_1().border_color(rgb(ACCENT)))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.open_editor_detail(id, window, cx)
+                            }));
                     }
                     heading
                 })
                 .child(div().text_size(px(12.)).text_color(rgb(DIM)).child(watched)),
         );
-        if let Some(next_episode) = editor.progress.checked_add(1)
-            && let Some(file) = self
-                .library_files
-                .iter()
-                .find(|file| file.media_id == Some(id) && file.episode == Some(next_episode))
+        if let Some(file) = self.editor_next_file(id)
+            && let Some(next_episode) = file.episode
         {
             let path = file.path.clone();
+            let generation = self.generation;
             header = header.child(
                 button(
-                    "editor-play-next",
+                    format!("editor-play-next-{generation}-{id}-{next_episode}-{path}"),
                     format!("Play Ep {next_episode}"),
                     disabled,
                 )
                 .debug_selector(|| "editor-play-next".into())
                 .on_click(cx.listener(move |this, _, window, cx| {
-                    this.open_editor_episode(&path, window, cx);
+                    this.open_editor_episode(id, next_episode, &path, generation, window, cx);
                 })),
             );
         }
@@ -1689,7 +1726,10 @@ impl Workspace {
                         })
                         .capture_any_mouse_down(|_, _, cx| cx.stop_propagation());
                 } else {
-                    rec = rec.focusable().cursor_pointer();
+                    rec = rec
+                        .focusable()
+                        .focus_visible(|style| style.border_1().border_color(rgb(ACCENT)))
+                        .cursor_pointer();
                 }
                 recs = recs.child(rec);
             }
@@ -1802,44 +1842,9 @@ mod tests {
     use super::Workspace;
     use std::{path::Path, sync::Arc};
 
-    struct Platform;
-    impl kurisu_core::Platform for Platform {
-        fn open_url(&self, _: &str) -> Result<(), String> {
-            Ok(())
-        }
-        fn open_path(&self, _: &Path) -> Result<(), String> {
-            Ok(())
-        }
-        fn reveal_path(&self, _: &Path) -> Result<(), String> {
-            Ok(())
-        }
-    }
-    struct FixtureDir(std::path::PathBuf);
-    impl Drop for FixtureDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
-    fn editor_fixture() -> (kurisu_core::Core, tokio::runtime::Runtime, FixtureDir) {
-        let nonce = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let path = std::env::temp_dir().join(format!(
-            "kurisu-editor-reopen-{}-{nonce}",
-            std::process::id()
-        ));
-        let _dir = FixtureDir(path.clone());
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let core =
-            kurisu_core::Core::open(path.clone(), runtime.handle().clone(), Arc::new(Platform))
-                .unwrap();
-        (core, runtime, _dir)
-    }
+    use crate::screens::workspace_tests::fixture as editor_fixture;
+    #[cfg(feature = "fixture-runtime")]
+    use crate::screens::workspace_tests::{TestPlatform, database_fixture};
 
     fn total_entry(status: &str, progress: i64) -> ListEntry {
         ListEntry {
@@ -1948,7 +1953,7 @@ mod tests {
                 assert_eq!((editor.status.as_str(), editor.progress), ("COMPLETED", 12));
                 let patch = w.editor_basic_patch(editor);
                 assert_eq!(patch.status.as_deref(), Some("COMPLETED"));
-                assert_eq!(patch.progress, Some(12));
+                assert_eq!(patch.progress, None);
                 w.dismiss_editor(cx);
             }
         });
@@ -1980,7 +1985,40 @@ mod tests {
             assert_eq!(progress.read(cx).value(), "12");
             let patch = w.editor_basic_patch(w.editor.as_ref().unwrap());
             assert_eq!(patch.status.as_deref(), Some("COMPLETED"));
-            assert_eq!(patch.progress, Some(12));
+            assert_eq!(patch.progress, None);
+        });
+        cx.update(|window, _| window.remove_window());
+    }
+
+    #[gpui::test]
+    fn keyboard_status_movement_restores_progress_after_completed(cx: &mut gpui::TestAppContext) {
+        let (core, _runtime, _dir) = editor_fixture();
+        let (workspace, cx) = cx.add_window_view(|window, cx| {
+            Workspace::new_with_session_restore(core, window, cx, false)
+        });
+        workspace.update_in(cx, |w, window, cx| {
+            w.list.replace(vec![total_entry("CURRENT", 3)], 0);
+            w.open_editor(71, window, cx);
+            window.focus(&w.editor_status_focus, cx);
+        });
+        cx.update(|window, app| window.draw(app).clear(app));
+        cx.simulate_keystrokes("down down");
+        workspace.read_with(cx, |w, cx| {
+            let editor = w.editor.as_ref().unwrap();
+            assert_eq!((editor.status.as_str(), editor.progress), ("COMPLETED", 12));
+            assert_eq!(
+                w.editor_inputs.as_ref().unwrap().progress.read(cx).value(),
+                "12"
+            );
+        });
+        cx.simulate_keystrokes("down");
+        workspace.update_in(cx, |w, _, cx| {
+            w.read_editor_inputs(cx).unwrap();
+            let editor = w.editor.as_ref().unwrap();
+            let patch = w.editor_basic_patch(editor);
+            assert_eq!((editor.status.as_str(), editor.progress), ("PAUSED", 3));
+            assert_eq!(patch.status.as_deref(), Some("PAUSED"));
+            assert_eq!(patch.progress, None);
         });
         cx.update(|window, _| window.remove_window());
     }
@@ -2109,9 +2147,7 @@ mod tests {
             return;
         }
 
-        let (initial, runtime, dir) = editor_fixture();
-        drop(initial);
-        let db = kurisu_core::Db::open(&dir.0.join("kurisu.db")).unwrap();
+        let (dir, runtime, db) = database_fixture();
         let user = kurisu_core::User {
             id: 47,
             score_format: Some("POINT_100".into()),
@@ -2126,7 +2162,7 @@ mod tests {
             db,
             dir.0.clone(),
             runtime.handle().clone(),
-            Arc::new(Platform),
+            Arc::new(TestPlatform),
         );
         let entry = runtime
             .block_on(core.update_entry(71, Some("CURRENT".into()), Some(12), None, None))
@@ -2284,9 +2320,7 @@ mod tests {
             assert_eq!(saves, 2);
             return;
         }
-        let (old_core, runtime, dir) = editor_fixture();
-        drop(old_core);
-        let db = kurisu_core::Db::open(&dir.0.join("kurisu.db")).unwrap();
+        let (dir, runtime, db) = database_fixture();
         let user = kurisu_core::User {
             id: 47,
             score_format: Some("POINT_100".into()),
@@ -2295,9 +2329,7 @@ mod tests {
         db.replace_account("synthetic-token", &user).unwrap();
         db.upsert_media(total_entry("CURRENT", 0).media.as_ref().unwrap())
             .unwrap();
-        let core =
-            kurisu_core::Core::open(dir.0.clone(), runtime.handle().clone(), Arc::new(Platform))
-                .unwrap();
+        let core = dir.open_core(&runtime);
         let queued = runtime
             .block_on(core.update_discovery_status(71, Some(47), None, "CURRENT".into()))
             .unwrap();
@@ -2395,9 +2427,7 @@ mod tests {
             assert_eq!(saves, 1);
             return;
         }
-        let (old_core, runtime, dir) = editor_fixture();
-        drop(old_core);
-        let db = kurisu_core::Db::open(&dir.0.join("kurisu.db")).unwrap();
+        let (dir, runtime, db) = database_fixture();
         let user = kurisu_core::User {
             id: 47,
             score_format: Some("POINT_100".into()),
@@ -2407,9 +2437,7 @@ mod tests {
         let old = total_entry("CURRENT", 3);
         db.upsert_media(old.media.as_ref().unwrap()).unwrap();
         db.upsert_entry(&old).unwrap();
-        let core =
-            kurisu_core::Core::open(dir.0.clone(), runtime.handle().clone(), Arc::new(Platform))
-                .unwrap();
+        let core = dir.open_core(&runtime);
         let (workspace, cx) = cx.add_window_view(|window, cx| {
             Workspace::new_with_session_restore(core, window, cx, false)
         });
@@ -2517,9 +2545,7 @@ mod tests {
             assert!(result.success());
             return;
         }
-        let (core, runtime, dir) = editor_fixture();
-        drop(core);
-        let db = kurisu_core::Db::open(&dir.0.join("kurisu.db")).unwrap();
+        let (dir, runtime, db) = database_fixture();
         let user = kurisu_core::User {
             id: 7,
             score_format: Some("POINT_100".into()),
@@ -2529,9 +2555,7 @@ mod tests {
         let first = total_entry("CURRENT", 5);
         db.upsert_media(first.media.as_ref().unwrap()).unwrap();
         db.upsert_entry(&first).unwrap();
-        let core =
-            kurisu_core::Core::open(dir.0.clone(), runtime.handle().clone(), Arc::new(Platform))
-                .unwrap();
+        let core = dir.open_core(&runtime);
         let (workspace, cx) = cx.add_window_view(|window, cx| Workspace::new(core, window, cx));
         for _ in 0..32 {
             runtime
@@ -2611,9 +2635,7 @@ mod tests {
             assert!(result.success());
             return;
         }
-        let (core, runtime, dir) = editor_fixture();
-        drop(core);
-        let db = kurisu_core::Db::open(&dir.0.join("kurisu.db")).unwrap();
+        let (dir, runtime, db) = database_fixture();
         let user = kurisu_core::User {
             id: 7,
             score_format: Some("POINT_100".into()),
@@ -2623,9 +2645,7 @@ mod tests {
         let first = total_entry("CURRENT", 5);
         db.upsert_media(first.media.as_ref().unwrap()).unwrap();
         db.upsert_entry(&first).unwrap();
-        let core =
-            kurisu_core::Core::open(dir.0.clone(), runtime.handle().clone(), Arc::new(Platform))
-                .unwrap();
+        let core = dir.open_core(&runtime);
         let (workspace, cx) = cx.add_window_view(|window, cx| Workspace::new(core, window, cx));
         for _ in 0..32 {
             runtime
@@ -2749,7 +2769,7 @@ mod tests {
         let core = kurisu_core::Core::open(
             directory.0.clone(),
             runtime.handle().clone(),
-            Arc::new(Platform),
+            Arc::new(TestPlatform),
         )
         .unwrap();
         let (workspace, cx) = cx.add_window_view(|window, cx| Workspace::new(core, window, cx));
@@ -2798,7 +2818,7 @@ mod tests {
                 editor.basic_patch(true).status.as_deref(),
                 Some("COMPLETED")
             );
-            assert_eq!(editor.basic_patch(true).progress, Some(12));
+            assert_eq!(editor.basic_patch(true).progress, None);
             w.save_editor(window, cx);
         });
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
@@ -3640,9 +3660,7 @@ mod tests {
             std::env::var_os("KURISU_FIXTURE_GRAPHQL").is_some(),
             "The child requires the loopback fixture endpoint"
         );
-        let (core, runtime, dir) = editor_fixture();
-        drop(core);
-        let db = kurisu_core::Db::open(&dir.0.join("kurisu.db")).unwrap();
+        let (dir, runtime, db) = database_fixture();
         db.replace_account(
             "synthetic-editor-token",
             &kurisu_core::User {
@@ -3653,9 +3671,7 @@ mod tests {
         )
         .unwrap();
         drop(db);
-        let core =
-            kurisu_core::Core::open(dir.0.clone(), runtime.handle().clone(), Arc::new(Platform))
-                .unwrap();
+        let core = dir.open_core(&runtime);
         let (workspace, cx) = cx.add_window_view(|window, cx| Workspace::new(core, window, cx));
         let deadline = Instant::now() + Duration::from_secs(4);
         loop {
@@ -3796,6 +3812,12 @@ mod tests {
                     if query.contains("Viewer") {
                         return json!({"Viewer":{"id":47,"name":"Fixture","mediaListOptions":{"scoreFormat":"POINT_100"}}});
                     }
+                    if query.contains("mediaListEntry") {
+                        return json!({"Media":{"id":71,"episodes":12,"mediaListEntry":{
+                            "id":22,"mediaId":71,"status":"REPEATING","progress":11,
+                            "repeat":2,"score":70.0,"updatedAt":100
+                        }}});
+                    }
                     assert!(query.contains("SaveMediaListEntry"));
                     let before_status = statuses.next().unwrap();
                     let variables = &request["variables"];
@@ -3824,9 +3846,7 @@ mod tests {
             );
             return;
         }
-        let (core, runtime, dir) = editor_fixture();
-        drop(core);
-        let db = kurisu_core::Db::open(&dir.0.join("kurisu.db")).unwrap();
+        let (dir, runtime, db) = database_fixture();
         db.replace_account(
             "synthetic-token",
             &kurisu_core::models::User {
@@ -3841,7 +3861,7 @@ mod tests {
             db,
             dir.0.clone(),
             runtime.handle().clone(),
-            Arc::new(Platform),
+            Arc::new(TestPlatform),
         );
         let db = kurisu_core::Db::open(&dir.0.join("kurisu.db")).unwrap();
         for (index, (requested, chosen, repeat, expected_status, expected_repeat)) in [
@@ -3880,13 +3900,17 @@ mod tests {
             }
             let patch = editor.basic_patch(true);
             let saved = runtime
-                .block_on(core.update_entry_in_format(
+                .block_on(core.update_editor_entry(
                     71,
+                    kurisu_core::EntryEditTarget {
+                        account_id: Some(47),
+                        identity: editor.saved_identity(),
+                    },
                     patch.status,
                     patch.progress,
                     patch.score,
                     patch.repeat,
-                    Some(editor.saved_progress()),
+                    editor.saved_progress(),
                     Some("POINT_100".into()),
                 ))
                 .unwrap();
@@ -3983,9 +4007,7 @@ mod tests {
             assert_eq!(deletes, 1);
             return;
         }
-        let (old_core, runtime, dir) = editor_fixture();
-        drop(old_core);
-        let db = kurisu_core::Db::open(&dir.0.join("kurisu.db")).unwrap();
+        let (dir, runtime, db) = database_fixture();
         db.replace_account(
             "synthetic-original-token",
             &kurisu_core::User {
@@ -4001,9 +4023,7 @@ mod tests {
         };
         db.upsert_media(entry.media.as_ref().unwrap()).unwrap();
         db.upsert_entry(&entry).unwrap();
-        let core =
-            kurisu_core::Core::open(dir.0.clone(), runtime.handle().clone(), Arc::new(Platform))
-                .unwrap();
+        let core = dir.open_core(&runtime);
         let (workspace, cx) =
             cx.add_window_view(|window, cx| Workspace::new(core.clone(), window, cx));
         let wait_for = |cx: &mut gpui::VisualTestContext, ready: &dyn Fn(&Workspace) -> bool| {
@@ -4447,9 +4467,7 @@ mod tests {
             );
             return;
         }
-        let (initial, runtime, dir) = editor_fixture();
-        drop(initial);
-        let db = kurisu_core::Db::open(&dir.0.join("kurisu.db")).unwrap();
+        let (dir, runtime, db) = database_fixture();
         db.replace_account(
             "controlled-old-token",
             &kurisu_core::User {
@@ -4466,9 +4484,7 @@ mod tests {
         };
         db.upsert_media(entry.media.as_ref().unwrap()).unwrap();
         db.upsert_entry(&entry).unwrap();
-        let core =
-            kurisu_core::Core::open(dir.0.clone(), runtime.handle().clone(), Arc::new(Platform))
-                .unwrap();
+        let core = dir.open_core(&runtime);
         let (workspace, cx) =
             cx.add_window_view(|window, cx| Workspace::new(core.clone(), window, cx));
         let wait = |cx: &mut gpui::VisualTestContext, condition: &dyn Fn(&Workspace) -> bool| {
@@ -5026,16 +5042,14 @@ mod tests {
                 if competing {
                     assert_eq!(details["notes"], "later note");
                     assert_eq!(details["startedAt"]["month"], 12);
-                    assert_eq!(details["customLists"], json!({"Local":true}));
+                    assert_eq!(details["customLists"], json!({"Local":true,"Remote":true}));
                 } else if !matches!(case, ReturnedValues::DatesFailure) {
                     assert_eq!(details["customLists"], json!({"Remote":true}));
                 }
             }
             return;
         }
-        let (initial, runtime, dir) = editor_fixture();
-        drop(initial);
-        let db = kurisu_core::Db::open(&dir.0.join("kurisu.db")).unwrap();
+        let (dir, runtime, db) = database_fixture();
         db.replace_account(
             "controlled-token",
             &kurisu_core::User {
@@ -5052,9 +5066,7 @@ mod tests {
         );
         db.upsert_media(entry.media.as_ref().unwrap()).unwrap();
         db.upsert_entry(&entry).unwrap();
-        let core =
-            kurisu_core::Core::open(dir.0.clone(), runtime.handle().clone(), Arc::new(Platform))
-                .unwrap();
+        let core = dir.open_core(&runtime);
         let (workspace, cx) =
             cx.add_window_view(|window, cx| Workspace::new(core.clone(), window, cx));
         let wait = |cx: &mut gpui::VisualTestContext, condition: &dyn Fn(&Workspace) -> bool| {
@@ -5430,9 +5442,7 @@ mod tests {
             return;
         }
 
-        let (initial, runtime, dir) = editor_fixture();
-        drop(initial);
-        let db = kurisu_core::Db::open(&dir.0.join("kurisu.db")).unwrap();
+        let (dir, runtime, db) = database_fixture();
         db.replace_account(
             "synthetic-original-token",
             &kurisu_core::User {
@@ -5448,9 +5458,7 @@ mod tests {
         };
         db.upsert_media(entry.media.as_ref().unwrap()).unwrap();
         db.upsert_entry(&entry).unwrap();
-        let core =
-            kurisu_core::Core::open(dir.0.clone(), runtime.handle().clone(), Arc::new(Platform))
-                .unwrap();
+        let core = dir.open_core(&runtime);
         let (workspace, cx) =
             cx.add_window_view(|window, cx| Workspace::new(core.clone(), window, cx));
         let wait = |cx: &mut gpui::VisualTestContext, ready: &dyn Fn(&Workspace) -> bool| {
@@ -5990,6 +5998,7 @@ mod tests {
 
         for case in ["account", "generation", "stopping", "close_ready"] {
             workspace.update_in(cx, |w, window, cx| {
+                w.generation = w.core.generation();
                 w.stopping = false;
                 w.close_ready = false;
                 w.global_error.clear();
@@ -6041,12 +6050,20 @@ mod tests {
             w.open_editor(71, window, cx);
             w.cancel_reads("editor-recs");
             w.editor.as_mut().unwrap().busy = true;
-            w.open_editor_episode("/controlled/ep4.mkv", window, cx);
+            let generation = w.generation;
+            w.open_editor_episode(71, 4, "/controlled/ep4.mkv", generation, window, cx);
             w.editor.as_mut().unwrap().busy = false;
             w.close_ready = true;
-            w.open_editor_episode("/controlled/ep4.mkv", window, cx);
+            w.open_editor_episode(71, 4, "/controlled/ep4.mkv", generation, window, cx);
             w.close_ready = false;
         });
+        assert_eq!(opened.lock().unwrap().len(), before);
+
+        workspace.update_in(cx, |w, window, cx| {
+            w.library_files.clear();
+            w.open_editor_episode(71, 4, "/controlled/ep4.mkv", w.generation, window, cx);
+        });
+        settle(cx);
         assert_eq!(opened.lock().unwrap().len(), before);
 
         cx.update(|window, _| window.remove_window());
@@ -6169,9 +6186,7 @@ mod tests {
             assert_eq!(reads, 2);
             return;
         }
-        let (initial, runtime, dir) = editor_fixture();
-        drop(initial);
-        let db = kurisu_core::Db::open(&dir.0.join("kurisu.db")).unwrap();
+        let (dir, runtime, db) = database_fixture();
         let user = kurisu_core::User {
             id: 47,
             score_format: Some("POINT_100".into()),
@@ -6186,7 +6201,7 @@ mod tests {
             db,
             dir.0.clone(),
             runtime.handle().clone(),
-            Arc::new(Platform),
+            Arc::new(TestPlatform),
         );
         let (workspace, cx) = cx.add_window_view(|window, cx| {
             Workspace::new_with_session_restore(core, window, cx, false)
@@ -6277,11 +6292,17 @@ mod tests {
         let (workspace, cx) = tc.add_window_view(|window, cx| {
             Workspace::new_with_session_restore(core, window, cx, false)
         });
-        for status in ["CURRENT", "REPEATING"] {
+        for status in ["CURRENT", "REPEATING", "COMPLETED"] {
+            let mut entry = total_entry(status, 3);
+            if status == "COMPLETED" {
+                entry.media.as_mut().unwrap().episodes = None;
+            }
             let pending_conflict = || kurisu_core::models::PendingChange {
+                account_id: 7,
+                revision: String::new(),
                 media_id: 71,
                 title: "Show".into(),
-                progress: Some(3),
+                progress: (status != "COMPLETED").then_some(3),
                 status: Some(status.into()),
                 score: None,
                 repeat: None,
@@ -6300,12 +6321,12 @@ mod tests {
                     ..Default::default()
                 });
                 w.offline = true;
-                w.list.replace(vec![total_entry(status, 3)], 0);
+                w.list.replace(vec![entry.clone()], 0);
                 w.pending = vec![pending_conflict()];
                 w.close_editor(cx);
                 w.open_editor(71, window, cx);
                 w.cancel_reads("editor-recs");
-                w.editor.as_mut().unwrap().choose_status(status);
+                w.choose_editor_status(status, cx);
                 let editor = w.editor.as_ref().unwrap();
                 assert!(editor.basic_patch(editor.score_available()).is_empty());
                 assert!(w.editor_is_dirty(editor));
@@ -6326,12 +6347,12 @@ mod tests {
                 w.cancel_barrier(window, cx);
                 w.resume_after_close(window, cx);
                 w.editor_drafts.clear();
-                w.list.replace(vec![total_entry(status, 3)], 0);
+                w.list.replace(vec![entry.clone()], 0);
                 w.pending = vec![pending_conflict()];
                 w.close_editor(cx);
                 w.open_editor(71, window, cx);
                 w.cancel_reads("editor-recs");
-                w.editor.as_mut().unwrap().choose_status(status);
+                w.choose_editor_status(status, cx);
                 w.set_profile_at(None, w.generation + 1, window, cx);
                 assert!(w.editor_drafts.contains_key(&7));
             });
@@ -6362,9 +6383,7 @@ mod tests {
             assert!(status.success());
             return;
         }
-        let (initial, runtime, dir) = editor_fixture();
-        drop(initial);
-        let db = kurisu_core::Db::open(&dir.0.join("kurisu.db")).unwrap();
+        let (dir, runtime, db) = database_fixture();
         let user = kurisu_core::User {
             id: 47,
             name: "Offline".into(),
@@ -6376,9 +6395,7 @@ mod tests {
         let entry = total_entry("CURRENT", 3);
         db.upsert_media(entry.media.as_ref().unwrap()).unwrap();
         db.upsert_entry(&entry).unwrap();
-        let core =
-            kurisu_core::Core::open(dir.0.clone(), runtime.handle().clone(), Arc::new(Platform))
-                .unwrap();
+        let core = dir.open_core(&runtime);
         let (workspace, cx) = cx.add_window_view(|window, cx| {
             Workspace::new_with_session_restore(core.clone(), window, cx, false)
         });
@@ -6690,6 +6707,66 @@ mod tests {
         cx.update(|window, _| window.remove_window());
         drop(workspace);
         drop(core);
+        drop(runtime);
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn remote_crlf_notes_do_not_block_offline_progress_save(cx: &mut gpui::TestAppContext) {
+        let (core, runtime, _dir) = editor_fixture();
+        let (workspace, cx) = cx.add_window_view(|window, cx| Workspace::new(core, window, cx));
+        workspace.update_in(cx, |w, window, cx| {
+            w.profile = Some(kurisu_core::User {
+                id: 7,
+                score_format: Some("POINT_100".into()),
+                ..Default::default()
+            });
+            w.offline = true;
+            w.list.replace(vec![total_entry("CURRENT", 3)], 0);
+            w.open_editor(71, window, cx);
+            let details = kurisu_core::models::EntryDetails {
+                notes: "a\r\nb".into(),
+                ..Default::default()
+            };
+            super::set_detail_inputs(w.editor_inputs.as_ref().unwrap(), &details, cx);
+            w.editor.as_mut().unwrap().apply_details(details);
+            assert_eq!(
+                w.editor_inputs.as_ref().unwrap().notes.read(cx).value(),
+                "a\nb"
+            );
+
+            w.editor_inputs
+                .as_ref()
+                .unwrap()
+                .progress
+                .update(cx, |input, cx| input.set_value("4", cx));
+            w.read_editor_inputs(cx).unwrap();
+            assert_eq!(w.editor.as_ref().unwrap().details_patch().notes, None);
+            assert!(w.editor.as_ref().unwrap().details_patch().is_empty());
+
+            w.save_editor(window, cx);
+            assert_eq!(w.editor.as_ref().unwrap().error, "");
+            assert!(w.editor.as_ref().unwrap().busy);
+
+            w.editor.as_mut().unwrap().busy = false;
+            w.editor_inputs
+                .as_ref()
+                .unwrap()
+                .notes
+                .update(cx, |input, cx| input.set_value("a\r\nb\r\nc", cx));
+            w.read_editor_inputs(cx).unwrap();
+            assert_eq!(
+                w.editor.as_ref().unwrap().details_patch().notes.as_deref(),
+                Some("a\nb\nc")
+            );
+            w.save_editor(window, cx);
+            assert_eq!(
+                w.editor.as_ref().unwrap().error,
+                "Reconnect to AniList before saving notes, dates or custom lists."
+            );
+        });
+        cx.update(|window, _| window.remove_window());
+        drop(workspace);
         drop(runtime);
         cx.run_until_parked();
     }

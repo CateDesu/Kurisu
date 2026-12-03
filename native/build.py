@@ -144,10 +144,10 @@ def latest_stable(releases):
         if draft is not False or prerelease is not False:
             continue
         tag = release.get("tag_name") if "tag_name" in release else release.get("tagName", "")
-        if not isinstance(tag, str):
+        if not isinstance(tag, str) or not tag.startswith("v"):
             continue
         try:
-            versions.append(validate_version(tag.removeprefix("v")))
+            versions.append(validate_version(tag[1:]))
         except ValueError:
             continue
     if not versions:

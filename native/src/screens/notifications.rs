@@ -148,6 +148,7 @@ impl Workspace {
     fn load_notifications(&mut self, more: bool, window: &Window, cx: &mut Context<Self>) {
         if self.stopping
             || self.writes_fenced()
+            || self.core.generation() != self.generation
             || self.profile.is_none()
             || self.notifications.loading
             || self.notifications.marking
@@ -174,9 +175,7 @@ impl Workspace {
         cx.spawn_in(window, async move |this, cx| {
             let result = joined(job.await);
             let _ = this.update_in(cx, |this, _, cx| {
-                if this.stopping
-                    || this.generation != generation
-                    || this.profile.as_ref().map(|user| user.id) != account
+                if !this.read_scope_current(generation, account)
                     || this.notifications.request != request
                 {
                     return;
@@ -274,6 +273,7 @@ impl Workspace {
                 if !this.stopping
                     && !this.close_ready
                     && this.generation == generation
+                    && this.core.generation() == generation
                     && this.profile.as_ref().map(|user| user.id) == account
                     && let Err(error) = joined(result)
                 {
@@ -665,11 +665,11 @@ mod tests {
     fn notification_retry_keeps_rows_and_unread_until_correct_page(tc: &mut gpui::TestAppContext) {
         use std::time::{Duration, Instant};
 
-        use kurisu_core::{Core, Db, User};
+        use kurisu_core::{Core, User};
         use serde_json::json;
 
         use crate::screens::fixture_server::{child_gate, serve};
-        use crate::screens::workspace_tests::{TestPlatform, fixture};
+        use crate::screens::workspace_tests::{TestPlatform, database_fixture};
 
         const CHILD: &str = "KURISU_NOTIFICATIONS_TEST_CHILD";
         if child_gate(CHILD).is_none() {
@@ -726,9 +726,7 @@ mod tests {
             return;
         }
 
-        let (seed, runtime, dir) = fixture();
-        drop(seed);
-        let db = Db::open(&dir.0.join("kurisu.db")).unwrap();
+        let (dir, runtime, db) = database_fixture();
         let user = User {
             id: 7,
             name: "Fixture".into(),
@@ -1140,9 +1138,10 @@ mod tests {
             kind: "ACTIVITY_MESSAGE".into(),
             ..Default::default()
         };
-        for case in ["close_ready", "stopping", "visible"] {
+        for case in ["close_ready", "stopping", "core_generation", "visible"] {
             let (tx, rx) = tokio::sync::oneshot::channel();
             view.update_in(cx, |w, win, cx| {
+                w.generation = w.core.generation();
                 w.stopping = false;
                 w.close_ready = false;
                 w.notifications.error.clear();
@@ -1156,6 +1155,10 @@ mod tests {
                 match case {
                     "close_ready" => w.close_ready = true,
                     "stopping" => w.stopping = true,
+                    "core_generation" => {
+                        w.core.begin_login_intent();
+                        assert_ne!(w.generation, w.core.generation());
+                    }
                     _ => {}
                 }
             });

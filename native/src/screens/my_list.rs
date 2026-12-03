@@ -901,6 +901,7 @@ impl Workspace {
                         .role(gpui::Role::Button)
                         .aria_label("Find something to watch")
                         .focusable()
+                        .focus_visible(|style| style.border_1().border_color(rgb(ACCENT)))
                         .tab_stop(true)
                         .cursor_pointer()
                         .mt(px(20.))
@@ -1099,7 +1100,11 @@ fn render_list_row(
         .id(format!("stepper-{id}"))
         .debug_selector(move || format!("stepper-{id}"))
         .tab_stop(!stepper_locked)
-        .when(!stepper_locked, |stepper| stepper.focusable())
+        .when(!stepper_locked, |stepper| {
+            stepper
+                .focusable()
+                .focus_visible(|style| style.border_1().border_color(rgb(ACCENT)))
+        })
         .on_key_down(move |event, window, app| {
             let delta = match event.keystroke.key.as_str() {
                 "left" | "down" | "arrowleft" | "arrowdown" => -1,
@@ -1340,9 +1345,6 @@ mod tests {
         VisualTestContext,
     };
     use kurisu_core::models::{Media, User};
-    use kurisu_core::{Core, Platform};
-    use std::path::{Path, PathBuf};
-    use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
     fn sync_status_uses_production_age_boundaries() {
@@ -1363,49 +1365,7 @@ mod tests {
         }
     }
 
-    struct TestPlatform;
-
-    impl Platform for TestPlatform {
-        fn open_url(&self, _: &str) -> Result<(), String> {
-            Ok(())
-        }
-        fn open_path(&self, _: &Path) -> Result<(), String> {
-            Ok(())
-        }
-        fn reveal_path(&self, _: &Path) -> Result<(), String> {
-            Ok(())
-        }
-    }
-
-    struct FixtureDir(PathBuf);
-
-    impl Drop for FixtureDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
-    fn fixture() -> (Core, tokio::runtime::Runtime, FixtureDir) {
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let path = std::env::temp_dir().join(format!(
-            "kurisu-native-list-select-{}-{nonce}",
-            std::process::id()
-        ));
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let core = Core::open(
-            path.clone(),
-            runtime.handle().clone(),
-            Arc::new(TestPlatform),
-        )
-        .unwrap();
-        (core, runtime, FixtureDir(path))
-    }
+    use crate::screens::workspace_tests::fixture;
 
     fn press(cx: &mut VisualTestContext, key: &str) {
         let os = cx.update(|_, app| app.platform_info().os);

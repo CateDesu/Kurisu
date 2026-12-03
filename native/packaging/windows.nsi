@@ -284,7 +284,9 @@ Function RollbackStagedSwap
   ${If} $PlacedUninstaller == 1
     !insertmacro RollbackSingleFile "uninstall.exe" $BackedUpUninstaller $PlacedUninstaller
   ${EndIf}
-  !insertmacro RollbackSingleFile "kurisu.exe" $BackedUpExe $PlacedExe
+  ${If} $PlacedExe == 1
+    !insertmacro RollbackSingleFile "kurisu.exe" $BackedUpExe $PlacedExe
+  ${EndIf}
   ${If} $RestoreFailed == 0
     Call RestoreRegistration
   ${EndIf}
@@ -307,7 +309,7 @@ FunctionEnd
 !macroend
 
 !macro PlaceStagedFile Name PlacedVar
-  System::Call 'kernel32::MoveFileExW(w "$INSTDIR\.kurisu-install.tmp\${Name}", w "$INSTDIR\${Name}", i 1) i .r0'
+  System::Call 'kernel32::MoveFileExW(w "$INSTDIR\.kurisu-install.tmp\${Name}", w "$INSTDIR\${Name}", i 9) i .r0'
   ${If} $0 == 0
     Call RollbackStagedSwap
   ${EndIf}
@@ -327,7 +329,39 @@ FunctionEnd
   !insertmacro PlaceStagedFile "${Name}" ${PlacedVar}
 !macroend
 
-; Probe targets with FILE_SHARE_READ before staging; same-volume MoveFileExW swaps staged payloads only after extraction completes.
+!macro CopySwapBackup Name BackedUpVar
+  ${If} ${FileExists} "$INSTDIR\${Name}"
+    System::Call 'kernel32::CopyFileW(w "$INSTDIR\${Name}", w "$INSTDIR\.kurisu-install.tmp\${Name}.bak", i 1) i .r0'
+    ${If} $0 == 0
+      !insertmacro CleanStagingDir ""
+      !insertmacro FailWithMessage "" "Kurisu could not back up ${Name}. Close programs using this installation and check the folder permissions, then retry."
+    ${EndIf}
+    StrCpy ${BackedUpVar} 1
+  ${EndIf}
+!macroend
+
+!macro DirectoryIdentity Path Result
+  StrCpy ${Result} ""
+  System::Call 'kernel32::CreateFileW(w "${Path}", i 0, i 7, p 0, i 3, i 0x02000000, p 0) p .r0'
+  ${If} $0 != -1
+    System::Alloc 24
+    Pop $1
+    System::Call 'kernel32::GetFileInformationByHandleEx(p r0, i 18, p r1, i 24) i .r2'
+    ${If} $2 != 0
+      System::Call '*$1(l .r2, l .r3, l .r4)'
+      ${If} $3 != 0
+      ${OrIf} $4 != 0
+        ${If} $3 != -1
+        ${OrIf} $4 != -1
+          StrCpy ${Result} "$2/$3/$4"
+        ${EndIf}
+      ${EndIf}
+    ${EndIf}
+    System::Free $1
+    System::Call 'kernel32::CloseHandle(p r0)'
+  ${EndIf}
+!macroend
+
 !macro CheckWritableTarget Path Message
   System::Call 'kernel32::CreateFileW(w "${Path}", i 0x40000000, i 1, p 0, i 3, i 0x80, p 0) p .r0 ?e'
   Pop $1
@@ -337,6 +371,42 @@ FunctionEnd
     ${EndIf}
   ${Else}
     System::Call 'kernel32::CloseHandle(p r0)'
+  ${EndIf}
+!macroend
+
+!macro CheckCandidateRemovableFile Path Name
+  System::Call 'kernel32::GetFileAttributesW(w "${Path}") i .r0 ?e'
+  Pop $1
+  ${If} $0 != -1
+    IntOp $0 $0 & 0x11
+    ${If} $0 != 0
+      DetailPrint "Could not remove the previous Kurisu Native ${Name}. Its registration was kept."
+      Goto candidate_cleanup_done
+    ${EndIf}
+  ${ElseIf} $1 != 2
+  ${AndIf} $1 != 3
+    DetailPrint "Could not remove the previous Kurisu Native ${Name}. Its registration was kept."
+    Goto candidate_cleanup_done
+  ${EndIf}
+  System::Call 'kernel32::CreateFileW(w "${Path}", i 0x10000, i 7, p 0, i 3, i 0, p 0) p .r0 ?e'
+  Pop $1
+  ${If} $0 != -1
+    System::Call 'kernel32::CloseHandle(p r0)'
+  ${ElseIf} $1 != 2
+  ${AndIf} $1 != 3
+    DetailPrint "Could not remove the previous Kurisu Native ${Name}. Its registration was kept."
+    Goto candidate_cleanup_done
+  ${EndIf}
+!macroend
+
+!macro RemoveCandidateFile Path Name
+  System::Call 'kernel32::DeleteFileW(w "${Path}") i .r0 ?e'
+  Pop $1
+  ${If} $0 == 0
+  ${AndIf} $1 != 2
+  ${AndIf} $1 != 3
+    DetailPrint "Could not remove the previous Kurisu Native ${Name}. Its registration was kept."
+    Goto candidate_cleanup_done
   ${EndIf}
 !macroend
 
@@ -404,15 +474,9 @@ Section "Kurisu"
   StrCpy $PlacedNotices 0
   StrCpy $BackedUpIcon 0
   StrCpy $PlacedIcon 0
-  ; Finish the backup before the swap marker makes it eligible for recovery.
-  ${If} ${FileExists} "$INSTDIR\uninstall.exe"
-    System::Call 'kernel32::CopyFileW(w "$INSTDIR\uninstall.exe", w "$INSTDIR\.kurisu-install.tmp\uninstall.exe.bak", i 1) i .r0'
-    ${If} $0 == 0
-      !insertmacro CleanStagingDir ""
-      !insertmacro FailWithMessage "" "Kurisu could not back up its uninstaller. Close programs using this installation and check the folder permissions, then retry. The program and its registration have not been replaced."
-    ${EndIf}
-    StrCpy $BackedUpUninstaller 1
-  ${EndIf}
+  ; Finish backups before the marker makes them eligible for recovery.
+  !insertmacro CopySwapBackup "kurisu.exe" $BackedUpExe
+  !insertmacro CopySwapBackup "uninstall.exe" $BackedUpUninstaller
   ClearErrors
   FileOpen $0 "$INSTDIR\.kurisu-install.tmp\.swapping" w
   ${If} ${Errors}
@@ -420,7 +484,10 @@ Section "Kurisu"
     !insertmacro FailWithMessage "" "Kurisu could not prepare its installation folder. Close programs using the installation folder and check its permissions, then run the installer again. The program and its registration have not been replaced."
   ${EndIf}
   FileClose $0
-  !insertmacro SwapStagedFile "kurisu.exe" $BackedUpExe $PlacedExe
+  ${If} $BackedUpExe == 0
+    !insertmacro RecordAbsentFile "kurisu.exe"
+  ${EndIf}
+  !insertmacro PlaceStagedFile "kurisu.exe" $PlacedExe
   ${If} $BackedUpUninstaller == 0
     !insertmacro RecordAbsentFile "uninstall.exe"
   ${EndIf}
@@ -438,17 +505,62 @@ Section "Kurisu"
   ${EndIf}
   !insertmacro CleanStagingDir ""
   ${If} $CandidateDir == "$LOCALAPPDATA\Programs\Kurisu Native"
-    Delete "$CandidateDir\kurisu-native.exe"
-    Delete "$CandidateDir\LICENSE"
-    Delete "$CandidateDir\THIRD_PARTY_NOTICES.txt"
-    Delete "$CandidateDir\uninstall.exe"
-    RMDir "$CandidateDir"
-    Delete "$SMPROGRAMS\Kurisu Native.lnk"
+    StrCpy $0 "$SMPROGRAMS\Kurisu Native.lnk"
+    StrCpy $1 "$CandidateDir\kurisu-native.exe"
+    Call IsOwnedShortcut
+    StrCpy $7 $0
+    ${If} $7 == -1
+      DetailPrint "Could not read the previous Kurisu Native shortcut. Its registration was kept."
+      Goto candidate_cleanup_done
+    ${EndIf}
+    !insertmacro DirectoryIdentity "$CandidateDir" $5
+    ${If} $5 == ""
+      System::Call 'kernel32::GetFileAttributesW(w "$CandidateDir") i .r0 ?e'
+      Pop $1
+      ${If} $0 != -1
+        Goto candidate_identity_unavailable
+      ${EndIf}
+      ${If} $1 != 2
+      ${AndIf} $1 != 3
+        Goto candidate_identity_unavailable
+      ${EndIf}
+    ${Else}
+      !insertmacro DirectoryIdentity "$INSTDIR" $6
+      ${If} $6 == ""
+        Goto candidate_identity_unavailable
+      ${EndIf}
+    ${EndIf}
+    ; Preflight owned candidate files before deleting any of them.
+    ${If} $7 == 1
+      !insertmacro CheckCandidateRemovableFile "$SMPROGRAMS\Kurisu Native.lnk" "shortcut"
+    ${EndIf}
+    ${If} $5 != ""
+    ${AndIf} $5 != $6
+      !insertmacro CheckCandidateRemovableFile "$CandidateDir\kurisu-native.exe" "executable"
+      !insertmacro CheckCandidateRemovableFile "$CandidateDir\uninstall.exe" "uninstaller"
+      !insertmacro CheckCandidateRemovableFile "$CandidateDir\LICENSE" "license"
+      !insertmacro CheckCandidateRemovableFile "$CandidateDir\THIRD_PARTY_NOTICES.txt" "notices"
+    ${EndIf}
+    ${If} $7 == 1
+      !insertmacro RemoveCandidateFile "$SMPROGRAMS\Kurisu Native.lnk" "shortcut"
+    ${EndIf}
+    ${If} $5 != ""
+    ${AndIf} $5 != $6
+      !insertmacro RemoveCandidateFile "$CandidateDir\LICENSE" "license"
+      !insertmacro RemoveCandidateFile "$CandidateDir\THIRD_PARTY_NOTICES.txt" "notices"
+      !insertmacro RemoveCandidateFile "$CandidateDir\kurisu-native.exe" "executable"
+      !insertmacro RemoveCandidateFile "$CandidateDir\uninstall.exe" "uninstaller"
+      RMDir "$CandidateDir"
+    ${EndIf}
     SetRegView 32
     DeleteRegKey HKCU "Software\Kurisu Native"
     DeleteRegKey HKCU "${CANDIDATEKEY}"
     SetRegView 64
   ${EndIf}
+  Goto candidate_cleanup_done
+  candidate_identity_unavailable:
+  DetailPrint "Could not verify the previous Kurisu Native installation. Its registration was kept."
+  candidate_cleanup_done:
   Call CloseInstallerMutex
 SectionEnd
 
@@ -528,52 +640,92 @@ Function un.CheckRegistrationOwner
   ${EndIf}
 FunctionEnd
 
-; FILE_ID_INFO also identifies an in-place uninstaller reached through an alias.
-!macro UninstallFileIdentity Path Result
-  StrCpy ${Result} ""
-  System::Call 'kernel32::CreateFileW(w "${Path}", i 0, i 7, p 0, i 3, i 0, p 0) p .r0'
+!macro CheckRemovablePath Path AttrMessage LockMessage
+  System::Call 'kernel32::GetFileAttributesW(w "${Path}") i .r0 ?e'
+  Pop $1
   ${If} $0 != -1
-    System::Alloc 24
-    Pop $1
-    System::Call 'kernel32::GetFileInformationByHandleEx(p r0, i 18, p r1, i 24) i .r2'
-    ${If} $2 != 0
-      System::Call '*$1(l .r2, l .r3, l .r4)'
-      ${If} $3 != 0
-      ${OrIf} $4 != 0
-        StrCpy ${Result} "$2/$3/$4"
-      ${EndIf}
+    IntOp $0 $0 & 0x11
+    ${If} $0 != 0
+      !insertmacro FailWithMessage "un." "${AttrMessage}"
     ${EndIf}
-    System::Free $1
-    System::Call 'kernel32::CloseHandle(p r0)'
+  ${ElseIf} $1 != 2
+  ${AndIf} $1 != 3
+    !insertmacro FailWithMessage "un." "${LockMessage}"
   ${EndIf}
-!macroend
-
-Function un.RequireInPlaceUninstaller
-  GetFullPathName /SHORT $5 "$EXEPATH"
-  GetFullPathName /SHORT $6 "$INSTDIR\uninstall.exe"
-  ${If} $5 == ""
-  ${OrIf} $5 != $6
-    !insertmacro UninstallFileIdentity "$EXEPATH" $5
-    !insertmacro UninstallFileIdentity "$INSTDIR\uninstall.exe" $6
-    ${If} $5 == ""
-    ${OrIf} $5 != $6
-      !insertmacro FailWithMessage "un." "Kurisu could not remove its uninstaller. Close programs using the installation folder and retry uninstalling."
-    ${EndIf}
-  ${EndIf}
-FunctionEnd
-
-!macro CheckRemovableFile Name
-  System::Call 'kernel32::CreateFileW(w "$INSTDIR\${Name}", i 0x10000, i 7, p 0, i 3, i 0, p 0) p .r0 ?e'
+  System::Call 'kernel32::CreateFileW(w "${Path}", i 0x10000, i 7, p 0, i 3, i 0, p 0) p .r0 ?e'
   Pop $1
   ${If} $0 != -1
     System::Call 'kernel32::CloseHandle(p r0)'
   ${ElseIf} $1 != 2
   ${AndIf} $1 != 3
-    !if "${Name}" == "uninstall.exe"
-      Call un.RequireInPlaceUninstaller
-    !else
-      !insertmacro FailWithMessage "un." "Kurisu could not remove $INSTDIR\${Name}. Close programs using the installation folder and retry uninstalling."
-    !endif
+    !insertmacro FailWithMessage "un." "${LockMessage}"
+  ${EndIf}
+!macroend
+
+!macro CheckRemovableFile Name
+  !insertmacro CheckRemovablePath "$INSTDIR\${Name}" "Kurisu could not remove $INSTDIR\${Name}. Check its file attributes and retry uninstalling." "Kurisu could not remove $INSTDIR\${Name}. Close programs using the installation folder and retry uninstalling."
+!macroend
+
+!macro CheckRemovableShortcut Path
+  StrCpy $0 "${Path}"
+  StrCpy $1 "$INSTDIR\kurisu.exe"
+  Call un.IsOwnedShortcut
+  ${If} $0 == -1
+    !insertmacro FailWithMessage "un." "Kurisu could not verify ${Path}. Close programs using the shortcut and retry uninstalling."
+  ${ElseIf} $0 == 1
+    !insertmacro CheckRemovablePath "${Path}" "Kurisu could not remove ${Path}. Check its file attributes and retry uninstalling." "Kurisu could not remove ${Path}. Close programs using the shortcut and retry uninstalling."
+  ${EndIf}
+!macroend
+
+!macro RemoveUninstallFile Path
+  System::Call 'kernel32::DeleteFileW(w "${Path}")'
+  System::Call 'kernel32::GetFileAttributesW(w "${Path}") i .r0 ?e'
+  Pop $1
+  ${If} $0 != -1
+    StrCpy $1 0
+  ${EndIf}
+  ${If} $1 != 2
+  ${AndIf} $1 != 3
+    !insertmacro FailWithMessage "un." "Kurisu could not remove ${Path}. Close programs using the file and retry uninstalling."
+  ${EndIf}
+!macroend
+
+!macro RemoveOwnedShortcut Path
+  StrCpy $0 "${Path}"
+  StrCpy $1 "$INSTDIR\kurisu.exe"
+  Call un.IsOwnedShortcut
+  ${If} $0 == -1
+    !insertmacro FailWithMessage "un." "Kurisu could not verify ${Path}. Close programs using the shortcut and retry uninstalling."
+  ${ElseIf} $0 == 1
+    !insertmacro RemoveUninstallFile "${Path}"
+  ${EndIf}
+!macroend
+
+!macro CheckRemovableKey Path
+  System::Call 'advapi32::RegOpenKeyExW(p 0x80000001, w "${Path}", i 0, i 0x10109, *p .r1) i .r0'
+  ${If} $0 == 0
+    System::Call 'advapi32::RegCloseKey(p r1)'
+  ${ElseIf} $0 != 2
+    !insertmacro FailWithMessage "un." "Kurisu could not remove its uninstall registration. Check registry permissions and retry uninstalling."
+  ${EndIf}
+!macroend
+
+!macro RemoveUninstallKey Path
+  DeleteRegKey HKCU "${Path}"
+  StrCpy $RegPath "${Path}"
+  StrCpy $RegFailed 0
+  Call un.OpenRegistrationKey
+  ${If} $RegKey != 0
+    StrCpy $RegFailed 1
+  ${EndIf}
+  Call un.CloseRegistrationKey
+  ${If} $RegFailed != 0
+    System::Call 'kernel32::GetModuleFileNameW(p 0, w .r1, i ${NSIS_MAX_STRLEN}) i .r0'
+    ${If} $0 > 0
+    ${AndIf} $0 < ${NSIS_MAX_STRLEN}
+      System::Call 'kernel32::CopyFileW(w r1, w "$INSTDIR\uninstall.exe", i 1)'
+    ${EndIf}
+    !insertmacro FailWithMessage "un." "Kurisu could not remove its uninstall registration. Check registry permissions and retry uninstalling."
   ${EndIf}
 !macroend
 
@@ -589,6 +741,12 @@ Section "Uninstall"
   !insertmacro CheckRemovableFile "LICENSE"
   !insertmacro CheckRemovableFile "THIRD_PARTY_NOTICES.txt"
   !insertmacro CheckRemovableFile "uninstall.exe"
+  ${If} $OwnsRegistration == 1
+    !insertmacro CheckRemovableShortcut "$SMPROGRAMS\Kurisu.lnk"
+    !insertmacro CheckRemovableShortcut "$DESKTOP\Kurisu.lnk"
+    !insertmacro CheckRemovableKey "${PRODUCTKEY}"
+    !insertmacro CheckRemovableKey "${UNINSTKEY}"
+  ${EndIf}
   ClearErrors
   Delete "$INSTDIR\kurisu.exe"
   ${If} ${Errors}
@@ -600,15 +758,14 @@ Section "Uninstall"
   ${If} ${Errors}
     !insertmacro FailWithMessage "un." "Kurisu could not remove all program files. Close programs using the installation folder and retry uninstalling."
   ${EndIf}
-  Delete "$INSTDIR\uninstall.exe"
-  ${If} ${Errors}
-    Call un.RequireInPlaceUninstaller
-  ${EndIf}
   ${If} $OwnsRegistration == 1
-    Delete "$SMPROGRAMS\Kurisu.lnk"
-    Delete "$DESKTOP\Kurisu.lnk"
-    DeleteRegKey HKCU "${PRODUCTKEY}"
-    DeleteRegKey HKCU "${UNINSTKEY}"
+    !insertmacro RemoveOwnedShortcut "$SMPROGRAMS\Kurisu.lnk"
+    !insertmacro RemoveOwnedShortcut "$DESKTOP\Kurisu.lnk"
+  ${EndIf}
+  !insertmacro RemoveUninstallFile "$INSTDIR\uninstall.exe"
+  ${If} $OwnsRegistration == 1
+    !insertmacro RemoveUninstallKey "${PRODUCTKEY}"
+    !insertmacro RemoveUninstallKey "${UNINSTKEY}"
   ${EndIf}
   RMDir "$INSTDIR"
   Call un.CloseInstallerMutex

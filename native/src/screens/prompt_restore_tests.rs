@@ -50,12 +50,7 @@ fn restored_prompt(cx: &mut TestAppContext, mode: &str) {
     })
     .unwrap();
     drop(first);
-    let core = Core::open(
-        dir.0.clone(),
-        runtime.handle().clone(),
-        Arc::new(TestPlatform),
-    )
-    .unwrap();
+    let core = dir.open_core(&runtime);
     let (workspace, cx) = cx.add_window_view(|win, cx| Workspace::new(core.clone(), win, cx));
     wait(cx, &runtime, |_| gate.with_extension("started").exists());
     assert!(workspace.read_with(cx, |w, _| w.restoring_session && w.profile.is_none()));
@@ -321,12 +316,7 @@ fn reconnect_account_recovers_dropped_tracking_ask_and_rejects_dismissed_replay(
     })
     .unwrap();
     drop(first);
-    let core = Core::open(
-        dir.0.clone(),
-        runtime.handle().clone(),
-        Arc::new(TestPlatform),
-    )
-    .unwrap();
+    let core = dir.open_core(&runtime);
     core.emit(EventKind::TrackingAsk(tracking_fixture(4)));
     let expected = retained_prompt(&core);
     let (workspace, cx) = cx.add_window_view(|win, cx| {
@@ -395,12 +385,7 @@ fn quit_pending_auth(cx: &mut TestAppContext, mode: &str) {
     )
     .unwrap();
     drop(first);
-    let core = Core::open(
-        dir.0.clone(),
-        runtime.handle().clone(),
-        Arc::new(TestPlatform),
-    )
-    .unwrap();
+    let core = dir.open_core(&runtime);
     let login = mode == "quit-login";
     let (workspace, cx) = cx.add_window_view(|win, cx| {
         Workspace::new_with_session_restore(core.clone(), win, cx, !login)
@@ -503,9 +488,7 @@ fn pending_editor_fixture() -> (
     User,
     ListEntry,
 ) {
-    let (initial, runtime, dir) = fixture();
-    drop(initial);
-    let db = kurisu_core::Db::open(&dir.0.join("kurisu.db")).unwrap();
+    let (dir, runtime, db) = database_fixture();
     let user = User {
         id: 7,
         offline: true,
@@ -518,12 +501,7 @@ fn pending_editor_fixture() -> (
     db.replace_account("synthetic-token", &user).unwrap();
     db.upsert_media(entry.media.as_ref().unwrap()).unwrap();
     db.upsert_entry(&entry).unwrap();
-    let core = Core::open(
-        dir.0.clone(),
-        runtime.handle().clone(),
-        Arc::new(TestPlatform),
-    )
-    .unwrap();
+    let core = dir.open_core(&runtime);
     (core, runtime, dir, db, user, entry)
 }
 

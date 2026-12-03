@@ -769,6 +769,7 @@ impl Workspace {
                     && !this.close_ready
                     && !this.restart_pending
                     && this.generation == generation
+                    && this.core.generation() == generation
                     && this.profile.as_ref().map(|user| user.id) == account
                     && this.settings.update_request == request
                     && this
@@ -1770,6 +1771,22 @@ mod tests {
         view.read_with(cx, |w, _| {
             assert_eq!(w.settings.update_error, "browser failed")
         });
+
+        let (tx, rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
+        view.update_in(cx, |w, win, cx| {
+            w.settings.update_error.clear();
+            w.open_settings_update_release_with(
+                "v2.1.0".into(),
+                async move { rx.await.unwrap() },
+                win,
+                cx,
+            );
+            w.core.begin_login_intent();
+            assert_ne!(w.generation, w.core.generation());
+        });
+        tx.send(Err("stale browser failure".into())).unwrap();
+        settle(cx, &runtime);
+        view.read_with(cx, |w, _| assert!(w.settings.update_error.is_empty()));
 
         view.update_in(cx, |w, _, cx| {
             w.restoring_session = false;

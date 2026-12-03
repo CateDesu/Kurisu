@@ -60,7 +60,7 @@ jobs:
             echo "Release workflow call requires a full source-ref commit" >&2
             exit 1
           fi
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.source-ref || github.sha }}
 
@@ -80,11 +80,11 @@ jobs:
         os: [ubuntu-22.04, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ needs.resolve-source.outputs.commit }}
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
 
@@ -108,7 +108,7 @@ jobs:
       - name: Check native formatting
         run: cargo fmt --manifest-path native/Cargo.toml -- --check
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version-file: '.node-version'
 
@@ -117,6 +117,9 @@ jobs:
 
       - name: Core regressions
         run: cargo test --locked --manifest-path core/Cargo.toml
+
+      - name: Updater fixture transport regression
+        run: cargo test --locked --manifest-path core/Cargo.toml --features test-support --lib updater::tests::fixture_release_requests_bypass_proxy_and_refuse_redirects -- --exact
 
       - name: Build version regression tests
         run: python -m unittest discover -s native -p test_build.py
@@ -159,7 +162,7 @@ jobs:
         if: runner.os == 'Linux'
         run: ldd native/target/release/kurisu-native
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         id: upload
         with:
           name: kurisu-native-${{ runner.os }}-attempt-${{ github.run_attempt }}
@@ -180,15 +183,15 @@ jobs:
     needs: [resolve-source, build]
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ needs.resolve-source.outputs.commit }}
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           artifact-ids: ${{ needs.build.outputs.windows-artifact-id }}
           github-token: ${{ github.token }}

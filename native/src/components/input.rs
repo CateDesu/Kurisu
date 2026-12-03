@@ -1,7 +1,7 @@
 // Adapted from gpui-unofficial 1.27.0 examples/input.rs.
 // Copyright 2022 - 2025 Zed Industries, Inc. Licensed under Apache-2.0.
 // See the bundled dependency license for the full terms.
-use std::{cell::Cell, ops::Range, rc::Rc};
+use std::{borrow::Cow, cell::Cell, ops::Range, rc::Rc};
 
 use gpui::accesskit::{ActionData, Node, NodeId, TextPosition, TextSelection};
 use gpui::{
@@ -125,7 +125,57 @@ pub enum TextInputEvent {
 
 impl EventEmitter<TextInputEvent> for TextInput {}
 
+pub(crate) fn normalize_line_endings(text: &str) -> Cow<'_, str> {
+    if !text.contains('\r') {
+        return Cow::Borrowed(text);
+    }
+    Cow::Owned(text.replace("\r\n", "\n").replace('\r', "\n"))
+}
+
 impl TextInput {
+    fn sanitize_text<'a>(&self, text: &'a str) -> Cow<'a, str> {
+        if self.multiline {
+            normalize_line_endings(text)
+        } else if text.contains(['\r', '\n']) {
+            Cow::Owned(text.replace(['\r', '\n'], " "))
+        } else {
+            Cow::Borrowed(text)
+        }
+    }
+
+    // IME selection offsets are relative to raw text before CRLF collapse.
+    fn map_sanitized_utf16_offset(
+        &self,
+        raw_text: &str,
+        sanitized_len_utf16: usize,
+        raw_utf16: usize,
+    ) -> usize {
+        if !self.multiline {
+            return raw_utf16.min(sanitized_len_utf16);
+        }
+        let mut raw_pos = 0;
+        let mut sanitized_pos = 0;
+        let mut chars = raw_text.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if ch == '\r' && chars.peek() == Some(&'\n') {
+                chars.next();
+                if raw_utf16 < raw_pos + 2 {
+                    return sanitized_pos;
+                }
+                raw_pos += 2;
+                sanitized_pos += 1;
+                continue;
+            }
+            let len_utf16 = ch.len_utf16();
+            if raw_utf16 < raw_pos + len_utf16 {
+                return sanitized_pos + (raw_utf16 - raw_pos);
+            }
+            raw_pos += len_utf16;
+            sanitized_pos += len_utf16;
+        }
+        sanitized_pos
+    }
+
     pub fn new(
         value: impl Into<String>,
         placeholder: impl Into<String>,
@@ -169,9 +219,11 @@ impl TextInput {
     }
     pub fn set_value(&mut self, value: impl Into<String>, cx: &mut Context<Self>) {
         let content = value.into();
-        if self.content.as_ref() == content.as_str() {
+        let content = self.sanitize_text(&content);
+        if self.content.as_ref() == content.as_ref() {
             return;
         }
+        let content = content.into_owned();
         let len = content.len();
         self.content = content.into();
         self.selected_range = len..len;
@@ -188,6 +240,17 @@ impl TextInput {
     }
     pub fn set_multiline(&mut self, multiline: bool, cx: &mut Context<Self>) {
         self.multiline = multiline;
+        let sanitized = self.sanitize_text(&self.content).into_owned();
+        if self.content.as_ref() != sanitized.as_str() {
+            let len = sanitized.len();
+            self.content = sanitized.into();
+            self.selected_range = len..len;
+            self.selection_reversed = false;
+            self.is_selecting = false;
+            self.marked_range = None;
+            self.last_lines.clear();
+            self.last_display.clear();
+        }
         cx.notify();
     }
     pub fn set_disabled(&mut self, disabled: bool, cx: &mut Context<Self>) {
@@ -342,11 +405,6 @@ impl TextInput {
             return;
         }
         if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-            let text = if self.multiline {
-                text
-            } else {
-                text.replace(['\r', '\n'], " ")
-            };
             self.replace_text_in_range(None, &text, window, cx);
         }
     }
@@ -459,13 +517,8 @@ impl TextInput {
         if self.disabled {
             return;
         }
-        let value = if self.multiline {
-            value.to_string()
-        } else {
-            value.replace(['\r', '\n'], " ")
-        };
         let length = self.content.encode_utf16().count();
-        self.replace_text_in_range(Some(0..length), &value, window, cx);
+        self.replace_text_in_range(Some(0..length), value, window, cx);
     }
 
     fn display_offset(&self, source_offset: usize) -> usize {
@@ -784,13 +837,8 @@ impl EntityInputHandler for TextInput {
         if self.disabled {
             return;
         }
-        let sanitized;
-        let new_text = if !self.multiline && new_text.contains(['\r', '\n']) {
-            sanitized = new_text.replace(['\r', '\n'], " ");
-            sanitized.as_str()
-        } else {
-            new_text
-        };
+        let sanitized = self.sanitize_text(new_text);
+        let new_text = sanitized.as_ref();
         let range = range_utf16
             .as_ref()
             .map(|range_utf16| self.range_from_utf16(range_utf16))
@@ -819,13 +867,9 @@ impl EntityInputHandler for TextInput {
         if self.disabled {
             return;
         }
-        let sanitized;
-        let new_text = if !self.multiline && new_text.contains(['\r', '\n']) {
-            sanitized = new_text.replace(['\r', '\n'], " ");
-            sanitized.as_str()
-        } else {
-            new_text
-        };
+        let raw_text = new_text;
+        let sanitized = self.sanitize_text(raw_text);
+        let new_text = sanitized.as_ref();
         let range = range_utf16
             .as_ref()
             .map(|range_utf16| self.range_from_utf16(range_utf16))
@@ -840,20 +884,22 @@ impl EntityInputHandler for TextInput {
         } else {
             self.marked_range = None;
         }
-        let insertion_start_utf16 = self.offset_to_utf16(range.start);
-        let inserted_length_utf16 = new_text.encode_utf16().count();
-        let selection_reversed = new_selected_range_utf16
-            .as_ref()
-            .is_some_and(|selected| selected.end < selected.start);
-        self.selected_range = new_selected_range_utf16
-            .map(|selected| {
-                self.range_from_utf16(
-                    &(insertion_start_utf16 + selected.start.min(inserted_length_utf16)
-                        ..insertion_start_utf16 + selected.end.min(inserted_length_utf16)),
-                )
-            })
-            .unwrap_or_else(|| range.start + new_text.len()..range.start + new_text.len());
-        self.selection_reversed = selection_reversed;
+        if let Some(selected) = new_selected_range_utf16 {
+            let insertion_start_utf16 = self.offset_to_utf16(range.start);
+            let sanitized_len_utf16 = new_text.encode_utf16().count();
+            let mapped_start =
+                self.map_sanitized_utf16_offset(raw_text, sanitized_len_utf16, selected.start);
+            let mapped_end =
+                self.map_sanitized_utf16_offset(raw_text, sanitized_len_utf16, selected.end);
+            let start = self.offset_from_utf16(insertion_start_utf16 + mapped_start);
+            let end = self.offset_from_utf16(insertion_start_utf16 + mapped_end);
+            self.selected_range = start.min(end)..start.max(end);
+            self.selection_reversed = end < start;
+        } else {
+            let end = range.start + new_text.len();
+            self.selected_range = end..end;
+            self.selection_reversed = false;
+        }
 
         window.notify_text_input_changed(&self.focus_handle);
         cx.emit(TextInputEvent::Changed(self.content.to_string()));
@@ -1292,7 +1338,193 @@ mod tests {
             input.set_value("", cx);
             input.set_multiline(true, cx);
             input.paste(&Paste, window, cx);
-            assert_eq!(input.value(), "日本\r\n語\rtext");
+            assert_eq!(input.value(), "日本\n語\ntext");
+            input.set_value("a\r\nb\rc", cx);
+            assert_eq!(input.value(), "a\nb\nc");
+            input.set_accessible_value("x\r\ny\rz", window, cx);
+            assert_eq!(input.value(), "x\ny\nz");
+            input.set_multiline(false, cx);
+            assert_eq!(input.value(), "x y z");
+        });
+
+        let (prefilled, cx) = cx.add_window_view(|window, cx| {
+            TextInput::new("line1\r\nline2\rline3", "Notes", window, cx)
+        });
+        prefilled.update_in(cx, |input, _, cx| {
+            input.set_multiline(true, cx);
+            assert_eq!(input.value(), "line1\nline2\nline3");
+        });
+    }
+
+    #[gpui::test]
+    fn multiline_crlf_paste_and_ime_keep_hit_testing_and_editing_clean(cx: &mut TestAppContext) {
+        let (input, cx) = cx.add_window_view(|window, cx| {
+            let mut input = TextInput::new("", "Notes", window, cx);
+            input.set_multiline(true, cx);
+            input
+        });
+        input.update_in(cx, |input, window, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string("ab\r\ncd".into()));
+            input.paste(&Paste, window, cx);
+            assert_eq!(input.value(), "ab\ncd");
+        });
+        cx.run_until_parked();
+
+        input.update_in(cx, |input, window, cx| {
+            let bounds = input.last_bounds.expect("painted bounds");
+            let line_zero_right = point(bounds.right(), bounds.top() + input.last_line_height / 2.);
+            input.on_mouse_down(
+                &MouseDownEvent {
+                    position: line_zero_right,
+                    button: MouseButton::Left,
+                    ..Default::default()
+                },
+                window,
+                cx,
+            );
+            assert_eq!(input.selected_range, 2..2);
+
+            input.replace_text_in_range(None, "X", window, cx);
+            assert_eq!(input.value(), "abX\ncd");
+            assert!(!input.value().contains('\r'));
+
+            input.backspace(&Backspace, window, cx);
+            assert_eq!(input.value(), "ab\ncd");
+
+            input.delete(&Delete, window, cx);
+            assert_eq!(input.value(), "abcd");
+            assert!(!input.value().contains('\r'));
+
+            input.replace_and_mark_text_in_range(Some(0..4), "a\r\nb\rc", Some(1..6), window, cx);
+            assert_eq!(input.value(), "a\nb\nc");
+            assert_eq!(input.marked_range, Some(0..5));
+            assert_eq!(input.selected_range, 1..5);
+            assert!(!input.selection_reversed);
+        });
+    }
+
+    #[gpui::test]
+    fn multiline_ime_selection_remaps_crlf_utf16_offsets(cx: &mut TestAppContext) {
+        let (input, cx) = cx.add_window_view(|window, cx| {
+            let mut input = TextInput::new("", "Notes", window, cx);
+            input.set_multiline(true, cx);
+            input
+        });
+        let reversed = |start, end| Range { start, end };
+        input.update_in(cx, |input, window, cx| {
+            input.replace_and_mark_text_in_range(Some(0..0), "a\r\nb\rc", Some(3..4), window, cx);
+            assert_eq!(input.value(), "a\nb\nc");
+            assert_eq!(input.marked_range, Some(0..5));
+            assert_eq!(input.selected_range, 2..3);
+            assert_eq!(&input.value()[input.selected_range.clone()], "b");
+            assert!(!input.selection_reversed);
+
+            input.replace_and_mark_text_in_range(None, "a\r\nb\rc", Some(5..6), window, cx);
+            assert_eq!(input.value(), "a\nb\nc");
+            assert_eq!(input.selected_range, 4..5);
+            assert_eq!(&input.value()[input.selected_range.clone()], "c");
+            assert!(!input.selection_reversed);
+
+            input.replace_and_mark_text_in_range(None, "a\r\nb\rc", Some(1..6), window, cx);
+            assert_eq!(input.value(), "a\nb\nc");
+            assert_eq!(input.selected_range, 1..5);
+            assert_eq!(&input.value()[input.selected_range.clone()], "\nb\nc");
+            assert!(!input.selection_reversed);
+
+            input.replace_and_mark_text_in_range(
+                None,
+                "a\r\nb\rc",
+                Some(reversed(4, 3)),
+                window,
+                cx,
+            );
+            assert_eq!(input.value(), "a\nb\nc");
+            assert_eq!(input.selected_range, 2..3);
+            assert_eq!(&input.value()[input.selected_range.clone()], "b");
+            assert!(input.selection_reversed);
+
+            input.replace_and_mark_text_in_range(None, "a\r\n🙂", Some(3..5), window, cx);
+            assert_eq!(input.value(), "a\n🙂");
+            assert_eq!(input.marked_range, Some(0..6));
+            assert_eq!(input.selected_range, 2..6);
+            assert_eq!(&input.value()[input.selected_range.clone()], "🙂");
+            assert!(!input.selection_reversed);
+
+            input.replace_and_mark_text_in_range(None, "a\r\nb", Some(3..3), window, cx);
+            assert_eq!(input.value(), "a\nb");
+            assert_eq!(input.marked_range, Some(0..3));
+            assert_eq!(input.selected_range, 2..2);
+            assert!(!input.selection_reversed);
+
+            input.replace_and_mark_text_in_range(None, "a\r\nb", Some(2..2), window, cx);
+            assert_eq!(input.selected_range, 1..1);
+            assert!(!input.selection_reversed);
+
+            input.replace_and_mark_text_in_range(None, "a\r\nb", Some(1..2), window, cx);
+            assert_eq!(input.selected_range, 1..1);
+            assert!(!input.selection_reversed);
+
+            input.replace_and_mark_text_in_range(None, "a\r\nb", Some(reversed(2, 1)), window, cx);
+            assert_eq!(input.selected_range, 1..1);
+            assert!(!input.selection_reversed);
+
+            input.set_value("漢🙂!", cx);
+            input.replace_and_mark_text_in_range(
+                Some(3..3),
+                "a\r\nb\r\n🙂",
+                Some(3..4),
+                window,
+                cx,
+            );
+            assert_eq!(input.value(), "漢🙂a\nb\n🙂!");
+            assert_eq!(input.marked_range, Some(7..15));
+            assert_eq!(input.selected_range, 9..10);
+            assert_eq!(&input.value()[input.selected_range.clone()], "b");
+            assert!(!input.selection_reversed);
+
+            input.replace_and_mark_text_in_range(None, "a\r\nb\r\n🙂", Some(6..8), window, cx);
+            assert_eq!(input.selected_range, 11..15);
+            assert_eq!(&input.value()[input.selected_range.clone()], "🙂");
+            assert!(!input.selection_reversed);
+
+            input.replace_and_mark_text_in_range(
+                None,
+                "a\r\nb\r\n🙂",
+                Some(reversed(4, 3)),
+                window,
+                cx,
+            );
+            assert_eq!(input.selected_range, 9..10);
+            assert_eq!(&input.value()[input.selected_range.clone()], "b");
+            assert!(input.selection_reversed);
+
+            input.replace_and_mark_text_in_range(
+                None,
+                "a\r\nb\r\n🙂",
+                Some(reversed(2, 1)),
+                window,
+                cx,
+            );
+            assert_eq!(input.selected_range, 8..8);
+            assert!(!input.selection_reversed);
+
+            input.replace_and_mark_text_in_range(None, "a\r\nb", None, window, cx);
+            assert_eq!(input.value(), "漢🙂a\nb!");
+            assert_eq!(input.marked_range, Some(7..10));
+            assert_eq!(input.selected_range, 10..10);
+            assert!(!input.selection_reversed);
+
+            input.set_multiline(false, cx);
+            input.set_value("", cx);
+            input.replace_and_mark_text_in_range(Some(0..0), "a\r\nb", Some(3..4), window, cx);
+            assert_eq!(input.value(), "a  b");
+            assert_eq!(input.selected_range, 3..4);
+            assert_eq!(&input.value()[input.selected_range.clone()], "b");
+            assert!(!input.selection_reversed);
+
+            input.replace_and_mark_text_in_range(None, "a\r\nb", Some(reversed(9, 7)), window, cx);
+            assert_eq!(input.selected_range, 4..4);
+            assert!(!input.selection_reversed);
         });
     }
 

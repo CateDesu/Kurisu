@@ -73,6 +73,161 @@ FunctionEnd
 !insertmacro RegistrationReader ""
 !insertmacro RegistrationReader "un."
 
+!macro ShortcutOwnership Prefix
+Function ${Prefix}SplitPath
+  ; Split normalized path in $2 into parent with trailing backslash in $2 and filename in $3.
+  StrLen $4 $2
+  StrCpy $3 ""
+  loop:
+    ${If} $4 <= 0
+      StrCpy $2 ""
+      Return
+    ${EndIf}
+    IntOp $4 $4 - 1
+    StrCpy $5 $2 1 $4
+    ${If} $5 == '\'
+      IntOp $4 $4 + 1
+      StrCpy $3 $2 "" $4
+      StrCpy $2 $2 $4
+      Return
+    ${EndIf}
+    Goto loop
+FunctionEnd
+
+Function ${Prefix}IsOwnedShortcut
+  ; $0 is the shortcut path and $1 is the expected executable path.
+  ; Returns $0 = 1 owned, 0 absent or readable non-matching file, -1 unreadable or COM failure.
+  System::Call 'kernel32::GetFileAttributesW(w r0) i .r2 ?e'
+  Pop $3
+  ${If} $2 == -1
+    ${If} $3 == 2
+    ${OrIf} $3 == 3
+      StrCpy $0 0
+    ${Else}
+      StrCpy $0 -1
+    ${EndIf}
+    Return
+  ${EndIf}
+  IntOp $2 $2 & 0x410
+  ${If} $2 != 0
+    StrCpy $0 0
+    Return
+  ${EndIf}
+  ; Hold a writer-denying read handle across IPersistFile::Load with FILE_SHARE_READ | FILE_SHARE_DELETE.
+  System::Call 'kernel32::CreateFileW(w r0, i 0x80000000, i 5, p 0, i 3, i 0, p 0) p .r8 ?e'
+  Pop $3
+  ${If} $8 == -1
+    ${If} $3 == 2
+    ${OrIf} $3 == 3
+      StrCpy $0 0
+    ${Else}
+      StrCpy $0 -1
+    ${EndIf}
+    Return
+  ${EndIf}
+  StrCpy $6 ""
+  StrCpy $9 0
+  System::Call 'ole32::CoInitializeEx(p 0, i 2) i .r7'
+  ${If} $7 >= 0
+    System::Call 'ole32::CoCreateInstance(g "{00021401-0000-0000-C000-000000000046}", p 0, i 1, g "{000214F9-0000-0000-C000-000000000046}", *p .r3) i .r2'
+    ${If} $2 == 0
+      System::Call '$3->0(g "{0000010B-0000-0000-C000-000000000046}", *p .r4) i .r2'
+      ${If} $2 == 0
+        System::Call '$4->5(w r0, i 0) i .r2'
+        ${If} $2 == 0
+          System::Call '$3->3(w .r6, i ${NSIS_MAX_STRLEN}, p 0, i 4) i .r2'
+          ${If} $2 != 0
+            StrCpy $6 ""
+          ${EndIf}
+        ${ElseIf} $2 = 0x80030020
+        ${OrIf} $2 = 0x80030021
+        ${OrIf} $2 = 0x80030005
+        ${OrIf} $2 = 0x80070005
+        ${OrIf} $2 = 0x80070020
+        ${OrIf} $2 = 0x80070021
+          StrCpy $9 1
+        ${EndIf}
+        System::Call '$4->2()'
+      ${Else}
+        StrCpy $9 1
+      ${EndIf}
+      System::Call '$3->2()'
+    ${Else}
+      StrCpy $9 1
+    ${EndIf}
+    System::Call 'ole32::CoUninitialize()'
+  ${Else}
+    StrCpy $9 1
+  ${EndIf}
+  System::Call 'kernel32::CloseHandle(p r8)'
+  ${If} $9 != 0
+    StrCpy $0 -1
+    Return
+  ${EndIf}
+  StrCpy $0 0
+  ${If} $6 != ""
+    System::Call 'kernel32::ExpandEnvironmentStringsW(w r6, w .r6, i ${NSIS_MAX_STRLEN}) i .r2'
+    StrCpy $3 $6 2
+    StrCpy $4 $6 2 1
+    ${If} $2 == 0
+    ${OrIf} $2 > ${NSIS_MAX_STRLEN}
+      Return
+    ${EndIf}
+    ${If} $3 != '\\'
+    ${AndIf} $4 != ':\'
+      Return
+    ${EndIf}
+    System::Call 'kernel32::GetFullPathNameW(w r6, i ${NSIS_MAX_STRLEN}, w .r6, p 0) i .r2'
+    System::Call 'kernel32::GetFullPathNameW(w r1, i ${NSIS_MAX_STRLEN}, w .r1, p 0) i .r3'
+    ${If} $2 == 0
+    ${OrIf} $2 >= ${NSIS_MAX_STRLEN}
+    ${OrIf} $3 == 0
+    ${OrIf} $3 >= ${NSIS_MAX_STRLEN}
+      Return
+    ${EndIf}
+    ${If} $6 == $1
+      StrCpy $0 1
+    ${Else}
+      System::Call 'kernel32::GetShortPathNameW(w r6, w .r2, i ${NSIS_MAX_STRLEN}) i .r4'
+      System::Call 'kernel32::GetShortPathNameW(w r1, w .r3, i ${NSIS_MAX_STRLEN}) i .r5'
+      ${If} $4 > 0
+      ${AndIf} $4 < ${NSIS_MAX_STRLEN}
+      ${AndIf} $5 > 0
+      ${AndIf} $5 < ${NSIS_MAX_STRLEN}
+        ${If} $2 == $3
+          StrCpy $0 1
+        ${EndIf}
+      ${Else}
+        ; Uninstall and rollback remove kurisu.exe first so compare existing parent directories.
+        StrCpy $2 $6
+        Call ${Prefix}SplitPath
+        StrCpy $6 $2
+        StrCpy $7 $3
+        StrCpy $2 $1
+        Call ${Prefix}SplitPath
+        StrCpy $1 $2
+        ${If} $6 != ""
+        ${AndIf} $1 != ""
+        ${AndIf} $7 != ""
+        ${AndIf} $7 == $3
+          System::Call 'kernel32::GetShortPathNameW(w r6, w .r2, i ${NSIS_MAX_STRLEN}) i .r4'
+          System::Call 'kernel32::GetShortPathNameW(w r1, w .r3, i ${NSIS_MAX_STRLEN}) i .r5'
+          ${If} $4 > 0
+          ${AndIf} $4 < ${NSIS_MAX_STRLEN}
+          ${AndIf} $5 > 0
+          ${AndIf} $5 < ${NSIS_MAX_STRLEN}
+          ${AndIf} $2 == $3
+            StrCpy $0 1
+          ${EndIf}
+        ${EndIf}
+      ${EndIf}
+    ${EndIf}
+  ${EndIf}
+FunctionEnd
+!macroend
+!insertmacro ShortcutOwnership ""
+!insertmacro ShortcutOwnership "un."
+
 !macro SnapshotValue Name Kind Value
   ${If} $RegFailed == 0
     StrCpy $RegValue "${Name}"
@@ -289,11 +444,18 @@ Function ${Prefix}RestoreRegistration
   ${EndIf}
   ReadINIStr $0 "$INSTDIR\.kurisu-install.tmp\.swapping" "registration" "shortcut"
   ${If} $0 == 1
-    ClearErrors
-    Delete "$SMPROGRAMS\Kurisu.lnk"
-    ${If} ${Errors}
-    ${OrIf} ${FileExists} "$SMPROGRAMS\Kurisu.lnk"
+    StrCpy $0 "$SMPROGRAMS\Kurisu.lnk"
+    StrCpy $1 "$INSTDIR\kurisu.exe"
+    Call ${Prefix}IsOwnedShortcut
+    ${If} $0 == -1
       StrCpy $RestoreFailed 1
+    ${ElseIf} $0 == 1
+      ClearErrors
+      Delete "$SMPROGRAMS\Kurisu.lnk"
+      ${If} ${Errors}
+      ${OrIf} ${FileExists} "$SMPROGRAMS\Kurisu.lnk"
+        StrCpy $RestoreFailed 1
+      ${EndIf}
     ${EndIf}
   ${EndIf}
   !insertmacro RestoreRegistrationKey "${Prefix}" "${UNINSTKEY}" UninstallRegistration ${Action}
@@ -357,8 +519,11 @@ Function RegisterInstallation
       Call RollbackStagedSwap
     ${EndIf}
   ${Else}
-    IntOp $0 $0 & 0x10
-    ${If} $0 != 0
+    StrCpy $0 "$SMPROGRAMS\Kurisu.lnk"
+    StrCpy $1 "$INSTDIR\kurisu.exe"
+    Call IsOwnedShortcut
+    ${If} $0 != 1
+      StrCpy $SwapFailure "verify the Start menu shortcut at $SMPROGRAMS\Kurisu.lnk"
       Call RollbackStagedSwap
     ${EndIf}
   ${EndIf}

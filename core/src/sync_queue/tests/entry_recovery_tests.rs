@@ -184,16 +184,46 @@ fn list_snapshot_rolls_back_if_a_completion_baseline_cannot_be_updated() {
 
 #[tokio::test]
 async fn partial_entry_lookup_retries_without_blocking_the_next_edit() {
-    for (message, status) in [("Progress unavailable", None), ("Not Found", Some(404))] {
-        let mut failure = json!({"message":message,"path":["Media","mediaListEntry","progress"]});
-        if let Some(status) = status {
-            failure["status"] = json!(status);
-        }
+    for (message, errors, returned_entry) in [
+        (
+            "Progress unavailable",
+            json!([{"message":"Progress unavailable","path":["Media","mediaListEntry","progress"]}]),
+            serde_json::Value::Null,
+        ),
+        (
+            "Not Found",
+            json!([{"message":"Not Found","status":404,"path":["Media","mediaListEntry","progress"]}]),
+            serde_json::Value::Null,
+        ),
+        (
+            "Episode total unavailable",
+            json!([{"message":"Episode total unavailable","path":["Media","episodes"]}]),
+            remote(3),
+        ),
+        (
+            "Not Found",
+            json!([{"message":"Not Found","status":404,"path":["Media","episodes"]}]),
+            remote(3),
+        ),
+        (
+            "Episode total unavailable",
+            json!([{"message":"Episode total unavailable","status":null,"path":["Media","episodes"]}]),
+            remote(3),
+        ),
+        (
+            "Episode total unavailable",
+            json!([
+                {"message":"Episode total unavailable","path":["Media","episodes"]},
+                {"message":"Entry unavailable","status":500,"path":["Media","mediaListEntry"]}
+            ]),
+            serde_json::Value::Null,
+        ),
+    ] {
         let mut replies = vec![(
             200,
             json!({
-                "data":{"Media":{"id":1,"mediaListEntry":null}},
-                "errors":[failure]
+                "data":{"Media":{"id":1,"episodes":null,"mediaListEntry":returned_entry}},
+                "errors":errors
             }),
         )];
         replies.extend(batch_replies(2).into_iter().skip(2));
@@ -210,42 +240,79 @@ async fn partial_entry_lookup_retries_without_blocking_the_next_edit() {
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].patch.progress, Some(4));
         assert!(!pending[0].conflict);
+        assert_eq!(state.db.episode_total(1).unwrap(), Some(12));
         assert_eq!(state.db.get_entry(2).unwrap().unwrap().progress, 4);
         assert_eq!(requests.try_recv().unwrap()["variables"]["mediaId"], 1);
         assert_eq!(requests.try_recv().unwrap()["variables"]["mediaId"], 2);
         assert_eq!(requests.try_recv().unwrap()["variables"]["id"], 23);
         assert!(requests.try_recv().is_err());
     }
+
+    let (api, mut requests) = anilist::mock_api(vec![(
+        200,
+        json!({
+            "data":{"Media":{"id":1,"episodes":null,"mediaListEntry":remote(3)}},
+            "errors":[{"message":"Bad request","status":400,"path":["Media","episodes"]}]
+        }),
+    )])
+    .await;
+    let state = state(api, Db::open(Path::new(":memory:")).unwrap());
+    seed_pending_batch(&state, 2);
+
+    assert!(flush_background(&state)
+        .await
+        .unwrap_err()
+        .contains("Bad request"));
+    assert_eq!(retry_after(&state.db, 7).unwrap(), None);
+    let pending = state.db.pending_change(7, 1).unwrap().unwrap();
+    assert!(pending.conflict);
+    assert!(pending.error.as_deref().unwrap().contains("Bad request"));
+    assert!(state.db.pending_change(7, 2).unwrap().is_some());
+    assert_eq!(requests.try_recv().unwrap()["variables"]["mediaId"], 1);
+    assert!(requests.try_recv().is_err());
 }
 
 #[tokio::test]
 async fn a_nested_mutation_error_without_data_keeps_the_dispatched_edit() {
-    let mut confirmed = remote(4);
-    confirmed["updatedAt"] = json!(120);
-    let (api, mut requests) = anilist::mock_api(vec![
-        (200, json!({
-            "data":null,
-            "errors":[{"message":"Progress unavailable","path":["SaveMediaListEntry","progress"]}]
-        })),
-        lookup(Some(12), confirmed),
-    ]).await;
-    let state = state(api, Db::open(Path::new(":memory:")).unwrap());
-    seed(&state);
+    for status in [None, Some(serde_json::Value::Null), Some(json!(500))] {
+        let mut confirmed = remote(4);
+        confirmed["updatedAt"] = json!(120);
+        let mut error = json!({
+            "message":"Progress unavailable",
+            "path":["SaveMediaListEntry","progress"]
+        });
+        if let Some(status) = status {
+            error["status"] = status;
+        }
+        let (api, mut requests) = anilist::mock_api(vec![
+            (200, json!({"data":null,"errors":[error]})),
+            lookup(Some(12), confirmed),
+        ])
+        .await;
+        let state = state(api, Db::open(Path::new(":memory:")).unwrap());
+        seed(&state);
 
-    let saved = crate::commands::save_entry_inner(&state, 1, None, Some(4), None, None)
-        .await
-        .unwrap();
-    assert_eq!(saved.progress, 4);
-    assert!(!state.db.pending_change(7, 1).unwrap().unwrap().conflict);
-    flush_background(&state).await.unwrap();
-    assert!(state.db.pending_change(7, 1).unwrap().is_none());
-    assert_eq!(
-        state.db.get_entry(1).unwrap().unwrap().updated_at,
-        Some(120)
-    );
-    assert_eq!(requests.try_recv().unwrap()["variables"]["id"], 22);
-    assert_eq!(requests.try_recv().unwrap()["variables"]["mediaId"], 1);
-    assert!(requests.try_recv().is_err());
+        let saved = crate::commands::save_entry_inner(&state, 1, None, Some(4), None, None)
+            .await
+            .unwrap();
+        assert_eq!(saved.progress, 4);
+        let pending = state.db.pending_change(7, 1).unwrap().unwrap();
+        assert!(!pending.conflict);
+        assert!(pending
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("did not confirm"));
+        flush_background(&state).await.unwrap();
+        assert!(state.db.pending_change(7, 1).unwrap().is_none());
+        assert_eq!(
+            state.db.get_entry(1).unwrap().unwrap().updated_at,
+            Some(120)
+        );
+        assert_eq!(requests.try_recv().unwrap()["variables"]["id"], 22);
+        assert_eq!(requests.try_recv().unwrap()["variables"]["mediaId"], 1);
+        assert!(requests.try_recv().is_err());
+    }
 }
 
 #[tokio::test]
@@ -336,6 +403,71 @@ async fn a_disagreeing_completion_readback_allows_the_next_queued_edit() {
         assert_eq!(requests.try_recv().unwrap()["variables"][field], id);
     }
     assert!(requests.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn a_partial_completion_readback_error_allows_the_next_queued_edit() {
+    for (errors, returned_entry) in [
+        (
+            json!([{"message":"Episode total unavailable","path":["Media","episodes"]}]),
+            entry("COMPLETED", 13),
+        ),
+        (
+            json!([
+                {"message":"Episode total unavailable","path":["Media","episodes"]},
+                {"message":"Entry unavailable","path":["Media","mediaListEntry"]}
+            ]),
+            serde_json::Value::Null,
+        ),
+    ] {
+        let mut replies = vec![
+            lookup(Some(12), remote(3)),
+            mutation(entry("COMPLETED", 13)),
+            (
+                200,
+                json!({
+                    "data":{"Media":{"id":1,"episodes":null,"mediaListEntry":returned_entry}},
+                    "errors":errors
+                }),
+            ),
+        ];
+        replies.extend(batch_replies(2).into_iter().skip(2));
+        let (api, mut requests) = anilist::mock_api(replies).await;
+        let state = state(api, Db::open(Path::new(":memory:")).unwrap());
+        seed_pending_batch(&state, 2);
+        stage(
+            &state,
+            1,
+            Patch {
+                progress: Some(12),
+                status: Some("COMPLETED".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        assert!(flush_background(&state)
+            .await
+            .unwrap_err()
+            .contains("did not confirm"));
+        assert_eq!(retry_after(&state.db, 7).unwrap(), Some(1));
+        assert_eq!(state.db.episode_total(1).unwrap(), Some(12));
+        let pending = state.db.pending(7).unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].patch.progress, Some(12));
+        assert!(!pending[0].conflict);
+        assert_eq!(state.db.get_entry(2).unwrap().unwrap().progress, 4);
+        for (field, id) in [
+            ("mediaId", 1),
+            ("id", 22),
+            ("mediaId", 1),
+            ("mediaId", 2),
+            ("id", 23),
+        ] {
+            assert_eq!(requests.try_recv().unwrap()["variables"][field], id);
+        }
+        assert!(requests.try_recv().is_err());
+    }
 }
 
 #[tokio::test]
@@ -586,6 +718,418 @@ async fn later_manual_edits_supersede_only_the_playback_fields_they_set() {
                    "scoreFormat":"POINT_100"})
         );
         assert!(requests.try_recv().is_err());
+    }
+}
+
+#[tokio::test]
+async fn legacy_completion_edits_replay_only_reviewed_episode_and_rewatch_values() {
+    for (status, progress, repeat, reported, sent_progress, sent_repeat) in [
+        (Some("PAUSED"), None, None, Some(24), None, None),
+        (None, None, Some(4), None, None, Some(4)),
+        (None, Some(24), None, Some(24), Some(24), Some(3)),
+        (None, Some(24), None, None, Some(24), None),
+    ] {
+        let status_sent = status.unwrap_or("COMPLETED");
+        let mut before = entry("REPEATING", 3);
+        before["repeat"] = json!(2);
+        let mut after = entry(status_sent, sent_progress.unwrap_or(3));
+        after["repeat"] = json!(sent_repeat.unwrap_or(2));
+        let lookup = lookup(reported, before);
+        let review = progress.is_some() && reported.is_none();
+        let mut replies = vec![lookup.clone()];
+        if review {
+            replies.push(lookup);
+        }
+        replies.push(mutation(after));
+        let (api, mut requests) = anilist::mock_api(replies).await;
+        let state = state(api, Db::open(Path::new(":memory:")).unwrap());
+        seed(&state);
+        let mut base = state.db.get_entry(1).unwrap().unwrap();
+        base.status = "REPEATING".into();
+        base.repeat = 2;
+        state.db.upsert_entry(&base).unwrap();
+        let old = json!({"media_id":1,"base":base,"patch":{"status":"COMPLETED",
+            "progress":12,"repeat":3},"error":null,"conflict":false});
+        state
+            .db
+            .0
+            .lock()
+            .execute(
+                "INSERT INTO pending_change (account_id, media_id, payload) VALUES (7, 1, ?)",
+                [old.to_string()],
+            )
+            .unwrap();
+        state.db.cache_episode_total(1, Some(24)).unwrap();
+        overlay(&state).unwrap();
+
+        let edited = crate::commands::save_entry_inner(
+            &state,
+            1,
+            status.map(str::to_owned),
+            progress,
+            None,
+            repeat,
+        )
+        .await
+        .unwrap();
+        if status.is_some() {
+            assert_eq!((edited.progress, edited.repeat), (3, 2));
+        }
+        flush_unlocked(&state).await.unwrap();
+        requests.try_recv().unwrap();
+        if review {
+            let displayed = summaries(&state).unwrap().remove(0);
+            assert_eq!(displayed.error.as_deref(), Some(LEGACY_COMPLETION_UNKNOWN));
+            assert_eq!(
+                (displayed.progress, displayed.repeat),
+                (sent_progress, None)
+            );
+            assert!(requests.try_recv().is_err());
+            resolve_displayed_pending_change(true, &displayed, &state)
+                .await
+                .unwrap();
+            requests.try_recv().unwrap();
+        }
+        let vars = requests.try_recv().unwrap()["variables"].clone();
+        assert_eq!(vars["status"], status_sent);
+        assert_eq!(
+            vars.get("progress").cloned(),
+            sent_progress.map(|n| json!(n))
+        );
+        assert_eq!(vars.get("repeat").cloned(), sent_repeat.map(|n| json!(n)));
+        assert!(state.db.pending(7).unwrap().is_empty());
+        assert!(requests.try_recv().is_err());
+    }
+}
+
+#[tokio::test]
+async fn editing_a_legacy_unknown_total_completion_clears_review_without_resurrecting_hidden_values(
+) {
+    for (edit, expected) in [
+        ((None, Some(5), Some(4)), ("COMPLETED", Some(5), Some(4))),
+        ((Some("PAUSED"), None, None), ("PAUSED", None, None)),
+        ((Some("COMPLETED"), None, None), ("COMPLETED", None, None)),
+    ] {
+        assert_flagged_legacy_completion_replay(None, edit, expected).await;
+    }
+}
+
+#[tokio::test]
+async fn editing_flagged_legacy_completion_after_total_returns_drops_unverified_values() {
+    for (edit, expected) in [
+        ((Some("PAUSED"), None, None), ("PAUSED", None, None)),
+        ((None, Some(5), None), ("CURRENT", Some(5), None)),
+        ((None, None, Some(4)), ("COMPLETED", Some(24), Some(4))),
+        (
+            (Some("COMPLETED"), None, None),
+            ("COMPLETED", Some(24), None),
+        ),
+    ] {
+        assert_flagged_legacy_completion_replay(Some(24), edit, expected).await;
+    }
+}
+
+async fn assert_flagged_legacy_completion_replay(
+    total: Option<i64>,
+    edit: (Option<&str>, Option<i64>, Option<i64>),
+    expected: (&str, Option<i64>, Option<i64>),
+) {
+    let case = format!("episode total {total:?}, edit {edit:?}");
+    let (status, progress, repeat) = edit;
+    let (expected_status, expected_progress, expected_repeat) = expected;
+    let projected_progress = expected_progress.unwrap_or(3);
+    let projected_repeat = expected_repeat.unwrap_or(2);
+    let assert_lookup = |request: serde_json::Value| {
+        let query = request["query"].as_str().unwrap();
+        assert!(query.trim_start().starts_with("query"), "{case}: {query}");
+        assert!(query.contains("episodes"), "{case}: {query}");
+        assert_eq!(request["variables"]["mediaId"], 1, "{case}");
+    };
+    let mut before = entry("REPEATING", 3);
+    before["repeat"] = json!(2);
+    let mut after = entry(expected_status, projected_progress);
+    after["repeat"] = json!(projected_repeat);
+    let (api, mut requests) = anilist::mock_api(vec![
+        lookup(None, before.clone()),
+        lookup(total, before),
+        mutation(after),
+    ])
+    .await;
+    let state = state(api, Db::open(Path::new(":memory:")).unwrap());
+    seed(&state);
+    state
+        .db
+        .upsert_entry(&ListEntry {
+            status: "REPEATING".into(),
+            repeat: 2,
+            ..state.db.get_entry(1).unwrap().unwrap()
+        })
+        .unwrap();
+    stage(
+        &state,
+        1,
+        Patch {
+            status: Some("COMPLETED".into()),
+            progress: Some(12),
+            repeat: Some(3),
+            ..Default::default()
+        },
+    )
+    .unwrap()
+    .unwrap();
+
+    flush_unlocked(&state).await.unwrap();
+    assert_lookup(requests.try_recv().unwrap());
+    assert!(requests.try_recv().is_err(), "{case}");
+    assert_eq!(
+        summaries(&state).unwrap()[0].error.as_deref(),
+        Some(LEGACY_COMPLETION_UNKNOWN),
+        "{case}"
+    );
+
+    if let Some(total) = total {
+        state.db.cache_episode_total(1, Some(total)).unwrap();
+    }
+    let edited = crate::commands::save_entry_inner(
+        &state,
+        1,
+        status.map(str::to_owned),
+        progress,
+        None,
+        repeat,
+    )
+    .await
+    .unwrap();
+    let displayed = summaries(&state).unwrap().remove(0);
+    assert!(!displayed.conflict, "{case}");
+    assert_eq!(displayed.error, None, "{case}");
+    assert_eq!(
+        (edited.status.as_str(), edited.progress, edited.repeat),
+        (expected_status, projected_progress, projected_repeat),
+        "{case}"
+    );
+    assert_eq!(
+        (displayed.progress, displayed.repeat),
+        (expected_progress, expected_repeat),
+        "{case}"
+    );
+
+    flush_unlocked(&state).await.unwrap();
+    assert_lookup(requests.try_recv().unwrap());
+    let write = requests.try_recv().unwrap();
+    let mut variables = json!({"id":22,"status":expected_status,"scoreFormat":"POINT_100"});
+    if let Some(progress) = expected_progress {
+        variables["progress"] = json!(progress);
+    }
+    if let Some(repeat) = expected_repeat {
+        variables["repeat"] = json!(repeat);
+    }
+    assert_eq!(write["variables"], variables, "{case}");
+    assert!(requests.try_recv().is_err(), "{case}");
+    assert!(state.db.pending(7).unwrap().is_empty(), "{case}");
+}
+
+#[tokio::test]
+async fn score_review_cannot_restore_unverified_legacy_completion_values() {
+    for (combined, historical) in [(false, false), (false, true), (true, true)] {
+        let mut remote = entry("REPEATING", 3);
+        remote["repeat"] = json!(2);
+        remote["score"] = json!(70);
+        let mut saved = remote.clone();
+        saved["status"] = json!("PAUSED");
+        saved["score"] = json!(80);
+        let (api, mut requests) = anilist::mock_api(vec![
+            lookup(None, remote.clone()),
+            (200, viewer("POINT_100")),
+            lookup(Some(12), remote),
+            mutation(saved),
+            (200, viewer("POINT_100")),
+        ])
+        .await;
+        let state = state(api, Db::open(Path::new(":memory:")).unwrap());
+        seed(&state);
+        let mut base = state.db.get_entry(1).unwrap().unwrap();
+        base.status = "REPEATING".into();
+        base.repeat = 2;
+        base.score = Some(70.0);
+        state.db.upsert_entry(&base).unwrap();
+        let old = json!({"media_id":1,"base":base,"patch":{"status":"COMPLETED",
+            "progress":12,"repeat":3},"error":null,"conflict":false});
+        state
+            .db
+            .0
+            .lock()
+            .execute(
+                "INSERT INTO pending_change (account_id, media_id, payload) VALUES (7, 1, ?)",
+                [old.to_string()],
+            )
+            .unwrap();
+        flush_unlocked(&state).await.unwrap();
+        assert_eq!(
+            summaries(&state).unwrap()[0].error.as_deref(),
+            Some(LEGACY_COMPLETION_UNKNOWN)
+        );
+        let remove_review_flag = || {
+            state.db.0.lock().execute(
+                "UPDATE pending_change SET payload = json_remove(payload, '$.patch.legacy_completion_review')",
+                [],
+            ).unwrap();
+        };
+        if combined && historical {
+            remove_review_flag();
+        }
+        state.db.cache_episode_total(1, Some(12)).unwrap();
+        if !combined {
+            let restored = summaries(&state).unwrap().remove(0);
+            assert_eq!(restored.progress, Some(12));
+            assert!(restored.error.unwrap().contains("current episode total"));
+            crate::commands::save_entry_inner(&state, 1, None, None, Some(80.0), None)
+                .await
+                .unwrap();
+            if historical {
+                remove_review_flag();
+            }
+        }
+        let edited = crate::commands::save_entry_inner(
+            &state,
+            1,
+            Some("PAUSED".into()),
+            None,
+            combined.then_some(80.0),
+            None,
+        )
+        .await
+        .unwrap();
+        let displayed = summaries(&state).unwrap().remove(0);
+        assert_eq!((edited.progress, edited.repeat), (3, 2));
+        assert_eq!((displayed.progress, displayed.repeat), (None, None));
+        assert_eq!(displayed.error.as_deref(), Some(SCORE_BASELINE_ERROR));
+        resolve_displayed_pending_change(true, &displayed, &state)
+            .await
+            .unwrap();
+        let writes = std::iter::from_fn(|| requests.try_recv().ok())
+            .filter(|request| {
+                request["query"]
+                    .as_str()
+                    .unwrap()
+                    .contains("SaveMediaListEntry")
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(writes.len(), 1);
+        assert_eq!(
+            writes[0]["variables"],
+            json!({"id":22,"score":80.0,"status":"PAUSED","scoreFormat":"POINT_100"})
+        );
+        assert!(state.db.pending(7).unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn score_edit_while_legacy_counts_are_hidden_preserves_the_review_until_status_changes() {
+    let mut remote = entry("REPEATING", 3);
+    remote["repeat"] = json!(2);
+    remote["score"] = json!(70);
+    let mut saved = remote.clone();
+    saved["status"] = json!("PAUSED");
+    saved["score"] = json!(80);
+    let (api, mut requests) = anilist::mock_api(vec![
+        (200, viewer("POINT_100")),
+        lookup(Some(12), remote),
+        (200, viewer("POINT_100")),
+        mutation(saved),
+        (200, viewer("POINT_100")),
+    ])
+    .await;
+    let state = state(api, Db::open(Path::new(":memory:")).unwrap());
+    seed(&state);
+    let mut base = state.db.get_entry(1).unwrap().unwrap();
+    base.status = "REPEATING".into();
+    base.repeat = 2;
+    base.score = Some(70.0);
+    state.db.upsert_entry(&base).unwrap();
+    stage(
+        &state,
+        1,
+        Patch {
+            status: Some("COMPLETED".into()),
+            progress: Some(12),
+            repeat: Some(3),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    state.db.cache_episode_total(1, None).unwrap();
+    let edited = crate::commands::save_entry_inner(&state, 1, None, None, Some(80.0), None)
+        .await
+        .unwrap();
+    assert_eq!((edited.progress, edited.repeat), (3, 2));
+    let displayed = summaries(&state).unwrap().remove(0);
+    assert!(displayed.conflict);
+    assert_eq!(displayed.error.as_deref(), Some(LEGACY_COMPLETION_UNKNOWN));
+    assert_eq!((displayed.progress, displayed.repeat), (None, None));
+    assert!(requests.try_recv().is_err());
+
+    state.db.cache_episode_total(1, Some(12)).unwrap();
+    let edited =
+        crate::commands::save_entry_inner(&state, 1, Some("PAUSED".into()), None, None, None)
+            .await
+            .unwrap();
+    assert_eq!((edited.progress, edited.repeat), (3, 2));
+    assert!(!summaries(&state).unwrap()[0].conflict);
+    assert!(sync_pending_changes(&state).await.unwrap().is_empty());
+    let writes: Vec<_> = std::iter::from_fn(|| requests.try_recv().ok())
+        .filter(|request| {
+            request["query"]
+                .as_str()
+                .unwrap()
+                .contains("SaveMediaListEntry")
+        })
+        .collect();
+    assert_eq!(writes.len(), 1);
+    assert_eq!(
+        writes[0]["variables"],
+        json!({"id":22,"score":80.0,"status":"PAUSED","scoreFormat":"POINT_100"})
+    );
+}
+
+#[tokio::test]
+async fn historical_completion_baseline_uses_progress_from_the_same_entry_version() {
+    for (updated_at, expected) in [(100, 3), (101, 12)] {
+        let (api, _) = anilist::mock_api(vec![]).await;
+        let state = state(api, Db::open(Path::new(":memory:")).unwrap());
+        seed(&state);
+        let mut base = state.db.get_entry(1).unwrap().unwrap();
+        base.updated_at = Some(100);
+        let old = json!({"media_id":1,"base":base,"patch":{"status":"COMPLETED",
+            "progress":12,"completion_baseline":{"id":22,"updated_at":updated_at,
+            "status":"CURRENT","repeat":0}},"error":null,"conflict":false});
+        state
+            .db
+            .0
+            .lock()
+            .execute(
+                "INSERT INTO pending_change (account_id, media_id, payload) VALUES (7, 1, ?)",
+                [old.to_string()],
+            )
+            .unwrap();
+        state
+            .db
+            .upsert_entry(&ListEntry {
+                status: "COMPLETED".into(),
+                progress: 12,
+                updated_at: Some(updated_at),
+                ..base
+            })
+            .unwrap();
+        state.db.cache_episode_total(1, None).unwrap();
+        let displayed = current_entry(&state, 1).unwrap().unwrap();
+        assert_eq!(displayed.progress, expected, "snapshot at {updated_at}");
+        let edited =
+            crate::commands::save_entry_inner(&state, 1, Some("PAUSED".into()), None, None, None)
+                .await
+                .unwrap();
+        assert_eq!(edited.progress, expected, "snapshot at {updated_at}");
+        assert_eq!(summaries(&state).unwrap()[0].progress, None);
     }
 }
 
@@ -2285,7 +2829,7 @@ async fn unconfirmed_queue_write_records_retry_and_notifies_when_episode_cache_f
 }
 
 #[tokio::test]
-async fn current_entry_projects_completed_adjustment_with_explicit_progress() {
+async fn current_entry_projects_completed_adjustment_until_the_total_becomes_unknown() {
     let (api, _) = anilist::mock_api(vec![(503, json!({"errors":[{"message":"Offline"}]}))]).await;
     let state = state(api, Db::open(Path::new(":memory:")).unwrap());
     seed(&state);
@@ -2329,8 +2873,8 @@ async fn current_entry_projects_completed_adjustment_with_explicit_progress() {
     assert_eq!(state.db.get_entry(1).unwrap().unwrap().progress, 13);
 
     state.db.cache_episode_total(1, None).unwrap();
-    let expected = pending.progress_for_total(None).unwrap();
-    assert_eq!(expected, 12);
+    assert_eq!(pending.progress_for_total(None), None);
+    let expected = 5;
     assert_eq!(
         current_entry(&state, 1).unwrap().unwrap().progress,
         expected

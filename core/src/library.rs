@@ -7,7 +7,7 @@ use std::sync::{Arc, Weak};
 
 use crate::db::Db;
 use crate::models::{LibraryFile, LibraryScan, UnreadableFolder};
-use crate::recognize::{basename, match_title, resolve_playback_episode, Matcher, VIDEO_EXTS};
+use crate::recognize::{match_file_stem, resolve_playback_episode, Matcher, VIDEO_EXTS};
 
 const FOLDERS_KEY: &str = "library_folders";
 const BINDINGS_KEY: &str = "library_bindings";
@@ -494,24 +494,83 @@ fn case_variant_prefix<'a>(path: &'a Path, prefix: &Path) -> Option<&'a Path> {
 
 #[cfg(windows)]
 fn same_windows_file(a: &Path, b: &Path) -> Option<bool> {
-    Some(file_identity(a)? == file_identity(b)?)
+    let left = open_identity_handle(a, false)?;
+    let right = open_identity_handle(b, false)?;
+    // Hold both handles open until both IDs are read for BY_HANDLE_FILE_INFORMATION stability.
+    Some(handle_identity(&left)? == handle_identity(&right)?)
+}
+
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WindowsFileIdentity {
+    Id128(u64, [u8; 16]),
+    Id64(u32, u64),
+}
+
+#[cfg(any(windows, test))]
+fn select_windows_identity(
+    file_id: Option<(u64, [u8; 16])>,
+    legacy: impl FnOnce() -> Option<(u32, u32, u32)>,
+) -> Option<WindowsFileIdentity> {
+    if let Some((volume, id)) = file_id.filter(|(_, id)| *id != [0; 16] && *id != [0xFF; 16]) {
+        return Some(WindowsFileIdentity::Id128(volume, id));
+    }
+    let (volume, high, low) = legacy().filter(|(_, high, low)| {
+        (*high != 0 || *low != 0) && (*high != u32::MAX || *low != u32::MAX)
+    })?;
+    Some(WindowsFileIdentity::Id64(
+        volume,
+        (u64::from(high) << 32) | u64::from(low),
+    ))
 }
 
 #[cfg(windows)]
-pub(crate) type FileIdentity = (u64, [u8; 16]);
+pub(crate) type FileIdentity = WindowsFileIdentity;
 
 #[cfg(windows)]
-pub(crate) fn file_identity(path: &Path) -> Option<FileIdentity> {
-    use std::fs::{File, OpenOptions};
-    use std::os::windows::fs::OpenOptionsExt;
+fn by_handle_identity(file: &std::fs::File) -> Option<(u32, u32, u32)> {
     use std::os::windows::io::AsRawHandle;
     use windows::Win32::Foundation::HANDLE;
     use windows::Win32::Storage::FileSystem::{
-        FileIdInfo, GetFileInformationByHandleEx, FILE_FLAG_BACKUP_SEMANTICS, FILE_ID_INFO,
-        FILE_READ_ATTRIBUTES,
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
     };
 
-    fn file_id(file: &File) -> Option<FILE_ID_INFO> {
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // The file owns the handle and the buffer matches BY_HANDLE_FILE_INFORMATION.
+    unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) }.ok()?;
+    Some((
+        info.dwVolumeSerialNumber,
+        info.nFileIndexHigh,
+        info.nFileIndexLow,
+    ))
+}
+
+#[cfg(windows)]
+fn open_identity_handle(path: &Path, require_file: bool) -> Option<std::fs::File> {
+    use std::fs::OpenOptions;
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES};
+
+    let mut options = OpenOptions::new();
+    options
+        .access_mode(FILE_READ_ATTRIBUTES.0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0);
+    let file = options.open(path).ok()?;
+    if require_file && !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    Some(file)
+}
+
+#[cfg(windows)]
+fn handle_identity(file: &std::fs::File) -> Option<FileIdentity> {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::{
+        FileIdInfo, GetFileInformationByHandleEx, FILE_ID_INFO,
+    };
+
+    fn file_id(file: &std::fs::File) -> Option<(u64, [u8; 16])> {
         let mut info = FILE_ID_INFO::default();
         // The file owns the handle and the buffer is sized for FileIdInfo.
         unsafe {
@@ -523,15 +582,22 @@ pub(crate) fn file_identity(path: &Path) -> Option<FileIdentity> {
             )
         }
         .ok()?;
-        (info.FileId.Identifier != [0; 16]).then_some(info)
+        Some((info.VolumeSerialNumber, info.FileId.Identifier))
     }
 
-    let mut options = OpenOptions::new();
-    options
-        .access_mode(FILE_READ_ATTRIBUTES.0)
-        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0);
-    let info = file_id(&options.open(path).ok()?)?;
-    Some((info.VolumeSerialNumber, info.FileId.Identifier))
+    // Fall back from FileIdInfo for FAT32, exFAT and SMB volumes.
+    select_windows_identity(file_id(file), || by_handle_identity(file))
+}
+
+#[cfg(windows)]
+fn path_identity(path: &Path, require_file: bool) -> Option<FileIdentity> {
+    let file = open_identity_handle(path, require_file)?;
+    handle_identity(&file)
+}
+
+#[cfg(windows)]
+pub(crate) fn file_identity(path: &Path) -> Option<FileIdentity> {
+    path_identity(path, true)
 }
 
 #[cfg(not(windows))]
@@ -866,12 +932,14 @@ impl ScanCache {
                 {
                     self.recognized += 1;
                 }
-                let base = basename(&path);
+                let base = local
+                    .file_stem()
+                    .and_then(|stem| stem.to_str())
+                    .unwrap_or("");
                 let matched = bound
                     .map(|(m, _)| m)
-                    .or_else(|| match_title(matchers, "", &path));
-                let episode =
-                    matched.and_then(|m| resolve_bound_episode(m, &[base.as_str()], binding));
+                    .or_else(|| match_file_stem(matchers, base));
+                let episode = matched.and_then(|m| resolve_bound_episode(m, &[base], binding));
                 CachedMatch {
                     resolved,
                     binding,
@@ -2869,5 +2937,109 @@ mod tests {
         assert_eq!(scan.files.len(), 1);
         assert!(scan.files[0].path.ends_with("ep02.mkv"));
         assert!(scan.unreadable.is_empty());
+    }
+
+    #[test]
+    fn windows_identity_prefers_file_id_info_and_falls_back_to_legacy_handle_id() {
+        let mut id128 = [0u8; 16];
+        id128[0] = 7;
+        assert_eq!(
+            super::select_windows_identity(Some((9, id128)), || panic!(
+                "fallback must not run when FileIdInfo succeeds"
+            )),
+            Some(super::WindowsFileIdentity::Id128(9, id128))
+        );
+        assert_eq!(
+            super::select_windows_identity(None, || Some((11, 2, 3))),
+            Some(super::WindowsFileIdentity::Id64(11, (2u64 << 32) | 3))
+        );
+        assert_eq!(
+            super::select_windows_identity(Some((9, [0; 16])), || Some((11, 0, 5))),
+            Some(super::WindowsFileIdentity::Id64(11, 5))
+        );
+        assert_eq!(
+            super::select_windows_identity(None, || Some((11, 0, 0))),
+            None
+        );
+        assert_eq!(
+            super::select_windows_identity(Some((9, [0xFF; 16])), || Some((11, 0, 5))),
+            Some(super::WindowsFileIdentity::Id64(11, 5))
+        );
+        assert_eq!(
+            super::select_windows_identity(Some((9, [0xFF; 16])), || {
+                Some((11, u32::MAX, u32::MAX))
+            }),
+            None
+        );
+        assert_eq!(
+            super::select_windows_identity(None, || Some((11, u32::MAX, u32::MAX))),
+            None
+        );
+        let mut partial_ff = [0xFFu8; 16];
+        partial_ff[15] = 0xFE;
+        assert_eq!(
+            super::select_windows_identity(Some((9, partial_ff)), || panic!(
+                "fallback must not run for valid non-sentinel FileIdInfo"
+            )),
+            Some(super::WindowsFileIdentity::Id128(9, partial_ff))
+        );
+        assert_eq!(
+            super::select_windows_identity(None, || Some((11, u32::MAX, 0))),
+            Some(super::WindowsFileIdentity::Id64(
+                11,
+                u64::from(u32::MAX) << 32
+            ))
+        );
+        assert_eq!(
+            super::select_windows_identity(None, || Some((11, 0, u32::MAX))),
+            Some(super::WindowsFileIdentity::Id64(11, u64::from(u32::MAX)))
+        );
+        assert_eq!(super::select_windows_identity(None, || None), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_file_identity_rejects_directories_and_identifies_files() {
+        let dir = cache_folder("win-file-id");
+        let file = dir.join("Show - 01.mkv");
+        let other = dir.join("Show - 02.mkv");
+        let missing = dir.join("Missing.mkv");
+        std::fs::write(&file, b"a").unwrap();
+        std::fs::write(&other, b"b").unwrap();
+
+        let dir_id = super::file_identity(&dir);
+        let file_id = super::file_identity(&file);
+        let other_id = super::file_identity(&other);
+        let same_dir = super::same_windows_file(&dir, &dir);
+        let same_file = super::same_windows_file(&file, &file);
+        let distinct_files = super::same_windows_file(&file, &other);
+        let missing_left = super::same_windows_file(&missing, &file);
+        let missing_right = super::same_windows_file(&file, &missing);
+        let held = std::fs::File::open(&file).unwrap();
+        let same_while_held = super::same_windows_file(&file, &file);
+        drop(held);
+        let legacy_a = super::select_windows_identity(None, || {
+            super::by_handle_identity(&std::fs::File::open(&file).unwrap())
+        });
+        let legacy_b = super::select_windows_identity(None, || {
+            super::by_handle_identity(&std::fs::File::open(&file).unwrap())
+        });
+        let legacy_other = super::select_windows_identity(None, || {
+            super::by_handle_identity(&std::fs::File::open(&other).unwrap())
+        });
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        assert_eq!(dir_id, None, "directories must not have a file identity");
+        assert!(file_id.is_some());
+        assert_ne!(file_id, other_id);
+        assert_eq!(same_dir, Some(true));
+        assert_eq!(same_file, Some(true));
+        assert_eq!(distinct_files, Some(false));
+        assert_eq!(missing_left, None);
+        assert_eq!(missing_right, None);
+        assert_eq!(same_while_held, Some(true));
+        assert!(legacy_a.is_some());
+        assert_eq!(legacy_a, legacy_b);
+        assert_ne!(legacy_a, legacy_other);
     }
 }

@@ -4,10 +4,9 @@ import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { compare, nativeAssets, plan, requiredNativeAssets } from "./native-release.mjs";
+import { compare, isNativeReleaseTag, nativeAssets, plan, requiredNativeAssets } from "./native-release.mjs";
 
 const stable = release => !release.draft && !release.prerelease;
-const numeric = tag => /^v\d+\.\d+\.\d+(?:\.\d+)?$/.test(tag);
 const assetNames = release => release.assets.map(asset => asset.name);
 const nativeNames = release => nativeAssets(assetNames(release), release.tag_name);
 const hasRequiredNativeAssets = release => {
@@ -20,11 +19,11 @@ export function retentionPlan(releases, tag) {
   const keep = releases.find(release => release.tag_name === tag);
   if (!keep || !stable(keep)) throw new Error("Published native release is required");
   nativeNames(keep);
-  if (releases.some(release => stable(release) && numeric(release.tag_name) && compare(release.tag_name, tag) > 0)) {
+  if (releases.some(release => stable(release) && isNativeReleaseTag(release.tag_name) && compare(release.tag_name, tag) > 0)) {
     throw new Error("Only the newest stable release may prune older native releases");
   }
   const remove = releases.filter(release => {
-    if (!stable(release) || !numeric(release.tag_name) || compare(release.tag_name, tag) >= 0) return false;
+    if (!stable(release) || !isNativeReleaseTag(release.tag_name) || compare(release.tag_name, tag) >= 0) return false;
     try { return hasRequiredNativeAssets(release); } catch { return false; }
   });
   if ([keep, ...remove].some(release => !Number.isSafeInteger(release.id) || release.id <= 0)) {

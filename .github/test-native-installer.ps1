@@ -125,7 +125,10 @@ function Assert-RejectedInstall {
     Assert-UnchangedInstall @PSBoundParameters
 }
 function Invoke-WithUninstallWriteDenied {
-    param([scriptblock]$Check)
+    param(
+        [scriptblock]$Check,
+        [Security.AccessControl.RegistryRights]$DeniedRight = [Security.AccessControl.RegistryRights]::SetValue
+    )
     $rights = [Security.AccessControl.RegistryRights]::ReadPermissions -bor
         [Security.AccessControl.RegistryRights]::ChangePermissions
     $registration = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey(
@@ -138,7 +141,7 @@ function Invoke-WithUninstallWriteDenied {
         $original = $acl.GetSecurityDescriptorBinaryForm()
         $acl.AddAccessRule([Security.AccessControl.RegistryAccessRule]::new(
             [Security.Principal.WindowsIdentity]::GetCurrent().User,
-            [Security.AccessControl.RegistryRights]::SetValue,
+            $DeniedRight,
             [Security.AccessControl.AccessControlType]::Deny
         ))
         [Microsoft.Win32.RegistryAclExtensions]::SetAccessControl($registration, $acl)
@@ -257,6 +260,87 @@ try {
     $product.SetValue('', $installDirectory, [Microsoft.Win32.RegistryValueKind]::String)
     $product.Dispose()
 }
+$candidateUninstaller = Join-Path $candidate 'uninstall.exe'
+Set-Content -LiteralPath $candidateUninstaller 'candidate uninstaller'
+$candidateLicense = Join-Path $candidate 'LICENSE'
+Set-Content -LiteralPath $candidateLicense 'candidate license'
+$candidateNotices = Join-Path $candidate 'THIRD_PARTY_NOTICES.txt'
+Set-Content -LiteralPath $candidateNotices 'candidate notices'
+$candidateShortcut = Join-Path ([Environment]::GetFolderPath('Programs')) 'Kurisu Native.lnk'
+$link = (New-Object -ComObject WScript.Shell).CreateShortcut($candidateShortcut)
+$link.TargetPath = $candidateBinary
+$link.Save()
+$candidateShortcutBefore = (Get-FileHash -LiteralPath $candidateShortcut).Hash
+$registry32 = [Microsoft.Win32.RegistryKey]::OpenBaseKey('CurrentUser', 'Registry32')
+try {
+    $candidateRegistration = $registry32.CreateSubKey("$uninstallSubKey Native")
+    try {
+        $candidateRegistration.SetValue('UninstallString', $candidateUninstaller)
+    } finally { $candidateRegistration.Dispose() }
+    function Assert-CandidateRetained([string]$reason, [string[]]$expectedFiles) {
+        foreach ($path in 'Software\Kurisu Native', "$uninstallSubKey Native") {
+            $retained = $registry32.OpenSubKey($path)
+            if ($null -eq $retained) { throw "$reason removed $path" }
+            $retained.Dispose()
+        }
+        foreach ($path in $expectedFiles) {
+            if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
+                throw "$reason removed $path"
+            }
+        }
+        if ((Get-FileHash -LiteralPath $candidateShortcut).Hash -ne $candidateShortcutBefore) {
+            throw "$reason changed the candidate shortcut"
+        }
+    }
+    $savedCandidate = Join-Path $env:RUNNER_TEMP 'kurisu-candidate-retained.exe'
+    Move-Item -LiteralPath $candidateBinary -Destination $savedCandidate
+    New-Item -ItemType Directory -Path $candidateBinary | Out-Null
+    try {
+        $process = Start-Process -FilePath $installer[0].FullName -ArgumentList '/S' -Wait -PassThru
+        if ($process.ExitCode -ne 0) { throw 'Candidate cleanup prevented the active installation from updating' }
+        Assert-CandidateRetained 'Blocked candidate binary cleanup' @($candidateUninstaller, $candidateLicense, $candidateNotices, $candidateShortcut)
+        Assert-RetainedProfiles
+    } finally {
+        Remove-Item -LiteralPath $candidateBinary
+        Move-Item -LiteralPath $savedCandidate -Destination $candidateBinary
+    }
+    $savedCandidateUninstaller = Join-Path $env:RUNNER_TEMP 'kurisu-candidate-uninstaller.exe'
+    Move-Item -LiteralPath $candidateUninstaller -Destination $savedCandidateUninstaller
+    New-Item -ItemType Directory -Path $candidateUninstaller | Out-Null
+    try {
+        $process = Start-Process -FilePath $installer[0].FullName -ArgumentList '/S' -Wait -PassThru
+        if ($process.ExitCode -ne 0) { throw 'Obstructed candidate uninstaller prevented the active installation from updating' }
+        Assert-CandidateRetained 'Obstructed candidate uninstaller cleanup' @($candidateBinary, $candidateLicense, $candidateNotices, $candidateShortcut)
+    } finally {
+        Remove-Item -LiteralPath $candidateUninstaller
+        Move-Item -LiteralPath $savedCandidateUninstaller -Destination $candidateUninstaller
+    }
+    [IO.File]::SetAttributes($candidateBinary, [IO.FileAttributes]::ReadOnly)
+    try {
+        $process = Start-Process -FilePath $installer[0].FullName -ArgumentList '/S' -Wait -PassThru
+        if ($process.ExitCode -ne 0) { throw 'Read-only candidate binary prevented the active installation from updating' }
+        Assert-CandidateRetained 'Read-only candidate binary cleanup' @($candidateBinary, $candidateUninstaller, $candidateLicense, $candidateNotices, $candidateShortcut)
+    } finally {
+        [IO.File]::SetAttributes($candidateBinary, [IO.FileAttributes]::Normal)
+    }
+    foreach ($lock in @(@('Read', 'Read'), @('Read', 'None'), @('ReadWrite', 'ReadWrite'))) {
+        $heldCandidateShortcut = [IO.File]::Open($candidateShortcut, 'Open', $lock[0], $lock[1])
+        try {
+            $process = Start-Process -FilePath $installer[0].FullName -ArgumentList '/S' -Wait -PassThru
+            if ($process.ExitCode -ne 0) { throw 'Locked candidate shortcut prevented the active installation from updating' }
+            foreach ($path in 'Software\Kurisu Native', "$uninstallSubKey Native") {
+                $retained = $registry32.OpenSubKey($path)
+                if ($null -eq $retained) { throw "Locked candidate shortcut ($($lock[0])/$($lock[1])) removed $path" }
+                $retained.Dispose()
+            }
+            foreach ($path in $candidateBinary, $candidateUninstaller, $candidateLicense, $candidateNotices, $candidateShortcut) {
+                if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
+                    throw "Locked candidate shortcut ($($lock[0])/$($lock[1])) removed $path"
+                }
+            }
+        } finally { $heldCandidateShortcut.Dispose() }
+    }
+} finally { $registry32.Dispose() }
 $alternateDirectory = Join-Path $env:RUNNER_TEMP 'Alternate Kurisu'
 $process = Start-Process -FilePath $installer[0].FullName -ArgumentList "/S /D=$alternateDirectory" -Wait -PassThru
 if ($process.ExitCode -ne 0) { throw "Installer exited $($process.ExitCode)" }
@@ -266,17 +350,30 @@ if ((Get-ProductDirectory) -ne $installDirectory -or (Test-Path -LiteralPath $al
 if (Test-Path -LiteralPath (Join-Path $installDirectory '.kurisu-install.tmp')) {
     throw 'Installer left staging files behind'
 }
-if (Test-Path -LiteralPath $candidateBinary) { throw 'Verified upgrade left the candidate executable behind' }
+foreach ($path in $candidateBinary, $candidateUninstaller, $candidateLicense, $candidateNotices, $candidateShortcut) {
+    if (Test-Path -LiteralPath $path) { throw "Verified upgrade left $path behind" }
+}
+$registry32 = [Microsoft.Win32.RegistryKey]::OpenBaseKey('CurrentUser', 'Registry32')
+try {
+    foreach ($path in 'Software\Kurisu Native', "$uninstallSubKey Native") {
+        $remaining = $registry32.OpenSubKey($path)
+        if ($null -ne $remaining) {
+            $remaining.Dispose()
+            throw "Verified upgrade left $path registered"
+        }
+    }
+} finally { $registry32.Dispose() }
 Assert-RetainedProfiles
 $binary = Join-Path $installDirectory 'kurisu.exe'
 @'
 import re, subprocess, sys
 result = subprocess.run([sys.argv[1], "--version"], check=True,
                         capture_output=True, encoding="utf-8", timeout=15)
-if not re.fullmatch(r"kurisu-native [0-9.]+", result.stdout.strip()):
-    raise SystemExit("Installed executable did not report a native version")
+name = re.fullmatch(r"Kurisu-Native_([0-9]+(?:\.[0-9]+){2,3})_x64-install\.exe", sys.argv[2])
+if not name or result.stdout.strip() != f"kurisu-native {name[1]}":
+    raise SystemExit("Installed executable version differs from the installer filename")
 print(result.stdout.strip())
-'@ | python - $binary
+'@ | python - $binary ($installer[0].Name)
 if ($LASTEXITCODE -ne 0) { throw 'Installed native version check failed' }
 Add-Type @'
 using System;
@@ -357,6 +454,11 @@ try {
     Assert-RejectedUninstall
     Assert-RejectedUninstall -Registered
 } finally { $held.Dispose() }
+$attributes = [IO.File]::GetAttributes($uninstaller)
+try {
+    [IO.File]::SetAttributes($uninstaller, $attributes -bor [IO.FileAttributes]::ReadOnly)
+    Assert-RejectedUninstall -Registered
+} finally { [IO.File]::SetAttributes($uninstaller, $attributes) }
 $stagePath = Join-Path $installDirectory '.kurisu-install.tmp'
 $copiedUninstaller = Join-Path $env:RUNNER_TEMP 'kurisu-copied-uninstaller.exe'
 foreach ($mode in 'backup', 'absent') {
@@ -410,15 +512,14 @@ foreach ($mode in 'backup', 'absent') {
         New-Item -ItemType HardLink -Path $alias -Target $uninstaller | Out-Null
         $held = [IO.File]::Open($uninstaller, 'Open', 'Read', 'Read')
         try {
-            $process = Start-Process -FilePath $alias -ArgumentList "/S _?=$installDirectory" -Wait -PassThru
+            Assert-RejectedUninstall -Executable $alias
         } finally {
             $held.Dispose()
             Remove-Item -LiteralPath $alias
         }
-    } else {
-        $process = Start-Process -FilePath $registeredUninstaller -ArgumentList '/S' -Wait -PassThru
-        if (Test-Path -LiteralPath $uninstaller) { throw 'Registered uninstall left its executable' }
     }
+    $process = Start-Process -FilePath $registeredUninstaller -ArgumentList '/S' -Wait -PassThru
+    if (Test-Path -LiteralPath $uninstaller) { throw 'Registered uninstall left its executable' }
     if ($process.ExitCode -ne 0) { throw "Uninstaller exited $($process.ExitCode) after $mode recovery" }
     if ((Test-Path $binary) -or (Test-Path $stagePath) -or (Test-Path $shortcut) -or
         (Test-Path $key) -or (Test-Path $uninstallKey)) {
@@ -541,7 +642,9 @@ try {
 New-Item -ItemType Directory -Path $interruptedStage | Out-Null
 Set-Content -LiteralPath (Join-Path $interruptedStage '.swapping') -Encoding Ascii -Value '[registration]', 'shortcut=1'
 Write-InterruptedJournal $interruptedStage
-Set-Content -LiteralPath $shortcut 'Interrupted shortcut'
+$link = (New-Object -ComObject WScript.Shell).CreateShortcut($shortcut)
+$link.TargetPath = $newBinary
+$link.Save()
 $product = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Software\CateDesu\Kurisu')
 try {
     $product.SetValue('', $alternateDirectory)
@@ -555,32 +658,34 @@ try {
     $arp.SetValue('NoModify', 7, [Microsoft.Win32.RegistryValueKind]::DWord)
 } finally { $arp.Dispose() }
 try {
-    $heldShortcut = [IO.File]::Open($shortcut, 'Open', 'Read', 'Read')
-    try {
-        $failed = Start-Process -FilePath $installer[0].FullName -ArgumentList "/S /D=$alternateDirectory" -Wait -PassThru
-        if ($failed.ExitCode -ne 1 -or
-            -not (Test-Path -LiteralPath (Join-Path $interruptedStage '.swapping')) -or
-            -not (Test-Path -LiteralPath $shortcut -PathType Leaf)) {
-            throw 'Locked shortcut recovery did not retain its retry marker'
-        }
-        $arp = Get-Item -LiteralPath $uninstallKey
-        $product = Get-Item -LiteralPath $key
+    foreach ($lock in @(@('Read', 'Read'), @('Read', 'None'), @('ReadWrite', 'ReadWrite'))) {
+        $heldShortcut = [IO.File]::Open($shortcut, 'Open', $lock[0], $lock[1])
         try {
-            if ($arp.ValueCount -ne 3 -or $null -ne $arp.GetValue('DisplayName') -or
-                $arp.GetValueKind('DisplayVersion') -ne 'String' -or $arp.GetValue('DisplayVersion') -cne '' -or
-                $arp.GetValueKind('Publisher') -ne 'Binary' -or
-                [Convert]::ToHexString($arp.GetValue('Publisher')) -cne 'FF001100' -or
-                $arp.GetValueKind('NoModify') -ne 'DWord' -or $arp.GetValue('NoModify') -ne 7 -or
-                $product.ValueCount -ne 1 -or $null -ne $product.GetValue('') -or
-                $product.GetValue('Retain') -cne 'unrelated') {
-                throw 'Locked shortcut delete failure skipped restoring registry keys'
+            $failed = Start-Process -FilePath $installer[0].FullName -ArgumentList "/S /D=$alternateDirectory" -Wait -PassThru
+            if ($failed.ExitCode -ne 1 -or
+                -not (Test-Path -LiteralPath (Join-Path $interruptedStage '.swapping')) -or
+                -not (Test-Path -LiteralPath $shortcut -PathType Leaf)) {
+                throw "Locked shortcut recovery ($($lock[0])/$($lock[1])) did not retain its retry marker"
+            }
+            $arp = Get-Item -LiteralPath $uninstallKey
+            $product = Get-Item -LiteralPath $key
+            try {
+                if ($arp.ValueCount -ne 3 -or $null -ne $arp.GetValue('DisplayName') -or
+                    $arp.GetValueKind('DisplayVersion') -ne 'String' -or $arp.GetValue('DisplayVersion') -cne '' -or
+                    $arp.GetValueKind('Publisher') -ne 'Binary' -or
+                    [Convert]::ToHexString($arp.GetValue('Publisher')) -cne 'FF001100' -or
+                    $arp.GetValueKind('NoModify') -ne 'DWord' -or $arp.GetValue('NoModify') -ne 7 -or
+                    $product.ValueCount -ne 1 -or $null -ne $product.GetValue('') -or
+                    $product.GetValue('Retain') -cne 'unrelated') {
+                    throw "Locked shortcut delete failure skipped restoring registry keys ($($lock[0])/$($lock[1]))"
+                }
+            } finally {
+                $arp.Dispose()
+                $product.Dispose()
             }
         } finally {
-            $arp.Dispose()
-            $product.Dispose()
+            $heldShortcut.Dispose()
         }
-    } finally {
-        $heldShortcut.Dispose()
     }
     New-Item -ItemType Directory -Path $newBinary | Out-Null
     try {
@@ -669,9 +774,19 @@ try {
     $product = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Software\CateDesu\Kurisu')
     try { $product.SetValue('', $alternateDirectory) } finally { $product.Dispose() }
 }
+$link = (New-Object -ComObject WScript.Shell).CreateShortcut($shortcut)
+$link.TargetPath = $binary
+$link.Save()
+$foreignShortcutHash = (Get-FileHash -LiteralPath $shortcut).Hash
+$failed = Start-Process -FilePath $installer[0].FullName -ArgumentList "/S /D=$alternateDirectory" -Wait -PassThru
+if ($failed.ExitCode -ne 1 -or $foreignShortcutHash -ne (Get-FileHash -LiteralPath $shortcut).Hash -or
+    (Get-ProductDirectory) -ne $alternateDirectory -or (Get-FileHash -LiteralPath $newBinary).Hash -ne $newFiles[$newBinary]) {
+    throw 'Installer adopted or changed the shortcut for another installation'
+}
 $process = Start-Process -FilePath $newUninstaller -ArgumentList '/S' -Wait -PassThru
 if ($process.ExitCode -ne 0 -or (Test-Path $newBinary) -or (Test-Path $key) -or
-    (Test-Path $uninstallKey) -or (Test-Path $shortcut) -or (Test-Path $desktopShortcut)) {
+    (Test-Path $uninstallKey) -or (Test-Path $desktopShortcut) -or
+    $foreignShortcutHash -ne (Get-FileHash -LiteralPath $shortcut).Hash) {
     throw 'The newer installation could not be removed through its registered uninstaller'
 }
 Set-Content -LiteralPath $shortcut 'Unowned shortcut'
@@ -685,6 +800,67 @@ try {
     }
 } finally {
     if (Test-Path -LiteralPath $shortcut) { Remove-Item -LiteralPath $shortcut }
+}
+Assert-RetainedProfiles
+$aliasTarget = Join-Path $env:RUNNER_TEMP 'Kurisu candidate alias'
+$process = Start-Process -FilePath $installer[0].FullName -ArgumentList "/S /D=$aliasTarget" -Wait -PassThru
+if ($process.ExitCode -ne 0) { throw "Alias fixture install exited $($process.ExitCode)" }
+if (Test-Path -LiteralPath $candidate) { Remove-Item -LiteralPath $candidate }
+New-Item -ItemType Junction -Path $candidate -Target $aliasTarget | Out-Null
+try {
+    $registry32 = [Microsoft.Win32.RegistryKey]::OpenBaseKey('CurrentUser', 'Registry32')
+    try {
+        $candidateKey = $registry32.CreateSubKey('Software\Kurisu Native')
+        try { $candidateKey.SetValue('InstallDir', $candidate) } finally { $candidateKey.Dispose() }
+    } finally { $registry32.Dispose() }
+    $process = Start-Process -FilePath $installer[0].FullName -ArgumentList '/S' -Wait -PassThru
+    if ($process.ExitCode -ne 0) { throw "Alias fixture upgrade exited $($process.ExitCode)" }
+    $registry32 = [Microsoft.Win32.RegistryKey]::OpenBaseKey('CurrentUser', 'Registry32')
+    try {
+        $remaining = $registry32.OpenSubKey('Software\Kurisu Native')
+        if ($null -ne $remaining) {
+            $remaining.Dispose()
+            throw 'Alias upgrade skipped candidate cleanup'
+        }
+    } finally { $registry32.Dispose() }
+    foreach ($name in 'kurisu.exe', 'uninstall.exe', 'LICENSE', 'THIRD_PARTY_NOTICES.txt') {
+        if (-not (Test-Path -LiteralPath (Join-Path $aliasTarget $name) -PathType Leaf)) {
+            throw "Candidate cleanup removed $name from the active installation"
+        }
+    }
+} finally {
+    Remove-Item -LiteralPath $candidate
+}
+$aliasUninstaller = Join-Path $aliasTarget 'uninstall.exe'
+Copy-Item -LiteralPath $aliasUninstaller -Destination $copiedUninstaller -Force
+$aliasArguments = "/S _?=$aliasTarget"
+function Get-RetryUninstaller {
+    $command = (Get-ItemProperty -LiteralPath $uninstallKey).UninstallString
+    if ($command -ne ('"{0}"' -f $aliasUninstaller) -or
+        -not (Test-Path -LiteralPath $aliasUninstaller -PathType Leaf)) {
+        throw 'The registered uninstall command cannot retry this installation'
+    }
+    $command.Trim('"')
+}
+foreach ($lock in @(@('Read', 'Read'), @('Read', 'None'), @('ReadWrite', 'ReadWrite'))) {
+    $held = [IO.File]::Open($shortcut, 'Open', $lock[0], $lock[1])
+    try {
+        $failed = Start-Process -FilePath $copiedUninstaller -ArgumentList $aliasArguments -Wait -PassThru
+        if ($failed.ExitCode -ne 1 -or -not (Test-Path -LiteralPath $shortcut -PathType Leaf) -or
+            -not (Test-Path -LiteralPath (Join-Path $aliasTarget 'kurisu.exe') -PathType Leaf)) {
+            throw "Locked uninstall shortcut ($($lock[0])/$($lock[1])) was removed, deleted kurisu.exe, or its failure went unreported"
+        }
+        Get-RetryUninstaller | Out-Null
+    } finally { $held.Dispose() }
+}
+Invoke-WithUninstallWriteDenied -DeniedRight Delete -Check {
+    $failed = Start-Process -FilePath $copiedUninstaller -ArgumentList $aliasArguments -Wait -PassThru
+    if ($failed.ExitCode -ne 1) { throw 'Blocked uninstall registration did not report failure' }
+}
+$process = Start-Process -FilePath (Get-RetryUninstaller) -ArgumentList '/S' -Wait -PassThru
+if ($process.ExitCode -ne 0 -or (Test-Path $aliasUninstaller) -or (Test-Path $uninstallKey) -or
+    (Test-Path $key) -or (Test-Path $shortcut)) {
+    throw 'Retry could not remove the aliased installation and registrations'
 }
 Assert-RetainedProfiles
 Write-Output 'Native installer, upgrade, rollback, uninstall ownership and retained profile checks passed'

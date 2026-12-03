@@ -37,7 +37,12 @@ impl Workspace {
     pub(super) fn refresh_stats_covers(&mut self) {}
 
     fn load_stats(&mut self, window: &Window, cx: &mut Context<Self>) {
-        if self.stopping || self.writes_fenced() || self.profile.is_none() || self.stats.loading {
+        if self.stopping
+            || self.writes_fenced()
+            || self.core.generation() != self.generation
+            || self.profile.is_none()
+            || self.stats.loading
+        {
             return;
         }
         self.stats.request += 1;
@@ -53,11 +58,7 @@ impl Workspace {
         cx.spawn_in(window, async move |this, cx| {
             let result = joined(job.await);
             let _ = this.update_in(cx, |this, _, cx| {
-                if this.stopping
-                    || this.generation != generation
-                    || this.profile.as_ref().map(|user| user.id) != account
-                    || this.stats.request != request
-                {
+                if !this.read_scope_current(generation, account) || this.stats.request != request {
                     return;
                 }
                 this.stats.loading = false;

@@ -41,7 +41,7 @@ impl Profile {
             "kurisu-shell-close-{}-{seq}-{nonce}",
             std::process::id()
         ));
-        std::fs::create_dir(&path).unwrap();
+        crate::platform::create_private_test_dir(&path);
         Self {
             path,
             app: tc.clone(),

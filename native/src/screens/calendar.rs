@@ -249,7 +249,11 @@ impl Workspace {
     }
 
     fn load_calendar(&mut self, window: &Window, cx: &mut Context<Self>) {
-        if self.stopping || self.writes_fenced() || self.profile.is_none() || self.calendar.loading
+        if self.stopping
+            || self.writes_fenced()
+            || self.core.generation() != self.generation
+            || self.profile.is_none()
+            || self.calendar.loading
         {
             return;
         }
@@ -273,10 +277,7 @@ impl Workspace {
         cx.spawn_in(window, async move |this, cx| {
             let result = joined(job.await);
             let _ = this.update_in(cx, |this, window, cx| {
-                if this.stopping
-                    || this.generation != generation
-                    || this.profile.as_ref().map(|user| user.id) != account
-                    || this.calendar.request != request
+                if !this.read_scope_current(generation, account) || this.calendar.request != request
                 {
                     return;
                 }

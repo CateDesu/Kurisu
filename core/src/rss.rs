@@ -559,8 +559,10 @@ pub(crate) fn parse_rss_checked(xml: &str) -> ParsedFeed {
                                 "pubDate" | "dc:date" => {
                                     it.published = parse_date(v).or(it.published)
                                 }
-                                "nyaa:infoHash" => it.info_hash = Some(v.to_string()),
-                                "nyaa:size" => it.size = Some(v.to_string()),
+                                "nyaa:infoHash" => {
+                                    it.info_hash = (!v.is_empty()).then(|| v.to_string())
+                                }
+                                "nyaa:size" => it.size = (!v.is_empty()).then(|| v.to_string()),
                                 "nyaa:seeders" => it.seeders = v.parse().ok(),
                                 "nyaa:leechers" => it.leechers = v.parse().ok(),
                                 "nyaa:categoryId" => {
@@ -640,18 +642,40 @@ fn decode_reference(t: &quick_xml::events::BytesRef) -> String {
     .unwrap_or(escaped)
 }
 
+fn parse_iso_utc(candidate: &str) -> Option<i64> {
+    if let Ok(d) = chrono::DateTime::parse_from_rfc3339(&format!("{candidate}Z")) {
+        return Some(d.timestamp());
+    }
+    for fmt in ["%Y-%m-%dT%H:%M:%S%.f", "%Y-%m-%d %H:%M:%S%.f"] {
+        if let Ok(d) = chrono::NaiveDateTime::parse_from_str(candidate, fmt) {
+            return Some(d.and_utc().timestamp());
+        }
+    }
+    None
+}
+
 /// Dates without a timezone use UTC.
 fn parse_date(s: &str) -> Option<i64> {
     if let Ok(d) = chrono::DateTime::parse_from_rfc2822(s) {
         return Some(d.timestamp());
     }
+    if s.len() > 3 && s.as_bytes()[s.len() - 3..].eq_ignore_ascii_case(b"utc") {
+        let prefix = &s[..s.len() - 3];
+        if prefix.ends_with(|c: char| c.is_ascii_whitespace()) {
+            let trimmed = prefix.trim_end();
+            if let Ok(d) = chrono::DateTime::parse_from_rfc2822(&format!("{trimmed} +0000")) {
+                return Some(d.timestamp());
+            }
+            if let Some(ts) = parse_iso_utc(trimmed) {
+                return Some(ts);
+            }
+        }
+    }
     if let Ok(d) = chrono::DateTime::parse_from_rfc3339(s) {
         return Some(d.timestamp());
     }
-    for fmt in ["%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M:%S"] {
-        if let Ok(d) = chrono::NaiveDateTime::parse_from_str(s, fmt) {
-            return Some(d.and_utc().timestamp());
-        }
+    if let Some(ts) = parse_iso_utc(s) {
+        return Some(ts);
     }
     if let Ok(d) = chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d") {
         return d.and_hms_opt(0, 0, 0).map(|t| t.and_utc().timestamp());
@@ -1257,6 +1281,88 @@ mod tests {
         assert_eq!(items[2].published, Some(ts));
         assert_eq!(items[3].published, Some(ts));
         assert_eq!(items[4].published, Some(ts - (21 * 3600 + 38 * 60)));
+    }
+
+    #[test]
+    fn parses_utc_suffixed_dates_and_treats_empty_nyaa_metadata_as_absent() {
+        let xml = r#"<rss version="2.0" xmlns:nyaa="https://nyaa.si/xmlns/nyaa"><channel>
+            <item>
+              <title>RFC2822 - 01</title>
+              <link>https://example.com/1.torrent</link>
+              <pubDate>Mon, 20 Jul 2026 21:38:00 -0000</pubDate>
+            </item>
+            <item>
+              <title>RFC2822 UTC - 02</title>
+              <link>https://example.com/2.torrent</link>
+              <pubDate>Mon, 20 Jul 2026 21:38:00 UTC</pubDate>
+              <nyaa:infoHash></nyaa:infoHash>
+              <nyaa:size>   </nyaa:size>
+            </item>
+            <item>
+              <title>Naive UTC - 03</title>
+              <link>https://example.com/3.torrent</link>
+              <pubDate>2026-07-20 21:38:00 UTC</pubDate>
+            </item>
+            <item>
+              <title>ISO space utc - 04</title>
+              <link>https://example.com/4.torrent</link>
+              <dc:date>2026-07-20T21:38:00  utc</dc:date>
+            </item>
+            <item>
+              <title>Bad UTC suffix - 05</title>
+              <link>https://example.com/5.torrent</link>
+              <pubDate>Mon, 20 Jul 2026 21:38:00 fooUTC</pubDate>
+            </item>
+        </channel></rss>"#;
+        let items = parse_rss(xml);
+        assert_eq!(items.len(), 5);
+        let ts = items[0].published.expect("rfc2822 pubDate");
+        assert_eq!(items[1].published, Some(ts));
+        assert_eq!(items[1].info_hash, None);
+        assert_eq!(items[1].size, None);
+        assert_eq!(items[2].published, Some(ts));
+        assert_eq!(items[3].published, Some(ts));
+        assert_eq!(items[4].published, None);
+    }
+
+    #[test]
+    fn parses_mixed_case_utc_and_fractional_iso_dates_while_rejecting_double_zones() {
+        let ts = parse_date("Mon, 20 Jul 2026 21:38:00 +0000").unwrap();
+        for positive in [
+            "Mon, 20 Jul 2026 21:38:00 Utc",
+            "2026-07-20 21:38:00 Utc",
+            "2026-07-20T21:38:00.123",
+            "2026-07-20 21:38:00.123 UTC",
+            "2026-07-20t21:38:00 utc",
+            "2026-07-20t21:38:00.5 Utc",
+            "2026-7-20 21:38:00.123",
+        ] {
+            assert_eq!(
+                parse_date(positive),
+                Some(ts),
+                "expected valid date: {positive}"
+            );
+        }
+        assert!(parse_date("2026-07-20T23:59:60").is_some());
+        assert!(parse_date("2026-07-20 23:59:60 UTC").is_some());
+
+        for negative in [
+            "Mon, 20 Jul 2026 21:38:00 +0900 UTC",
+            "2026-07-20T21:38:00+09:00 UTC",
+            "2026-07-20T21:38:00Z UTC",
+            "Mon, 20 Jul 2026 21:38:00 JST",
+            "あ",
+            "あa",
+            "😀",
+            "日本語utc",
+            "2026-07-20 21:38:00\u{3000}utc",
+        ] {
+            assert_eq!(
+                parse_date(negative),
+                None,
+                "expected invalid date: {negative}"
+            );
+        }
     }
 
     async fn fetch_with_server(

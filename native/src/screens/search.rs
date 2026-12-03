@@ -224,6 +224,7 @@ impl Workspace {
         }
         if !self.stopping
             && !self.writes_fenced()
+            && self.core.generation() == self.generation
             && !self.search.searching
             && let Some((term, more)) = self.search.resume.take()
         {
@@ -267,6 +268,7 @@ impl Workspace {
     ) {
         if self.stopping
             || self.writes_fenced()
+            || self.core.generation() != self.generation
             || self.profile.is_none()
             || self.search.searching
             || term.is_empty()
@@ -290,11 +292,7 @@ impl Workspace {
         cx.spawn_in(window, async move |this, cx| {
             let result = joined(job.await);
             let _ = this.update_in(cx, |this, _window, cx| {
-                if this.stopping
-                    || this.generation != generation
-                    || this.profile.as_ref().map(|user| user.id) != account
-                    || this.search.request != request
-                {
+                if !this.read_scope_current(generation, account) || this.search.request != request {
                     return;
                 }
                 this.search.searching = false;
@@ -688,6 +686,7 @@ pub(super) fn media_card(
                 .role(gpui::Role::Button)
                 .aria_label(format!("Open details for {title}"))
                 .focusable()
+                .focus_visible(|style| style.border_1().border_color(rgb(ACCENT)))
                 .tab_stop(true)
                 .cursor_pointer()
                 .w_full()
@@ -728,6 +727,7 @@ pub(super) fn media_card(
                 .role(gpui::Role::Button)
                 .aria_label(format!("Open details for {title}"))
                 .focusable()
+                .focus_visible(|style| style.border_1().border_color(rgb(ACCENT)))
                 .tab_stop(true)
                 .cursor_pointer()
                 .capture_key_down({
