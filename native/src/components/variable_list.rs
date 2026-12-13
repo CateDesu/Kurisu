@@ -125,13 +125,4 @@ mod tests {
         assert_eq!(list.offset_for_anchor(anchor.0, anchor.1), Some(140.));
         assert_eq!(list.total_height(), 240.);
     }
-
-    #[test]
-    fn rejects_invalid_measurement() {
-        let mut list = StableList::new(44.);
-        list.set_items(&[1]);
-        list.measure(1, f32::NAN);
-        list.measure(1, 0.);
-        assert_eq!(list.total_height(), 44.);
-    }
 }

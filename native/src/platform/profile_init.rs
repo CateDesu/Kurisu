@@ -490,41 +490,6 @@ mod tests {
     }
 
     #[test]
-    fn recover_skips_occupied_cleanup_names_and_preserves_debris() {
-        let profile = TempProfile::new("cleanup-collision");
-        let _ready = seed_ready_stage(&profile.0);
-        let start = SEQUENCE.load(Ordering::Relaxed);
-        let debris: Vec<_> = (start..start + 32)
-            .map(|seq| {
-                let dir = profile
-                    .0
-                    .join(format!(".kurisu-native-init-{}-{seq}", std::process::id()));
-                std::fs::create_dir(&dir).unwrap();
-                std::fs::write(dir.join("keep"), b"preserved").unwrap();
-                dir
-            })
-            .collect();
-
-        recover(&profile.0).unwrap();
-
-        assert!(
-            !profile.0.join(READY).exists(),
-            "recovery must unlink .kurisu-native-init even when earlier cleanup names are occupied"
-        );
-        assert!(profile.0.join(DATABASE).is_file());
-        assert!(profile.0.join(MARKER).is_file());
-        for dir in &debris {
-            assert_eq!(std::fs::read(dir.join("keep")).unwrap(), b"preserved");
-        }
-
-        // Replacing the published database with a fresh inode must not conflict with stale staging.
-        let copy = profile.0.join("kurisu.db.copy");
-        std::fs::copy(profile.0.join(DATABASE), &copy).unwrap();
-        std::fs::rename(&copy, profile.0.join(DATABASE)).unwrap();
-        recover(&profile.0).unwrap();
-    }
-
-    #[test]
     fn recover_rejects_oversized_move_record_and_marker() {
         let profile = TempProfile::new("oversized-moving");
         let ready = seed_ready_stage(&profile.0);

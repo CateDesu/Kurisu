@@ -103,19 +103,23 @@ impl FixtureChild {
     }
 }
 
+pub(super) fn fixture_cases<T: Clone + std::fmt::Debug>(cases: &[T], mut run: impl FnMut(T, &str)) {
+    // Each child reruns this test with only its own gate set.
+    let gate = |index| format!("KURISU_FIXTURE_CASE_{index}");
+    if let Some(index) = (0..cases.len()).find(|&i| std::env::var_os(gate(i)).is_some()) {
+        run(cases[index].clone(), &gate(index));
+        return;
+    }
+    for (index, case) in cases.iter().cloned().enumerate() {
+        eprintln!("Fixture case {case:?}");
+        run(case, &gate(index));
+    }
+}
+
 pub(super) fn serve(
     test_name: &str,
     child_flag: &str,
     endpoint: &str,
-    respond: impl FnMut(Request, &mut FixtureChild),
-) {
-    serve_endpoints(test_name, child_flag, &[endpoint], respond);
-}
-
-pub(super) fn serve_endpoints(
-    test_name: &str,
-    child_flag: &str,
-    endpoints: &[&str],
     mut respond: impl FnMut(Request, &mut FixtureChild),
 ) {
     assert_eq!(
@@ -146,9 +150,7 @@ pub(super) fn serve_endpoints(
         .env("TEMP", &dir.0)
         .stdout(log.try_clone().unwrap())
         .stderr(log);
-    for endpoint in endpoints {
-        command.env(endpoint, format!("http://{address}"));
-    }
+    command.env(endpoint, format!("http://{address}"));
     let process = command.spawn().unwrap();
     let mut child = FixtureChild {
         gate,

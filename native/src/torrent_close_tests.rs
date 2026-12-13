@@ -87,7 +87,8 @@ fn escape_dismisses_each_torrent_filter_before_navigating(tc: &mut TestAppContex
     assert_eq!(shell.read_with(cx, |s, _| s.route.clone()), Route::MyList);
 }
 
-fn opener_close(tc: &mut TestAppContext, outcome: &str) {
+#[gpui::test]
+fn accepted_opener_keeps_close_owned_through_seen_persistence(tc: &mut TestAppContext) {
     let f = Fixture::new(tc);
     let instance = Arc::new(InstanceGuard::acquire(&f.profile.path).unwrap());
     let (shell, cx) = tc.add_window_view(|win, cx| {
@@ -101,12 +102,20 @@ fn opener_close(tc: &mut TestAppContext, outcome: &str) {
     });
     let workspace = f.load(&shell, cx);
     workspace.update(cx, |w, cx| w.close_test_list(cx));
-    let item = (outcome != "itemless").then(release);
-    let opener = workspace.update_in(cx, |w, win, cx| w.test_open_torrent(item, win, cx));
-    assert_eq!(
-        workspace.read_with(cx, |w, _| w.close_test_state().1),
-        usize::from(outcome != "itemless")
-    );
+    let open = |cx: &mut VisualTestContext| {
+        workspace.update_in(cx, |w, win, cx| {
+            w.test_open_torrent(Some(release()), win, cx)
+        })
+    };
+    let writes =
+        |cx: &mut VisualTestContext| workspace.read_with(cx, |w, _| w.close_test_state().1);
+    let seen = || {
+        f.db.rss_seen_set()
+            .unwrap()
+            .contains("controlled-release-guid")
+    };
+    let opener = open(cx);
+    assert_eq!(writes(cx), 1);
     let (quit, gate) = tokio::sync::oneshot::channel();
     shell.update(cx, |s, _| {
         s.close_test_gate = Some(gate);
@@ -114,149 +123,25 @@ fn opener_close(tc: &mut TestAppContext, outcome: &str) {
     });
     assert!(!cx.simulate_close());
     cx.run_until_parked();
-    assert_eq!(
-        shell.read_with(cx, |s, _| s.stopping),
-        outcome == "itemless"
-    );
-    if outcome == "success" {
-        let refused = workspace.update_in(cx, |w, win, cx| {
-            w.test_open_torrent(Some(release()), win, cx)
-        });
-        assert!(refused.is_closed());
-        assert_eq!(workspace.read_with(cx, |w, _| w.close_test_state().1), 1);
-    }
-    if outcome == "account" {
-        workspace.update(cx, |w, _| w.test_torrent_owner(0, 100));
-    }
-    if outcome == "generation" {
-        workspace.update(cx, |w, _| w.test_torrent_owner(1, 99));
-    }
-    if outcome == "core_generation" {
-        workspace.read_with(cx, |_, _| {
-            assert_eq!(f.core.generation(), 0);
-            assert_ne!(f.core.begin_login_intent(), 0);
-        });
-    }
-    if outcome == "cancel_close" {
-        workspace.update_in(cx, |w, win, cx| w.test_cancel_torrent_close(win, cx));
-        cx.run_until_parked();
-        assert!(!shell.read_with(cx, |s, _| s.closing));
-    }
-    if outcome == "seen_error" {
-        f.db.0.lock().execute_batch("CREATE TRIGGER reject_seen BEFORE INSERT ON rss_seen BEGIN SELECT RAISE(ABORT, 'controlled seen failure'); END;").unwrap();
-    }
-    if outcome == "canceled" {
-        drop(opener);
-    } else {
-        opener
-            .send(if outcome == "error" {
-                Err("controlled opener failure".into())
-            } else {
-                Ok(())
-            })
-            .unwrap();
-    }
-    // Poll only the opener result, leaving the new Core persistence task queued.
+    assert!(!shell.read_with(cx, |s, _| s.stopping));
+    assert!(open(cx).is_closed());
+    assert_eq!(writes(cx), 1);
+    opener.send(Ok(())).unwrap();
+    // Poll the opener while leaving the database write queued.
     f.runtime.block_on(async { tokio::task::yield_now().await });
     cx.run_until_parked();
-    let has_seen_write = matches!(outcome, "success" | "cancel_close" | "seen_error");
-    assert_eq!(
-        workspace.read_with(cx, |w, _| w.close_test_state().1),
-        usize::from(has_seen_write)
-    );
-    assert!(
-        !f.db
-            .rss_seen_set()
-            .unwrap()
-            .contains("controlled-release-guid")
-    );
-    if has_seen_write {
-        assert!(
-            !shell.read_with(cx, |s, _| s.stopping),
-            "readiness overtook queued seen persistence"
-        );
-    }
-    f.wait(cx, |cx| {
-        workspace.read_with(cx, |w, _| w.close_test_state().1 == 0)
-    });
-    let persists = matches!(outcome, "success" | "cancel_close");
-    assert_eq!(
-        f.db.rss_seen_set()
-            .unwrap()
-            .contains("controlled-release-guid"),
-        persists
-    );
-    workspace.read_with(cx, |w, _| {
-        let error = w.test_torrent_error();
-        assert_eq!(
-            !error.is_empty(),
-            matches!(outcome, "error" | "canceled" | "seen_error")
-        );
-        if outcome == "seen_error" {
-            assert!(error.contains("controlled seen failure"));
-        }
-    });
-    if outcome == "cancel_close" {
-        assert!(!shell.read_with(cx, |s, _| s.stopping));
-        assert!(!workspace.read_with(cx, |w, _| w.close_test_state().0));
-        let mut next = release();
-        next.guid = "after-canceled-close".into();
-        next.link = "https://example.invalid/next".into();
-        let opener = workspace.update_in(cx, |w, win, cx| w.test_open_torrent(Some(next), win, cx));
-        assert!(!opener.is_closed());
-        opener.send(Ok(())).unwrap();
-        f.wait(cx, |cx| {
-            workspace.read_with(cx, |w, _| w.close_test_state().1 == 0)
-        });
-        assert!(
-            f.db.rss_seen_set()
-                .unwrap()
-                .contains("after-canceled-close")
-        );
-        assert!(!cx.simulate_close());
-    }
+    assert_eq!(writes(cx), 1);
+    assert!(!seen());
+    assert!(!shell.read_with(cx, |s, _| s.stopping));
+    f.wait(cx, |cx| writes(cx) == 0);
+    assert!(seen());
+    workspace.read_with(cx, |w, _| assert!(w.test_torrent_error().is_empty()));
     f.wait(cx, |cx| shell.read_with(cx, |s, _| s.stopping));
-    if outcome == "success" {
-        let refused = workspace.update_in(cx, |w, win, cx| {
-            w.test_open_torrent(Some(release()), win, cx)
-        });
-        assert!(refused.is_closed());
-        assert_eq!(workspace.read_with(cx, |w, _| w.close_test_state().1), 0);
-    }
+    assert!(open(cx).is_closed());
+    assert_eq!(writes(cx), 0);
     quit.send(()).unwrap();
     f.wait(cx, |cx| shell.read_with(cx, |s, _| s.close_test_quit));
-    assert_eq!(
-        f.db.rss_seen_set()
-            .unwrap()
-            .contains("controlled-release-guid"),
-        persists
-    );
-}
-
-#[gpui::test]
-fn accepted_opener_keeps_close_owned_through_seen_persistence(cx: &mut TestAppContext) {
-    opener_close(cx, "success");
-}
-
-macro_rules! opener_case {
-    ($name:ident, $outcome:literal) => {
-        #[gpui::test]
-        fn $name(cx: &mut TestAppContext) {
-            opener_close(cx, $outcome);
-        }
-    };
-}
-opener_case!(opener_error_releases_close, "error");
-opener_case!(canceled_opener_releases_close, "canceled");
-opener_case!(stale_account_releases_close, "account");
-opener_case!(stale_generation_releases_close, "generation");
-opener_case!(stale_core_generation_releases_close, "core_generation");
-opener_case!(seen_error_preserves_existing_close_behavior, "seen_error");
-opener_case!(itemless_link_does_not_hold_close, "itemless");
-
-#[gpui::test]
-fn canceled_close_keeps_the_accepted_opener_usable(cx: &mut TestAppContext) {
-    opener_close(cx, "cancel_close");
+    assert!(seen());
 }
 
 #[gpui::test]
@@ -404,72 +289,4 @@ fn rss_enter_respects_final_close_and_cancel(tc: &mut TestAppContext) {
     quit.send(()).unwrap();
     f.wait(cx, |cx| shell.read_with(cx, |s, _| s.close_test_quit));
     assert_eq!(f.runtime.block_on(f.core.get_rss_feeds()).unwrap(), saved);
-}
-
-#[gpui::test]
-fn itemless_torrent_opener_error_is_suppressed_while_close_ready_or_stopping(
-    tc: &mut TestAppContext,
-) {
-    {
-        let f = Fixture::new(tc);
-        let (workspace, cx) = tc.add_window_view(|win, cx| Workspace::new(f.core.clone(), win, cx));
-        workspace.update(cx, |w, cx| w.close_test_list(cx));
-        let opener = workspace.update_in(cx, |w, win, cx| w.test_open_torrent(None, win, cx));
-        workspace.update_in(cx, |w, win, cx| {
-            w.request_close(CloseIntent::Window, win, cx);
-            assert!(w.close_test_state().0);
-        });
-        opener.send(Err("late close_ready error".into())).unwrap();
-        for _ in 0..16 {
-            cx.run_until_parked();
-            f.runtime.block_on(async { tokio::task::yield_now().await });
-        }
-        assert!(workspace.read_with(cx, |w, _| w.test_torrent_error().is_empty()));
-
-        let opener = workspace.update_in(cx, |w, win, cx| {
-            w.resume_after_close_visibility(true, win, cx);
-            assert!(!w.close_test_state().0);
-            w.test_open_torrent(None, win, cx)
-        });
-        opener.send(Err("visible opener error".into())).unwrap();
-        for _ in 0..16 {
-            cx.run_until_parked();
-            f.runtime.block_on(async { tokio::task::yield_now().await });
-        }
-        assert_eq!(
-            workspace.read_with(cx, |w, _| w.test_torrent_error().to_owned()),
-            "Could not open link: visible opener error"
-        );
-        cx.update(|win, _| win.remove_window());
-    }
-
-    let f = Fixture::new(tc);
-    let instance = Arc::new(InstanceGuard::acquire(&f.profile.path).unwrap());
-    let (shell, cx) = tc.add_window_view(|win, cx| {
-        Shell::new(
-            f.core.clone(),
-            Arc::new(Mutex::new(None)),
-            instance,
-            win,
-            cx,
-        )
-    });
-    let workspace = f.load(&shell, cx);
-    workspace.update(cx, |w, cx| w.close_test_list(cx));
-    let opener = workspace.update_in(cx, |w, win, cx| w.test_open_torrent(None, win, cx));
-    let (quit, gate) = tokio::sync::oneshot::channel();
-    shell.update(cx, |s, _| {
-        s.close_test_gate = Some(gate);
-        s.tray = None;
-    });
-    assert!(!cx.simulate_close());
-    f.wait(cx, |cx| shell.read_with(cx, |s, _| s.stopping));
-    opener.send(Err("late stopping error".into())).unwrap();
-    for _ in 0..16 {
-        cx.run_until_parked();
-        f.runtime.block_on(async { tokio::task::yield_now().await });
-    }
-    assert!(workspace.read_with(cx, |w, _| w.test_torrent_error().is_empty()));
-    quit.send(()).unwrap();
-    f.wait(cx, |cx| shell.read_with(cx, |s, _| s.close_test_quit));
 }

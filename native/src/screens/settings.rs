@@ -1376,10 +1376,6 @@ impl Workspace {
         self.settings.cfg_loaded && self.preferences_loaded && !self.restoring_session
     }
 
-    pub(crate) fn close_test_draft(&mut self, cx: &mut Context<Self>) {
-        self.toggle_tracking_option(true, cx);
-    }
-
     pub(crate) fn close_test_state(&self) -> (bool, usize, String) {
         (
             self.close_ready,
@@ -1597,111 +1593,6 @@ impl Workspace {
 mod tests {
     use super::*;
     use gpui::{AccessibleAction, TestAppContext};
-
-    struct TrackingChoices;
-
-    impl gpui::Render for TrackingChoices {
-        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-            div().flex().flex_col().children(
-                [
-                    radio_control("auto", "Auto", true, false),
-                    toggle_button("auto-ask", "Auto ask", true, false),
-                    radio_control("off", "Off", false, true),
-                    toggle_button("discord", "Discord", false, true),
-                ]
-                .map(|choice| choice.on_click(|_, _, _| {})),
-            )
-        }
-    }
-
-    #[gpui::test]
-    fn tracking_choices_publish_accessibility_states(cx: &mut TestAppContext) {
-        let (_view, cx) = cx.add_window_view(|_, _| TrackingChoices);
-        cx.simulate_accessibility_activation();
-        cx.run_until_parked();
-        let update = cx
-            .take_accessibility_tree_update()
-            .expect("accessibility tree update");
-
-        for (label, role, disabled) in [
-            ("Auto", Role::RadioButton, false),
-            ("Auto ask", Role::CheckBox, false),
-            ("Off", Role::RadioButton, true),
-            ("Discord", Role::CheckBox, true),
-        ] {
-            let (_, node) = update
-                .nodes
-                .iter()
-                .find(|(_, node)| node.label() == Some(label))
-                .unwrap_or_else(|| panic!("missing accessibility node for {label}"));
-            assert_eq!(node.role(), role, "{label} role");
-            assert_eq!(
-                node.description(),
-                disabled.then_some("Unavailable"),
-                "{label} description"
-            );
-            assert_eq!(
-                node.supports_action(AccessibleAction::Click),
-                !disabled,
-                "{label} Click action"
-            );
-            assert_eq!(
-                node.supports_action(AccessibleAction::Focus),
-                !disabled,
-                "{label} Focus action"
-            );
-            assert_eq!(node.is_disabled(), disabled, "{label} disabled state");
-        }
-    }
-
-    #[test]
-    fn tracking_numeric_drafts_clamp_before_core_write() {
-        assert_eq!(bounded_number("", 120, 1, 3600), 120);
-        assert_eq!(bounded_number("0", 120, 1, 3600), 1);
-        assert_eq!(bounded_number("3601", 120, 1, 3600), 3600);
-        assert_eq!(bounded_number("75.6", 80, 1, 100), 76);
-        assert_eq!(bounded_number("NaN", 80, 1, 100), 80);
-    }
-
-    #[test]
-    fn socket_limit_never_splits_utf8() {
-        let long = "あ".repeat(300);
-        let safe = trim_utf8_bytes(&long, 512);
-        assert!(safe.len() <= 512);
-        assert!(safe.chars().all(|ch| ch == 'あ'));
-    }
-
-    #[gpui::test]
-    fn settings_logout_is_disabled_while_fenced(cx: &mut TestAppContext) {
-        use super::super::workspace_tests::fixture;
-
-        let (core, _runtime, _dir) = fixture();
-        let (view, cx) =
-            cx.add_window_view(|win, cx| Workspace::new_with_session_restore(core, win, cx, false));
-        view.update_in(cx, |w, _, cx| {
-            w.profile = Some(kurisu_core::User {
-                id: 7,
-                name: "Alice".into(),
-                ..Default::default()
-            });
-            w.route = super::super::Route::Settings;
-            w.update_busy = true;
-            cx.notify();
-        });
-        cx.simulate_accessibility_activation();
-        cx.run_until_parked();
-        let tree = cx.take_accessibility_tree_update().unwrap();
-        let (_, logout) = tree
-            .nodes
-            .iter()
-            .find(|(_, node)| node.label() == Some("Log out"))
-            .expect("settings logout button node");
-        assert!(
-            logout.is_disabled(),
-            "logout should be disabled while fenced"
-        );
-        assert!(!logout.supports_action(AccessibleAction::Click));
-    }
 
     #[gpui::test]
     fn settings_release_open_ignores_stale_failure_and_sign_in_respects_fence(

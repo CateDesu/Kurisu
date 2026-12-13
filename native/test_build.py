@@ -447,9 +447,11 @@ class PackagingTests(unittest.TestCase):
             with (root / "Cargo.toml").open("a") as manifest:
                 manifest.write('[dependencies]\nlog="0.4"\nenv_logger="0.11"\n'
                                'kurisu-core={path="fixture-core"}\n')
-            BUILD.subprocess.run(["cargo", "generate-lockfile", "--offline", "--manifest-path",
-                                  str(root / "Cargo.toml")], check=True, env=environment,
-                                 capture_output=True, timeout=60)
+            # Keep locked versions when resolving the smaller fixture offline.
+            shutil.copyfile(BUILD.ROOT / "Cargo.lock", root / "Cargo.lock")
+            BUILD.subprocess.run(["cargo", "metadata", "--offline", "--format-version", "1",
+                                  "--filter-platform", target, "--manifest-path", str(root / "Cargo.toml")],
+                                 check=True, env=environment, stdout=BUILD.subprocess.DEVNULL, timeout=60)
             def notices(destination, offline, selected=None):
                 self.assertEqual(selected, target)
                 (destination / "LICENSE").write_text(license_text)

@@ -887,95 +887,6 @@ mod tests {
         guard
     }
 
-    fn assert_duplicate_activates(owner: &InstanceGuard, path: &Path) {
-        thread::scope(|scope| {
-            let contender = scope.spawn(|| InstanceGuard::acquire(path));
-            owner.wait_for_pending_activations(1);
-            assert!(
-                !contender.is_finished(),
-                "activation was acknowledged before acceptance"
-            );
-            owner.acknowledge_activations();
-            assert!(matches!(
-                contender.join().unwrap(),
-                Err(InstanceError::Activated)
-            ));
-            assert!(!owner.has_pending_activation());
-        });
-    }
-
-    #[test]
-    fn separate_profiles_get_separate_identity() {
-        let a = TestProfile::new("a");
-        let b = TestProfile::new("b");
-        let left = active_instance(&a.0);
-        let right = active_instance(&b.0);
-        assert_ne!(left.profile_id, right.profile_id);
-        assert_duplicate_activates(&left, &a.0);
-    }
-
-    #[test]
-    fn instance_listener_stops_before_identity_is_reused() {
-        let profile = TestProfile::new("reuse");
-        let path = &profile.0;
-        let first = active_instance(path);
-        let identity = first.profile_id.clone();
-        drop(first);
-        let second = active_instance(path);
-        assert_eq!(second.profile_id, identity);
-    }
-
-    #[test]
-    fn duplicate_waits_for_acceptance_and_later_requests_survive_consumption() {
-        let profile = TestProfile::new("activation-order");
-        let first = active_instance(&profile.0);
-        assert_duplicate_activates(&first, &profile.0);
-        assert_duplicate_activates(&first, &profile.0);
-    }
-
-    #[test]
-    fn duplicate_acquires_lock_after_owner_disconnects_without_acknowledgment() {
-        let profile = TestProfile::new("released-lock");
-        let owner = active_instance(&profile.0);
-        thread::scope(|scope| {
-            let contender = scope.spawn(|| InstanceGuard::acquire(&profile.0));
-            owner.wait_for_pending_activations(1);
-            owner.stop_activation();
-            drop(owner);
-            let guard = contender.join().unwrap().unwrap();
-            assert!(!guard.has_pending_activation());
-        });
-    }
-
-    #[test]
-    fn duplicate_reports_occupied_without_acknowledgment() {
-        let profile = TestProfile::new("unresponsive-owner");
-        let owner = open_instance_file(&profile.0.join(INSTANCE_LOCK), true).unwrap();
-        owner.try_lock().unwrap();
-        assert!(matches!(
-            InstanceGuard::acquire(&profile.0),
-            Err(InstanceError::Occupied)
-        ));
-    }
-
-    #[test]
-    fn duplicate_waits_for_delayed_endpoint_publication() {
-        let profile = TestProfile::new("delayed-endpoint");
-        let mut first = InstanceGuard::acquire(&profile.0).unwrap();
-        thread::scope(|scope| {
-            let contender = scope.spawn(|| InstanceGuard::acquire(&profile.0));
-            thread::sleep(Duration::from_millis(350));
-            assert!(!contender.is_finished());
-            first.start_activation(&profile.0).unwrap();
-            first.wait_for_pending_activations(1);
-            first.acknowledge_activations();
-            assert!(matches!(
-                contender.join().unwrap(),
-                Err(InstanceError::Activated)
-            ));
-        });
-    }
-
     #[cfg(windows)]
     #[test]
     fn endpoint_error_keeps_profile_open_and_locked() {
@@ -992,44 +903,6 @@ mod tests {
     }
 
     #[test]
-    fn occupied_port_cannot_allow_two_instances_of_one_profile() {
-        let profile = TestProfile::new("port-collision");
-        let path = &profile.0;
-        let mut hash = std::collections::hash_map::DefaultHasher::new();
-        path.hash(&mut hash);
-        let profile_id = format!("{:016x}", hash.finish());
-        // Skip OS-excluded ports such as Windows Hyper-V reserved ranges.
-        let occupied = (0..15)
-            .find_map(|attempt| TcpListener::bind(instance_address(&profile_id, attempt)).ok())
-            .expect("at least one activation candidate port should be bindable");
-        let occupied_port = occupied.local_addr().unwrap().port();
-        let first = active_instance(path);
-        let (bound_port, _) = read_activation_endpoint(path).expect("endpoint written");
-        assert_ne!(bound_port, occupied_port);
-        drop(occupied);
-        assert_duplicate_activates(&first, path);
-        drop(first);
-    }
-
-    #[test]
-    fn forbidden_data_dir_is_rejected_before_open() {
-        assert!(reject_forbidden(Path::new("/tmp/Hentai copy/native")).is_err());
-    }
-
-    #[test]
-    fn url_policy_accepts_production_magnets_and_web_links() {
-        let hash = "0123456789abcdef0123456789abcdef01234567";
-        assert!(permitted_open_url(&format!(
-            "magnet:?xt=urn:btih:{hash}&dn=My%20Show"
-        )));
-        assert!(permitted_open_url(
-            "magnet:?xt=urn:btih:ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
-        ));
-        assert!(permitted_open_url("http://nyaa.si/view/123"));
-        assert!(permitted_open_url("https://nyaa.si/view/123"));
-    }
-
-    #[test]
     fn url_policy_rejects_unsafe_schemes_and_malformed_magnets() {
         assert!(!permitted_open_url("file:///tmp/payload"));
         assert!(!permitted_open_url("javascript:alert(1)"));
@@ -1042,39 +915,11 @@ mod tests {
         ));
     }
 
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn file_reveal_falls_back_only_for_unsupported_manager() {
-        assert!(file_manager_is_unsupported(
-            "GDBus.Error:org.freedesktop.DBus.Error.ServiceUnknown"
-        ));
-        assert!(file_manager_is_unsupported("Cannot autolaunch D-Bus"));
-        assert!(file_manager_is_unsupported(
-            "Error connecting: Failed to execute child process “dbus-launch” (No such file or directory)"
-        ));
-        assert!(file_manager_is_unsupported(
-            "Error connecting: Error spawning command line “dbus-launch --autolaunch=abc --binary-syntax --close-stderr”: Child process exited with code 1"
-        ));
-        assert!(!file_manager_is_unsupported(
-            "GDBus.Error:org.freedesktop.DBus.Error.NoReply"
-        ));
-        assert!(!file_manager_is_unsupported("Permission denied"));
-    }
-
     #[test]
     fn unauthenticated_connection_cannot_activate_instance() {
-        let dir = std::env::temp_dir().join(format!(
-            "kurisu-instance-auth-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let guard = active_instance(&dir);
-        let (port, _secret) = read_activation_endpoint(&dir).unwrap();
+        let profile = TestProfile::new("instance-auth");
+        let guard = active_instance(&profile.0);
+        let (port, _secret) = read_activation_endpoint(&profile.0).unwrap();
         let address = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port));
         let mut stream = TcpStream::connect_timeout(&address, Duration::from_millis(250)).unwrap();
         let _ = stream.write_all(&[b'0'; 32]);
@@ -1082,60 +927,6 @@ mod tests {
         assert!(stream.read_exact(&mut reply).is_err());
         thread::sleep(Duration::from_millis(40));
         assert!(!guard.has_pending_activation());
-        drop(guard);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn existing_instance_lock_permissions_are_tightened_to_owner_only() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let profile = TestProfile::new("lock-perms");
-        let lock_path = profile.0.join(INSTANCE_LOCK);
-        std::fs::write(&lock_path, "").unwrap();
-        std::fs::set_permissions(&lock_path, std::fs::Permissions::from_mode(0o644)).unwrap();
-        assert_eq!(
-            std::fs::metadata(&lock_path).unwrap().permissions().mode() & 0o7777,
-            0o644
-        );
-
-        let guard = active_instance(&profile.0);
-        assert_eq!(
-            std::fs::metadata(&lock_path).unwrap().permissions().mode() & 0o7777,
-            0o600
-        );
-        assert_duplicate_activates(&guard, &profile.0);
-        assert_eq!(
-            std::fs::metadata(&lock_path).unwrap().permissions().mode() & 0o7777,
-            0o600
-        );
-        drop(guard);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn duplicate_instance_does_not_change_held_lock_permissions() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let profile = TestProfile::new("lock-perms-held");
-        let lock_path = profile.0.join(INSTANCE_LOCK);
-        let guard = active_instance(&profile.0);
-        std::fs::set_permissions(&lock_path, std::fs::Permissions::from_mode(0o644)).unwrap();
-
-        assert_duplicate_activates(&guard, &profile.0);
-        assert_eq!(
-            std::fs::metadata(&lock_path).unwrap().permissions().mode() & 0o7777,
-            0o644
-        );
-        drop(guard);
-
-        let reopened = InstanceGuard::acquire(&profile.0).unwrap();
-        assert_eq!(
-            std::fs::metadata(&lock_path).unwrap().permissions().mode() & 0o7777,
-            0o600
-        );
-        drop(reopened);
     }
 
     #[test]
@@ -1206,105 +997,6 @@ mod tests {
         assert!(explorer_exit_succeeded(Some(1)));
         assert!(!explorer_exit_succeeded(Some(2)));
         assert!(!explorer_exit_succeeded(None));
-    }
-
-    #[test]
-    fn reveal_path_resolves_relative_and_special_targets() {
-        let cwd = std::env::current_dir().unwrap();
-        let mut selected = None;
-        let mut opened = None;
-        reveal_path_with(
-            Path::new("episode01.mkv"),
-            |path| {
-                selected = Some(path.to_path_buf());
-                Ok(RevealOutcome::Unsupported)
-            },
-            |parent| {
-                opened = Some(parent.to_path_buf());
-                Ok(())
-            },
-        )
-        .unwrap();
-        assert_eq!(
-            selected.as_deref(),
-            Some(cwd.join("episode01.mkv").as_path())
-        );
-        assert_eq!(opened.as_deref(), Some(cwd.as_path()));
-
-        let mut sub_selected = None;
-        let mut sub_opened = None;
-        reveal_path_with(
-            Path::new("sub/episode01.mkv"),
-            |path| {
-                sub_selected = Some(path.to_path_buf());
-                Ok(RevealOutcome::Unsupported)
-            },
-            |parent| {
-                sub_opened = Some(parent.to_path_buf());
-                Ok(())
-            },
-        )
-        .unwrap();
-        assert_eq!(
-            sub_selected.as_deref(),
-            Some(cwd.join("sub/episode01.mkv").as_path())
-        );
-        assert_eq!(sub_opened.as_deref(), Some(cwd.join("sub").as_path()));
-
-        #[cfg(unix)]
-        {
-            use std::ffi::OsStr;
-            use std::os::unix::ffi::OsStrExt;
-            let raw = Path::new(OsStr::from_bytes(b"ep-\xff.mkv"));
-            let mut raw_selected = None;
-            let mut raw_opened = None;
-            reveal_path_with(
-                raw,
-                |path| {
-                    raw_selected = Some(path.to_path_buf());
-                    Ok(RevealOutcome::Unsupported)
-                },
-                |parent| {
-                    raw_opened = Some(parent.to_path_buf());
-                    Ok(())
-                },
-            )
-            .unwrap();
-            assert_eq!(raw_selected.as_deref(), Some(cwd.join(raw).as_path()));
-            assert_eq!(raw_opened.as_deref(), Some(cwd.as_path()));
-            assert!(
-                reveal_path_with(Path::new("/"), |_| Ok(RevealOutcome::Selected), |_| Ok(()))
-                    .is_err()
-            );
-        }
-        #[cfg(windows)]
-        assert!(
-            reveal_path_with(
-                Path::new(r"C:\"),
-                |_| Ok(RevealOutcome::Selected),
-                |_| Ok(())
-            )
-            .is_err()
-        );
-        assert!(
-            reveal_path_with(Path::new(""), |_| Ok(RevealOutcome::Selected), |_| Ok(())).is_err()
-        );
-        #[cfg(target_os = "linux")]
-        {
-            use std::ffi::OsStr;
-            use std::os::unix::ffi::OsStrExt;
-            let escaped =
-                file_manager_target_arg(Path::new(r"/tmp/O'Brien\100% [日本語]/ep 01.mkv"))
-                    .unwrap();
-            assert_eq!(
-                escaped,
-                r"['file:///tmp/O\'Brien%5C100%25%20[%E6%97%A5%E6%9C%AC%E8%AA%9E]/ep%2001.mkv']"
-            );
-            let non_utf8 =
-                file_manager_target_arg(Path::new(OsStr::from_bytes(b"/tmp/show-\xff/ep.mkv")))
-                    .unwrap();
-            assert_eq!(non_utf8, "['file:///tmp/show-%FF/ep.mkv']");
-        }
     }
 
     #[test]

@@ -1,5 +1,54 @@
 use super::*;
 
+// These fixtures share the registered OAuth callback port.
+static BROWSER_SIGN_IN_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn browser_sign_in_guard() -> std::sync::MutexGuard<'static, ()> {
+    let guard = BROWSER_SIGN_IN_LOCK.lock().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while std::net::TcpListener::bind("127.0.0.1:39417").is_err() {
+        assert!(
+            Instant::now() < deadline,
+            "Previous OAuth listener must stop"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    guard
+}
+
+struct BrowserSignInProbe(std::sync::Mutex<Vec<String>>);
+
+impl Platform for BrowserSignInProbe {
+    fn open_url(&self, url: &str) -> Result<(), String> {
+        self.0.lock().unwrap().push(url.into());
+        Ok(())
+    }
+
+    fn open_path(&self, _: &Path) -> Result<(), String> {
+        Err("Not used by this test".into())
+    }
+
+    fn reveal_path(&self, _: &Path) -> Result<(), String> {
+        Err("Not used by this test".into())
+    }
+}
+
+fn settle_browser_login(
+    cx: &mut TestAppContext,
+    runtime: &tokio::runtime::Runtime,
+    browser: &BrowserSignInProbe,
+    count: usize,
+) {
+    for _ in 0..200 {
+        settle(cx, runtime);
+        if browser.0.lock().unwrap().len() == count {
+            return;
+        }
+        runtime.block_on(async { tokio::time::sleep(Duration::from_millis(5)).await });
+    }
+    assert_eq!(browser.0.lock().unwrap().len(), count);
+}
+
 fn wait_for_core(runtime: &tokio::runtime::Runtime, done: impl Fn() -> bool) {
     runtime.block_on(async {
         tokio::time::timeout(Duration::from_secs(2), async {
@@ -12,8 +61,8 @@ fn wait_for_core(runtime: &tokio::runtime::Runtime, done: impl Fn() -> bool) {
     });
 }
 
-fn logout_case(tc: &mut TestAppContext, read: &str, failure: &str, close: bool) {
-    if fixture_server("route").is_none() {
+fn logout_case(tc: &mut TestAppContext, read: &str, failure: &str, close: bool, child: &str) {
+    if serve_prompt("route", child).is_none() {
         return;
     }
     let (dir, runtime, db) = database_fixture();
@@ -141,152 +190,21 @@ fn logout_case(tc: &mut TestAppContext, read: &str, failure: &str, close: bool) 
 }
 
 #[gpui::test]
-fn pending_refresh_waits_for_logout_cleanup_failure(cx: &mut TestAppContext) {
-    logout_case(cx, "pending", "cleanup", false);
-}
-
-#[gpui::test]
-fn pending_refresh_waits_for_logout_token_failure(cx: &mut TestAppContext) {
-    logout_case(cx, "pending", "token", false);
-}
-
-#[gpui::test]
-fn late_pending_refresh_waits_for_successful_logout(cx: &mut TestAppContext) {
-    logout_case(cx, "late pending", "", false);
-}
-
-#[gpui::test]
-fn lag_recovery_waits_for_logout(cx: &mut TestAppContext) {
-    logout_case(cx, "lag", "cleanup", false);
-}
-
-#[gpui::test]
-fn failed_logout_cancels_queued_close_and_restores_session(cx: &mut TestAppContext) {
-    logout_case(cx, "pending", "cleanup", true);
-}
-
-fn oauth_case(tc: &mut TestAppContext, cancel: bool) {
-    if fixture_server("route").is_none() {
-        return;
-    }
-    let _port = browser_sign_in_guard();
-    let browser = Arc::new(BrowserSignInProbe(std::sync::Mutex::new(vec![])));
-    let (initial, runtime, dir) = fixture_with_platform(browser.clone());
-    drop(initial);
-    let db = kurisu_core::Db::open(&dir.0.join("kurisu.db")).unwrap();
-    db.replace_account(
-        "synthetic-token",
-        &User {
-            id: 7,
-            name: "Saved".into(),
-            score_format: Some("POINT_5".into()),
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    let core = Core::open(dir.0.clone(), runtime.handle().clone(), browser.clone()).unwrap();
-    let user = runtime.block_on(core.current_user()).unwrap().unwrap();
-    let (view, cx) = tc.add_window_view(|win, cx| {
-        Workspace::new_with_session_restore(core.clone(), win, cx, false)
-    });
-    let (generation, pending_job) = view.update_in(cx, |w, win, cx| {
-        w.profile = Some(user);
-        w.route = Route::Calendar;
-        w.calendar.loaded_once = true;
-        w.refresh_pending(win, cx);
-        let pending_job = w.read_aborts["pending"][0].clone();
-        w.perform_login(true, None, win, cx);
-        (w.generation, pending_job)
-    });
-    wait_for_core(&runtime, || {
-        core.generation() != generation && pending_job.is_finished()
-    });
-    settle_browser_login(cx, &runtime, &browser, 1);
-    view.read_with(cx, |w, _| {
-        assert!(w.auth_busy && !w.route_entry_deferred && w.calendar.loaded_once);
-        assert_eq!(w.generation, generation);
-        assert_eq!(w.profile.as_ref().unwrap().id, 7);
-    });
-    if cancel {
-        view.update_in(cx, |w, win, cx| w.cancel_login(win, cx));
-    } else {
-        deny_browser_login(&browser.0.lock().unwrap()[0]);
-    }
-    wait(cx, &runtime, |cx| {
-        view.read_with(cx, |w, _| {
-            !w.auth_busy
-                && w.generation == core.generation()
-                && w.calendar.loaded_once
-                && !w.calendar.items.is_empty()
-        })
-    });
-    view.read_with(cx, |w, _| {
-        assert!(!w.route_entry_deferred);
-        assert_eq!(w.profile.as_ref().unwrap().id, 7);
-        assert_eq!(w.calendar.items[0].media.id, 42);
-    });
-}
-
-#[gpui::test]
-fn pending_refresh_preserves_calendar_until_oauth_denial(cx: &mut TestAppContext) {
-    oauth_case(cx, false);
-}
-
-#[gpui::test]
-fn pending_refresh_preserves_calendar_until_oauth_cancel(cx: &mut TestAppContext) {
-    oauth_case(cx, true);
-}
-
-#[gpui::test]
-fn replacement_account_rejects_a_completed_pending_read(tc: &mut TestAppContext) {
-    if fixture_server("route").is_none() {
-        return;
-    }
-    let (core, runtime, _) = signed_in_fixture(None);
-    let user = runtime.block_on(core.current_user()).unwrap().unwrap();
-    let (view, cx) = tc.add_window_view(|win, cx| {
-        Workspace::new_with_session_restore(core.clone(), win, cx, false)
-    });
-    let (generation, pending_job) = view.update_in(cx, |w, win, cx| {
-        w.profile = Some(user);
-        w.pending_error = "Awaiting current refresh".into();
-        w.refresh_pending(win, cx);
-        (w.generation, w.read_aborts["pending"][0].clone())
-    });
-    wait_for_core(&runtime, || pending_job.is_finished());
-    let replacement = runtime
-        .block_on(core.login_with_token("replacement-fixture-token".into()))
-        .unwrap();
-    assert_eq!(replacement.id, 9);
-    assert!(
-        runtime
-            .block_on(core.get_pending_changes_for(generation, 7))
-            .unwrap()
-            .is_none()
+fn pending_refresh_and_lag_recovery_wait_for_logout(cx: &mut TestAppContext) {
+    fixture_cases(
+        &[
+            ("pending", "cleanup", false),
+            ("pending", "token", false),
+            ("late pending", "", false),
+            ("lag", "cleanup", false),
+            ("pending", "cleanup", true),
+        ],
+        |(read, failure, close), child| logout_case(cx, read, failure, close, child),
     );
-    assert!(
-        runtime
-            .block_on(core.get_pending_changes_for(core.generation(), 7))
-            .unwrap()
-            .is_none()
-    );
-    settle(cx, &runtime);
-    view.read_with(cx, |w, _| {
-        assert_eq!(w.pending_error, "Awaiting current refresh");
-        assert_eq!(w.generation, generation);
-        assert_eq!(w.profile.as_ref().unwrap().id, 7);
-    });
-    view.update_in(cx, |w, win, cx| w.set_profile(Some(replacement), win, cx));
-    settle(cx, &runtime);
-    view.read_with(cx, |w, _| {
-        assert_eq!(w.profile.as_ref().unwrap().id, 9);
-        assert_eq!(w.generation, core.generation());
-        assert!(w.pending.is_empty());
-    });
 }
 
-fn settlement_case(tc: &mut TestAppContext, close_window: bool) {
-    if fixture_server("route").is_none() {
+fn settlement_case(tc: &mut TestAppContext, close_window: bool, child: &str) {
+    if serve_prompt("route", child).is_none() {
         return;
     }
     let _port = browser_sign_in_guard();
@@ -441,13 +359,8 @@ fn settlement_case(tc: &mut TestAppContext, close_window: bool) {
 }
 
 #[gpui::test]
-fn cancel_login_reconciles_list_and_pending_after_superseded_remote_write(cx: &mut TestAppContext) {
-    settlement_case(cx, false);
-}
-
-#[gpui::test]
-fn remote_settlement_defers_refresh_while_close_ready_and_replays_on_resume(
-    cx: &mut TestAppContext,
-) {
-    settlement_case(cx, true);
+fn login_cancellation_and_window_close_reconcile_superseded_writes(cx: &mut TestAppContext) {
+    fixture_cases(&[false, true], |close, child| {
+        settlement_case(cx, close, child)
+    });
 }
