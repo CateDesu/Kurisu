@@ -73,8 +73,6 @@ pub struct CoverCache {
     total_bytes: usize,
     clock: u64,
     revision: u64,
-    #[cfg(test)]
-    ownership_updates: usize,
 }
 
 impl CoverCache {
@@ -100,8 +98,6 @@ impl CoverCache {
             total_bytes: 0,
             clock: 0,
             revision: 0,
-            #[cfg(test)]
-            ownership_updates: 0,
         }
     }
 
@@ -182,10 +178,6 @@ impl CoverCache {
     }
 
     pub fn retain_active(&mut self, visible: &[CoverTicket], nearby: &[CoverTicket]) {
-        #[cfg(test)]
-        {
-            self.ownership_updates += 1;
-        }
         self.visible = visible
             .iter()
             .filter(|ticket| ticket.revision == self.revision)
@@ -201,11 +193,6 @@ impl CoverCache {
         self.wanted.retain(|ticket| self.active.contains(ticket));
         self.evict();
         self.pump();
-    }
-
-    #[cfg(test)]
-    pub fn audit_ownership_updates(&self) -> usize {
-        self.ownership_updates
     }
 
     pub fn poll(&mut self) -> Vec<CoverReady> {

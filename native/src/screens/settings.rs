@@ -84,8 +84,6 @@ pub(super) struct SettingsState {
     submitted: Option<TrackingSubmission>,
     #[cfg(test)]
     save_gate: Option<tracking_save_tests::SaveGate>,
-    #[cfg(test)]
-    toggle_gate: Option<tracking_save_tests::SaveGate>,
     cfg_request: u64,
     seconds: Option<Entity<TextInput>>,
     percent: Option<Entity<TextInput>>,
@@ -116,8 +114,6 @@ impl Default for SettingsState {
             submitted: None,
             #[cfg(test)]
             save_gate: None,
-            #[cfg(test)]
-            toggle_gate: None,
             cfg_request: 0,
             seconds: None,
             percent: None,
@@ -451,13 +447,9 @@ impl Workspace {
         toggle.save_error.clear();
         toggle.submitted = Some(target);
         self.active_writes += 1;
-        #[cfg(test)]
-        let mut gate = self.settings.toggle_gate.take();
         let core = self.core.clone();
         let worker = core.clone();
         cx.spawn_in(window, async move |this, cx| {
-            #[cfg(test)]
-            tracking_save_tests::pause_save(&mut gate, false).await;
             let result = joined(
                 core.spawn(async move {
                     worker
@@ -466,8 +458,6 @@ impl Workspace {
                 })
                 .await,
             );
-            #[cfg(test)]
-            tracking_save_tests::pause_save(&mut gate, true).await;
             let _ = this.update_in(cx, |this, window, cx| {
                 this.active_writes = this.active_writes.saturating_sub(1);
                 let toggle = this.settings.toggle_mut(key);

@@ -596,7 +596,6 @@ fn off_route_list_edits_reload_torrents_entries_and_choices_on_return(tc: &mut T
         );
     });
 
-    // Leave Torrents, mutate local list progress and add a show, then return without Refresh.
     let mut advanced_a = show_a;
     advanced_a.progress = 5;
     let show_b = seeded_entry(2, "Added Off Route", 0, "CURRENT");
@@ -633,7 +632,6 @@ fn off_route_list_edits_reload_torrents_entries_and_choices_on_return(tc: &mut T
         }));
     });
 
-    // An off-route queue_list_refresh also marks Torrents entries stale for return.
     let show_c = seeded_entry(3, "Queued Off Route", 0, "CURRENT");
     db.upsert_media(show_c.media.as_ref().unwrap()).unwrap();
     db.upsert_entry(&show_c).unwrap();

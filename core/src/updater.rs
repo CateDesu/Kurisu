@@ -223,20 +223,7 @@ pub async fn watch_updates(
 async fn poll_releases<F, Fut>(
     enabled: impl Fn() -> bool,
     fetch: F,
-    notify: impl FnMut(crate::models::UpdateInfo),
-) where
-    F: Fn() -> Fut,
-    Fut: std::future::Future<Output = Result<Release, String>>,
-{
-    poll_releases_with(enabled, fetch, update_info, |info| info.available, notify).await;
-}
-
-async fn poll_releases_with<F, Fut, T>(
-    enabled: impl Fn() -> bool,
-    fetch: F,
-    select: impl Fn(&Release) -> T,
-    available: impl Fn(&T) -> bool,
-    mut notify: impl FnMut(T),
+    mut notify: impl FnMut(crate::models::UpdateInfo),
 ) where
     F: Fn() -> Fut,
     Fut: std::future::Future<Output = Result<Release, String>>,
@@ -259,8 +246,8 @@ async fn poll_releases_with<F, Fut, T>(
         if !enabled() || update_applied() || notified_tag.as_deref() == Some(rel.tag.as_str()) {
             continue;
         }
-        let info = select(&rel);
-        if available(&info) {
+        let info = update_info(&rel);
+        if info.available {
             notified_tag = Some(rel.tag);
             notify(info);
         }
@@ -453,18 +440,6 @@ fn validate_fixture_update_url(url: &str, origin: &reqwest::Url) -> Result<(), S
 }
 
 fn pick_latest_release(data: &Value) -> Option<Release> {
-    pick_release(data, |rel| native_asset(rel).is_some())
-}
-
-fn valid_release_version(version: &str) -> bool {
-    let parts = version.split('.');
-    (3..=4).contains(&parts.clone().count())
-        && parts.into_iter().all(|part| {
-            part.bytes().all(|byte| byte.is_ascii_digit()) && part.parse::<u16>().is_ok()
-        })
-}
-
-fn pick_release(data: &Value, accepts: impl Fn(&Release) -> bool) -> Option<Release> {
     let arr = data.as_array()?;
     let mut best: Option<Release> = None;
     let mut best_key: Option<(Vec<u64>, u8, u64)> = None;
@@ -476,7 +451,9 @@ fn pick_release(data: &Value, accepts: impl Fn(&Release) -> bool) -> Option<Rele
             continue;
         }
         let rel = parse_release(entry);
-        if !rel.tag.strip_prefix('v').is_some_and(valid_release_version) || !accepts(&rel) {
+        if !rel.tag.strip_prefix('v').is_some_and(valid_release_version)
+            || native_asset(&rel).is_none()
+        {
             continue;
         }
         let key = version_key(&rel.version);
@@ -489,6 +466,14 @@ fn pick_release(data: &Value, accepts: impl Fn(&Release) -> bool) -> Option<Rele
         }
     }
     best
+}
+
+fn valid_release_version(version: &str) -> bool {
+    let parts = version.split('.');
+    (3..=4).contains(&parts.clone().count())
+        && parts.into_iter().all(|part| {
+            part.bytes().all(|byte| byte.is_ascii_digit()) && part.parse::<u16>().is_ok()
+        })
 }
 
 fn parse_release(data: &Value) -> Release {

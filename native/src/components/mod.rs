@@ -1,7 +1,6 @@
 pub mod covers;
 pub mod input;
 pub mod scrollbar;
-pub mod variable_list;
 
 use gpui::{Div, ElementId, FontWeight, Role, SharedString, Stateful, div, prelude::*, px, rgb};
 
@@ -132,14 +131,6 @@ pub fn select_with_disabled(
             .cursor_pointer();
     }
     control
-}
-
-pub fn score_value(format: &str, value: Option<f64>) -> String {
-    match (format, value) {
-        (_, None) => "—".into(),
-        ("POINT_10_DECIMAL", Some(value)) => format!("{value:.1}"),
-        (_, Some(value)) => format!("{value:.0}"),
-    }
 }
 
 #[cfg(test)]

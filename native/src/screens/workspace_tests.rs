@@ -379,7 +379,6 @@ fn episode_event_reconciles_open_views_from_the_current_account_cache(cx: &mut T
     });
     cx.run_until_parked();
     cx.executor().advance_clock(Duration::from_millis(350));
-    // Supersede the first local read before its worker can run.
     workspace.update_in(cx, |w, win, cx| {
         w.queue_list_refresh(Some(vec![17]), win, cx)
     });

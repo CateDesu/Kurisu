@@ -214,7 +214,6 @@ $savedIcon = Join-Path $env:RUNNER_TEMP 'kurisu-retained.ico'
 Move-Item -LiteralPath $placedFile -Destination $savedIcon
 try {
     $licenseBefore = (Get-FileHash -LiteralPath $rollbackTarget).Hash
-    # Simulate an interrupted swap that placed a previously absent file.
     $stage = New-Item -ItemType Directory -Path (Join-Path $installDirectory '.kurisu-install.tmp')
     Set-Content -LiteralPath (Join-Path $stage.FullName '.swapping') -Encoding Ascii -Value '[absent]', 'kurisu.ico=1'
     Set-Content -LiteralPath $placedFile 'Interrupted candidate'

@@ -427,7 +427,6 @@ impl Core {
     pub fn remote_write_active(&self) -> bool {
         self.state.remote_lock.try_lock().is_err()
     }
-    /// Waits until active remote writes settle while generation remains current.
     pub async fn wait_for_remote_settlement(&self, generation: u64) -> bool {
         if self.generation() != generation {
             return false;
@@ -445,10 +444,6 @@ impl Core {
     #[cfg(feature = "test-support")]
     pub async fn hold_remote_lock_for_test(&self) -> tokio::sync::OwnedMutexGuard<()> {
         self.state.remote_lock.clone().lock_owned().await
-    }
-    #[cfg(feature = "test-support")]
-    pub fn set_failed_update_for_test(&self, message: Option<String>) {
-        *self.failed_update.lock() = message;
     }
     pub(crate) fn state(&self) -> &commands::AppState {
         &self.state
@@ -772,9 +767,6 @@ impl Core {
     pub async fn login_with_token(&self, token: String) -> Result<User, String> {
         self.login(Some(token), None).await
     }
-    pub async fn login_oauth(&self) -> Result<User, String> {
-        self.login(None, None).await
-    }
 
     /// An absent token starts browser sign-in. The list owner can outlive sign-out.
     pub async fn login(
@@ -813,13 +805,13 @@ impl Core {
         commands::logout(&self.state).await
     }
     pub async fn current_user(&self) -> Result<Option<User>, String> {
-        commands::current_user_mode(&self.state, false, None).await
+        commands::current_user_mode(&self.state, false).await
     }
     pub async fn saved_account_id(&self) -> Option<i64> {
         self.state.db.saved_list_owner()
     }
     pub async fn refresh_current_user(&self) -> Result<Option<User>, String> {
-        commands::current_user_mode(&self.state, true, None).await
+        commands::current_user_mode(&self.state, true).await
     }
     pub async fn search_anime_page(&self, query: String, page: i64) -> Result<SearchPage, String> {
         commands::search_anime_page(query, page, &self.state).await
@@ -844,7 +836,7 @@ impl Core {
         commands::get_airing_schedule(start, end, &self.state).await
     }
     pub async fn sync_my_list(&self) -> Result<Vec<ListEntry>, String> {
-        commands::sync_my_list_mode(&self.state, None).await
+        commands::sync_my_list_inner(&self.state).await
     }
     pub async fn local_entries(&self) -> Result<Vec<ListEntry>, String> {
         commands::local_entries(&self.state).await
@@ -869,26 +861,6 @@ impl Core {
     ) -> Result<ListEntry, String> {
         commands::update_entry(media_id, status, progress, score, repeat, &self.state).await
     }
-    pub async fn update_entry_checked(
-        &self,
-        media_id: i64,
-        status: Option<String>,
-        progress: Option<i64>,
-        score: Option<f64>,
-        repeat: Option<i64>,
-        expected_progress: Option<i64>,
-    ) -> Result<ListEntry, String> {
-        commands::save_entry_inner_checked(
-            &self.state,
-            media_id,
-            status,
-            progress,
-            score,
-            repeat,
-            expected_progress,
-        )
-        .await
-    }
     pub async fn set_progress(
         &self,
         media_id: i64,
@@ -896,9 +868,6 @@ impl Core {
         expected: Option<i64>,
     ) -> Result<ListEntry, String> {
         commands::set_progress(media_id, progress, expected, &self.state).await
-    }
-    pub async fn delete_entry_cmd(&self, media_id: i64) -> Result<(), String> {
-        commands::delete_entry_cmd(media_id, &self.state).await
     }
     pub async fn get_library_folders(&self) -> Result<Vec<String>, String> {
         commands::get_library_folders(&self.state).await
@@ -979,27 +948,6 @@ impl Core {
     }
     pub async fn mark_notifications_read(&self) -> Result<(), String> {
         commands::mark_notifications_read(&self.state).await
-    }
-    pub async fn get_entry_details(&self, media_id: i64) -> Result<EntryDetails, String> {
-        commands::get_entry_details(media_id, &self.state).await
-    }
-    pub async fn update_entry_details(
-        &self,
-        media_id: i64,
-        notes: Option<String>,
-        started_at: Option<FuzzyDate>,
-        completed_at: Option<FuzzyDate>,
-        custom_lists: Option<Vec<String>>,
-    ) -> Result<EntryDetails, String> {
-        commands::update_entry_details(
-            media_id,
-            notes,
-            started_at,
-            completed_at,
-            custom_lists,
-            &self.state,
-        )
-        .await
     }
     pub async fn check_update(&self) -> Result<UpdateInfo, String> {
         commands::check_update().await

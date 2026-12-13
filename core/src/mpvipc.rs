@@ -701,12 +701,12 @@ mod tests {
         wav_bytes.extend_from_slice(&(36 + data_len).to_le_bytes());
         wav_bytes.extend_from_slice(b"WAVEfmt ");
         wav_bytes.extend_from_slice(&16_u32.to_le_bytes());
-        wav_bytes.extend_from_slice(&1_u16.to_le_bytes()); // PCM
-        wav_bytes.extend_from_slice(&1_u16.to_le_bytes()); // mono
+        wav_bytes.extend_from_slice(&1_u16.to_le_bytes());
+        wav_bytes.extend_from_slice(&1_u16.to_le_bytes());
         wav_bytes.extend_from_slice(&8000_u32.to_le_bytes());
-        wav_bytes.extend_from_slice(&8000_u32.to_le_bytes()); // byte rate
-        wav_bytes.extend_from_slice(&1_u16.to_le_bytes()); // block align
-        wav_bytes.extend_from_slice(&8_u16.to_le_bytes()); // bits
+        wav_bytes.extend_from_slice(&8000_u32.to_le_bytes());
+        wav_bytes.extend_from_slice(&1_u16.to_le_bytes());
+        wav_bytes.extend_from_slice(&8_u16.to_le_bytes());
         wav_bytes.extend_from_slice(b"data");
         wav_bytes.extend_from_slice(&data_len.to_le_bytes());
         wav_bytes.extend(std::iter::repeat_n(128_u8, data_len as usize));

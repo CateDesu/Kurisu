@@ -172,8 +172,6 @@ pub struct Shell {
     profile_open_result: Option<tokio::sync::oneshot::Receiver<Result<(), String>>>,
     #[cfg(test)]
     profile_opened_urls: Vec<String>,
-    #[cfg(test)]
-    tray_watcher_ticks: usize,
     close_intent: Option<CloseIntent>,
     close_epoch: u64,
     hidden_to_tray: bool,
@@ -355,8 +353,6 @@ impl Shell {
             profile_open_result: None,
             #[cfg(test)]
             profile_opened_urls: Vec::new(),
-            #[cfg(test)]
-            tray_watcher_ticks: 0,
             close_intent: None,
             close_epoch: 0,
             hidden_to_tray: false,
@@ -383,10 +379,6 @@ impl Shell {
                     .timer(Duration::from_millis(180))
                     .await;
                 let alive = this.update_in(cx, |this, window, cx| {
-                    #[cfg(test)]
-                    {
-                        this.tray_watcher_ticks += 1;
-                    }
                     if this.stopping {
                         return false;
                     }
@@ -1698,7 +1690,6 @@ mod tests {
             });
         }
 
-        // Advancing core generation suppresses a pending error and blocks new opens.
         let (tx, rx) = tokio::sync::oneshot::channel();
         shell.update_in(cx, |s, win, cx| {
             s.closing = false;
@@ -1724,7 +1715,6 @@ mod tests {
             );
         });
 
-        // A same-account generation change clears profile_error and invalidates in-flight opens.
         let same_user = User {
             id: 7,
             name: "Cate/Desu".into(),

@@ -21,16 +21,3 @@ AGENTS.md
 /core/target/
 /native/__pycache__/
 /.github/__pycache__/
-
-# Local copy of the legacy bridge source.
-/src/
-/tests/
-/src-tauri/
-/vendor/
-/static/
-/package.json
-/package-lock.json
-/.npmrc
-/tsconfig.json
-/vite.config.js
-/vitest.config.ts

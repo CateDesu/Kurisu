@@ -15,19 +15,6 @@ pub enum Route {
 }
 
 impl Route {
-    pub const NAVIGATION: [Self; 10] = [
-        Self::MyList,
-        Self::Now,
-        Self::Library,
-        Self::Torrents,
-        Self::Seasons,
-        Self::Calendar,
-        Self::Search,
-        Self::Stats,
-        Self::Notifications,
-        Self::Settings,
-    ];
-
     pub fn label(&self) -> &'static str {
         match self {
             Self::MyList => "My List",

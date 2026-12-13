@@ -54,8 +54,6 @@ pub(super) struct WatchingState {
     row_revision: u64,
     request: u64,
     #[cfg(test)]
-    list_response_gate: Option<tokio::sync::oneshot::Receiver<()>>,
-    #[cfg(test)]
     playback_start_gate: Option<tokio::sync::oneshot::Receiver<()>>,
     #[cfg(test)]
     launch_hook: Option<LaunchHook>,
@@ -147,8 +145,6 @@ impl Default for WatchingState {
             playback_request: 0,
             row_revision: 0,
             request: 0,
-            #[cfg(test)]
-            list_response_gate: None,
             #[cfg(test)]
             playback_start_gate: None,
             #[cfg(test)]
@@ -801,14 +797,8 @@ impl Workspace {
         let worker = core.clone();
         let job = core.spawn(async move { worker.local_entries().await });
         self.replace_reads("watching-list", vec![job.abort_handle()]);
-        #[cfg(test)]
-        let gate = self.watching.list_response_gate.take();
         cx.spawn_in(window, async move |this, cx| {
             let result = joined(job.await);
-            #[cfg(test)]
-            if let Some(gate) = gate {
-                let _ = gate.await;
-            }
             let _ = this.update_in(cx, |this, window, cx| {
                 if this.stopping {
                     return;

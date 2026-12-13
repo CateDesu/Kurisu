@@ -212,7 +212,6 @@ pub struct MediaStaff {
     pub image: Option<String>,
 }
 
-/// Full detail snapshots retain relations and credits offline.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MediaDetail {
     pub media: Media,
@@ -422,6 +421,23 @@ pub struct Notification {
     pub user_avatar: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UpdateInfo {
+    pub available: bool,
+    pub can_install: bool,
+    pub restart_pending: bool,
+    pub version: String,
+    pub tag: String,
+    pub html_url: String,
+    pub body: String,
+    pub current: String,
+}
+
+pub use crate::commands::TrackingConfig;
+pub use crate::library::LibraryBinding;
+pub use crate::playback::{NowPlaying, TrackingPrompt};
+pub use crate::sync_queue::{PendingChange, WatchHistoryItem};
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -454,20 +470,3 @@ mod tests {
         }
     }
 }
-
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
-pub struct UpdateInfo {
-    pub available: bool,
-    pub can_install: bool,
-    pub restart_pending: bool,
-    pub version: String,
-    pub tag: String,
-    pub html_url: String,
-    pub body: String,
-    pub current: String,
-}
-
-pub use crate::commands::TrackingConfig;
-pub use crate::library::LibraryBinding;
-pub use crate::playback::{NowPlaying, TrackingPrompt};
-pub use crate::sync_queue::{PendingChange, WatchHistoryItem};

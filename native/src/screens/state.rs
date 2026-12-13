@@ -1335,13 +1335,6 @@ impl EditorState {
         self.media_id == entry.media_id && self.snapshot.identity() == entry.identity()
     }
 
-    pub fn accept_progress(&mut self, entry: &ListEntry) {
-        self.snapshot.progress = entry.progress;
-        self.completion_pending = false;
-        self.progress_before_completion = None;
-        self.progress_edited = false;
-    }
-
     pub fn details_patch(&self) -> DetailsPatch {
         let Some(old) = self.details.as_ref() else {
             return DetailsPatch::default();

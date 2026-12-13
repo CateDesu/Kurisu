@@ -530,7 +530,6 @@ Section "Kurisu"
         Goto candidate_identity_unavailable
       ${EndIf}
     ${EndIf}
-    ; Preflight owned candidate files before deleting any of them.
     ${If} $7 == 1
       !insertmacro CheckCandidateRemovableFile "$SMPROGRAMS\Kurisu Native.lnk" "shortcut"
     ${EndIf}

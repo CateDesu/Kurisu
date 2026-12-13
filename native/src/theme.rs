@@ -3,7 +3,6 @@ pub const PANEL: u32 = 0x070605;
 pub const PANEL_2: u32 = 0x100d0b;
 pub const EDGE: u32 = 0x44342b;
 pub const ACCENT: u32 = 0xc18b6b;
-pub const ACCENT_2: u32 = 0xd09b7a;
 pub const RUST: u32 = 0x81503b;
 pub const INK: u32 = 0xe5ddd2;
 pub const DIM: u32 = 0xb6aaa0;

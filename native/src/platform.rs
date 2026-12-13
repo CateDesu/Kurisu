@@ -810,10 +810,6 @@ impl AssetSource for Assets {
             "icons/maximize.svg" => Some(include_bytes!("../assets/maximize.svg")),
             "icons/restore.svg" => Some(include_bytes!("../assets/restore.svg")),
             "icons/gearwork.svg" => Some(include_bytes!("../assets/gearwork.svg")),
-            "icons/gearwork-heading.svg" => Some(include_bytes!("../assets/gearwork-heading.svg")),
-            "icons/gearwork-heading-accent.svg" => {
-                Some(include_bytes!("../assets/gearwork-heading-accent.svg"))
-            }
             "icons/wordmark.svg" => Some(include_bytes!("../assets/wordmark.svg")),
             "icons/wordmark-compact.svg" => Some(include_bytes!("../assets/wordmark-compact.svg")),
             _ => None,
@@ -843,8 +839,6 @@ impl AssetSource for Assets {
             "maximize",
             "restore",
             "gearwork",
-            "gearwork-heading",
-            "gearwork-heading-accent",
             "wordmark",
             "wordmark-compact",
         ]

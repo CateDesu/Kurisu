@@ -14,7 +14,7 @@ Browse seasonal anime and airing schedules, search torrent feeds, view watch sta
 2. Choose **Connect via AniList** and authorize Kurisu in your browser to sync your list.
 3. Optionally add media folders in **Library**. Configure **Settings → Playback tracking** and click **Save tracking**. Automatic progress updates are off by default.
 
-Add shows to your list before watching them so playback can be matched. Your cached list is available offline. Progress, status, score, and rewatch changes are saved on this device during connection failures and retried for the same AniList account. Conflicting remote edits appear in the pending sync bar for you to resolve. Deleting entries and editing notes, dates, or custom lists require a connection. Interrupted removals retain their saved changes and can be retried from pending sync. For a failed removal, choose Send saved change to retry removal or keep the AniList version to cancel it.
+Add shows to your list before watching them so playback can be matched. Your cached list is available offline. Progress, status, score, and rewatch changes are saved on this device during connection failures and retried for the same AniList account. Conflicting remote edits appear in the pending sync bar for you to resolve. Deleting entries and editing notes, dates, or custom lists require a connection. Interrupted removals retain their saved changes and can be retried from pending sync. For a failed removal, choose **Send saved change** to retry removal or **Keep AniList version** to cancel it.
 
 ## Player setup
 
@@ -46,7 +46,7 @@ python3 native/build.py
 ./native/target/release/kurisu-native
 ```
 
-Output: `native/target/release/`. Add `--installer` on Windows to package the installer. The helper does not install or publish anything. For an isolated profile, pass `--data-dir /absolute/path/to/test-profile` to the executable. An explicit profile never imports the working profile automatically.
+Output: `native/target/release/`. Add `--installer` on Windows to package the installer. The helper does not install or publish anything. For an isolated profile, pass `--data-dir /absolute/path/to/test-profile` to the executable.
 
 The build helper stamps the newest published stable version to prevent repeated update prompts. For a verified fixed version, pass `--build-version VERSION`. Offline builds require an explicit version. Disable automatic checks to keep a custom build.
 
@@ -58,6 +58,7 @@ python3 .github/test_discord_notify.py
 cargo fmt --manifest-path core/Cargo.toml -- --check
 cargo fmt --manifest-path native/Cargo.toml -- --check
 cargo test --locked --manifest-path core/Cargo.toml
+cargo test --locked --manifest-path core/Cargo.toml --features test-support --lib updater::tests::fixture_release_requests_bypass_proxy_and_refuse_redirects -- --exact
 python3 -m unittest discover -s native -p test_build.py
 cargo test --locked --manifest-path native/Cargo.toml --features fixture-runtime -- --test-threads=1
 cargo clippy --locked --manifest-path core/Cargo.toml --all-targets -- -D warnings

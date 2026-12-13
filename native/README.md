@@ -50,13 +50,14 @@ python3 .github/test_discord_notify.py
 cargo fmt --manifest-path core/Cargo.toml -- --check
 cargo fmt --manifest-path native/Cargo.toml -- --check
 cargo test --locked --manifest-path core/Cargo.toml
+cargo test --locked --manifest-path core/Cargo.toml --features test-support --lib updater::tests::fixture_release_requests_bypass_proxy_and_refuse_redirects -- --exact
 python3 -m unittest discover -s native -p test_build.py
 cargo test --locked --manifest-path native/Cargo.toml --features fixture-runtime -- --test-threads=1
 cargo clippy --locked --manifest-path core/Cargo.toml --all-targets -- -D warnings
 cargo clippy --locked --manifest-path native/Cargo.toml --features fixture-runtime --all-targets -- -D warnings
 ```
 
-Core tests use controlled MPV and D-Bus instances. Install MPV for playback regression tests and `dbus-daemon` for Linux MPRIS tests. Linux updater tests use `strip` from binutils to keep fixture executables small. Startup tests use disposable profiles and never discover the host's default profile.
+Core tests use controlled MPV and D-Bus instances. Install MPV for playback regression tests and `dbus-daemon` for Linux MPRIS tests. Startup tests use disposable profiles and never discover the host's default profile.
 
 On Linux, check the pinned accessibility adapter with `cargo test --locked --manifest-path native/Cargo.toml -p accesskit_atspi_common --lib`. On Windows, check the patched window zoom helpers with `cargo test --locked --manifest-path native/Cargo.toml -p gpui-windows-gpui-unofficial --lib window::tests::test_zoom_toggle_helpers -- --exact`. Local dependency patches are documented in `vendor/README.md`. A CI build does not replace native platform interaction tests.
 

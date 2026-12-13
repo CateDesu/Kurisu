@@ -993,20 +993,19 @@ fn finish_logout(
     Ok(())
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
-pub async fn refresh_current_user(state: &AppState) -> Result<Option<User>, String> {
-    current_user_mode(state, true, None).await
+#[cfg(test)]
+pub(crate) async fn refresh_current_user(state: &AppState) -> Result<Option<User>, String> {
+    current_user_mode(state, true).await
 }
 
 #[cfg(test)]
 async fn current_user_inner(state: &AppState) -> Result<Option<User>, String> {
-    current_user_mode(state, false, None).await
+    current_user_mode(state, false).await
 }
 
 pub(crate) async fn current_user_mode(
     state: &AppState,
     refresh: bool,
-    last_account: Option<i64>,
 ) -> Result<Option<User>, String> {
     let intent = *state.auth_intent.borrow();
     let (al, origin) = {
@@ -1053,11 +1052,7 @@ pub(crate) async fn current_user_mode(
             if switching {
                 *state.matchers.lock() = Arc::new(Vec::new());
             }
-            let changed = match state.db.replace_account_with_last_account(
-                token_used.as_deref().unwrap(),
-                &u,
-                last_account,
-            ) {
+            let changed = match state.db.replace_account(token_used.as_deref().unwrap(), &u) {
                 Ok(changed) => changed,
                 Err(e) => {
                     if switching {
@@ -1492,16 +1487,9 @@ pub async fn get_airing_schedule(
     Ok(items)
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
-pub async fn sync_my_list(state: &Arc<AppState>) -> Result<Vec<ListEntry>, String> {
-    sync_my_list_mode(state, None).await
-}
-
-pub(crate) async fn sync_my_list_mode(
-    state: &Arc<AppState>,
-    last_account: Option<i64>,
-) -> Result<Vec<ListEntry>, String> {
-    sync_my_list_inner(state, last_account).await
+#[cfg(test)]
+pub(crate) async fn sync_my_list(state: &Arc<AppState>) -> Result<Vec<ListEntry>, String> {
+    sync_my_list_inner(state).await
 }
 
 fn saved_api_account_id(state: &AppState) -> Option<i64> {
@@ -1522,10 +1510,7 @@ fn check_read_account(
     Ok(())
 }
 
-async fn sync_my_list_inner(
-    state: &Arc<AppState>,
-    last_account: Option<i64>,
-) -> Result<Vec<ListEntry>, String> {
+pub(crate) async fn sync_my_list_inner(state: &Arc<AppState>) -> Result<Vec<ListEntry>, String> {
     let pre_intent = *state.auth_intent.borrow();
     let pre_token = state.anilist.lock().token();
     if pre_token.is_none() {
@@ -1534,7 +1519,7 @@ async fn sync_my_list_inner(
     let pre_account = saved_api_account_id(state);
     if pre_account.is_none() {
         // Profile adoption acquires remote_lock itself.
-        current_user_mode(state, true, last_account).await?;
+        current_user_mode(state, true).await?;
     }
     let remote = state.remote_lock.clone().lock_owned().await;
     let _write = state.entry_lock.lock().await;
@@ -1614,7 +1599,7 @@ async fn sync_my_list_inner(
             &state.db,
             entries.iter_mut().filter_map(|entry| entry.media.as_mut()),
         );
-        state.db.replace_account_and_list(&token, &user, last_account, Some(&entries)).map_err(|e| {
+        state.db.replace_account_and_list(&token, &user, None, Some(&entries)).map_err(|e| {
             format!(
                 "sync incomplete: the remote list could not be cached, remote deletions were not reconciled: {e}"
             )
@@ -1797,31 +1782,6 @@ pub async fn save_entry_inner(
 }
 
 impl crate::Core {
-    #[allow(clippy::too_many_arguments)]
-    pub async fn update_entry_in_format(
-        &self,
-        media_id: i64,
-        status: Option<String>,
-        progress: Option<i64>,
-        score: Option<f64>,
-        repeat: Option<i64>,
-        expected_progress: Option<i64>,
-        displayed_format: Option<String>,
-    ) -> Result<ListEntry, String> {
-        save_entry_inner_checked_impl(
-            &self.state,
-            media_id,
-            status,
-            progress,
-            score,
-            repeat,
-            expected_progress,
-            Some(displayed_format),
-            None,
-        )
-        .await
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub async fn update_editor_entry(
         &self,
@@ -3430,8 +3390,8 @@ pub(crate) async fn confirm_tracking_prompt(
     Ok(())
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
-pub async fn watcher_set_progress(
+#[cfg(test)]
+pub(crate) async fn watcher_set_progress(
     state: &AppState,
     media_id: i64,
     episode: i64,
@@ -3576,8 +3536,9 @@ fn progress_for_total(cur: Option<&ListEntry>, total: Option<i64>, progress: i64
     }
 }
 
-pub async fn delete_entry_cmd(media_id: i64, state: &AppState) -> Result<(), String> {
-    delete_entry_inner(media_id, state).await
+#[cfg(test)]
+async fn delete_entry_cmd(media_id: i64, state: &AppState) -> Result<(), String> {
+    delete_entry_target(media_id, None, state).await
 }
 
 impl crate::Core {
@@ -3588,10 +3549,6 @@ impl crate::Core {
     ) -> Result<(), String> {
         delete_entry_target(media_id, Some(target), &self.state).await
     }
-}
-
-async fn delete_entry_inner(media_id: i64, state: &AppState) -> Result<(), String> {
-    delete_entry_target(media_id, None, state).await
 }
 
 async fn delete_entry_target(
@@ -4516,8 +4473,9 @@ async fn mark_notifications_read_inner(state: &AppState) -> Result<(), String> {
     result.map_err(|e| write_err(state, origin, &expected_token, &e))
 }
 
-pub async fn get_entry_details(media_id: i64, state: &AppState) -> Result<EntryDetails, String> {
-    get_entry_details_inner(media_id, state).await
+#[cfg(test)]
+async fn get_entry_details(media_id: i64, state: &AppState) -> Result<EntryDetails, String> {
+    get_entry_details_target(media_id, None, state).await
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -4574,10 +4532,6 @@ fn cache_entry_details(
     }
 }
 
-async fn get_entry_details_inner(media_id: i64, state: &AppState) -> Result<EntryDetails, String> {
-    get_entry_details_target(media_id, None, state).await
-}
-
 impl crate::Core {
     pub async fn get_editor_entry_details(
         &self,
@@ -4602,7 +4556,7 @@ impl crate::Core {
             notes,
             started_at,
             completed_at,
-            custom_lists.map(CustomListUpdate::Edit),
+            custom_lists,
             Some(target),
             &self.state,
         )
@@ -4736,56 +4690,12 @@ fn validate_entry_date(date: Option<&FuzzyDate>) -> Result<(), String> {
     Ok(())
 }
 
-pub async fn update_entry_details(
-    media_id: i64,
-    notes: Option<String>,
-    started_at: Option<FuzzyDate>,
-    completed_at: Option<FuzzyDate>,
-    custom_lists: Option<Vec<String>>,
-    state: &AppState,
-) -> Result<EntryDetails, String> {
-    update_entry_details_inner(
-        media_id,
-        notes,
-        started_at,
-        completed_at,
-        custom_lists,
-        state,
-    )
-    .await
-}
-
-async fn update_entry_details_inner(
-    media_id: i64,
-    notes: Option<String>,
-    started_at: Option<FuzzyDate>,
-    completed_at: Option<FuzzyDate>,
-    custom_lists: Option<Vec<String>>,
-    state: &AppState,
-) -> Result<EntryDetails, String> {
-    update_entry_details_target(
-        media_id,
-        notes,
-        started_at,
-        completed_at,
-        custom_lists.map(CustomListUpdate::Replace),
-        None,
-        state,
-    )
-    .await
-}
-
-enum CustomListUpdate {
-    Edit(crate::CustomListEdits),
-    Replace(Vec<String>),
-}
-
 async fn update_entry_details_target(
     media_id: i64,
     notes: Option<String>,
     started_at: Option<FuzzyDate>,
     completed_at: Option<FuzzyDate>,
-    custom_lists: Option<CustomListUpdate>,
+    custom_lists: Option<crate::CustomListEdits>,
     target: Option<crate::EntryEditTarget>,
     state: &AppState,
 ) -> Result<EntryDetails, String> {
@@ -4837,10 +4747,7 @@ async fn update_entry_details_target(
     if editor_changed {
         return Err(EDITOR_ENTRY_CHANGED.into());
     }
-    let custom_lists = custom_lists.map(|update| match update {
-        CustomListUpdate::Edit(edits) => edits.apply(current.custom_lists.clone()),
-        CustomListUpdate::Replace(lists) => lists,
-    });
+    let custom_lists = custom_lists.map(|edits| edits.apply(current.custom_lists.clone()));
     if custom_lists.as_ref().is_some_and(|lists| {
         lists
             .iter()
@@ -4941,7 +4848,6 @@ pub async fn install_update(data_dir: std::path::PathBuf) -> Result<String, Stri
             })?;
         crate::updater::download(&url, &tmp).await?;
 
-        // Linux copies from the verified handle. Windows keeps it open while launching by path.
         let verify = async {
             let tmp2 = tmp.clone();
             match tokio::task::spawn_blocking(move || {
@@ -5584,7 +5490,7 @@ mod regression_tests {
         entry.id = Some(22);
         state.db.upsert_entry(&entry).unwrap();
         state.db.0.lock().execute_batch("CREATE TRIGGER fail_removal BEFORE DELETE ON pending_change BEGIN SELECT RAISE(FAIL, 'injected acknowledgement failure'); END;").unwrap();
-        assert!(delete_entry_inner(1, &state)
+        assert!(delete_entry_cmd(1, &state)
             .await
             .unwrap_err()
             .contains("injected acknowledgement failure"));
@@ -5707,7 +5613,7 @@ mod regression_tests {
                     "progress" => set_progress_inner(&worker_state, 1, 5, Some(4))
                         .await
                         .map(|_| ()),
-                    _ => delete_entry_inner(1, &worker_state).await,
+                    _ => delete_entry_cmd(1, &worker_state).await,
                 }
             });
             tokio::task::yield_now().await;
@@ -6161,7 +6067,7 @@ mod feature_cache_tests {
                 .unwrap();
                 state.db.set_setting("entry_details:7:1", &saved).unwrap();
                 if operation == "read" {
-                    let recovered = get_entry_details_inner(1, &state).await.unwrap();
+                    let recovered = get_entry_details(1, &state).await.unwrap();
                     assert!(
                         recovered.warning.is_some(),
                         "missing {missing} was accepted as fresh metadata"
@@ -6173,9 +6079,10 @@ mod feature_cache_tests {
                     assert_eq!(recovered.cached_at, Some(100));
                 } else {
                     assert!(
-                        update_entry_details_inner(
+                        update_entry_details_target(
                             1,
                             Some("New note".into()),
+                            None,
                             None,
                             None,
                             None,
@@ -6241,12 +6148,13 @@ mod feature_cache_tests {
                     .unwrap(),
                 )
                 .unwrap();
-            let details = get_entry_details_inner(1, &state).await.unwrap();
+            let details = get_entry_details(1, &state).await.unwrap();
             assert_eq!(details.notes, "Cached note");
             assert!(details.warning.is_some());
-            assert!(update_entry_details_inner(
+            assert!(update_entry_details_target(
                 1,
                 Some("Unsaved note".into()),
+                None,
                 None,
                 None,
                 None,
@@ -6635,8 +6543,8 @@ mod persistence_tests {
                         .await
                         .map(|_| ()),
                     "statistics" => get_user_stats_inner(&worker_state).await.map(|_| ()),
-                    "details" => get_entry_details_inner(1, &worker_state).await.map(|_| ()),
-                    "sync" => sync_my_list_inner(&worker_state, None).await.map(|_| ()),
+                    "details" => get_entry_details(1, &worker_state).await.map(|_| ()),
+                    "sync" => sync_my_list_inner(&worker_state).await.map(|_| ()),
                     "queue" => {
                         let _remote = worker_state.remote_lock.lock().await;
                         crate::sync_queue::flush_unlocked(&worker_state).await
@@ -7066,7 +6974,7 @@ mod persistence_tests {
             let editing = state.clone();
             let mut edit = tokio::spawn(async move {
                 if removal {
-                    delete_entry_inner(1, &editing).await
+                    delete_entry_cmd(1, &editing).await
                 } else {
                     set_progress_inner(&editing, 1, 11, Some(12))
                         .await
@@ -7124,12 +7032,18 @@ mod persistence_tests {
                     .map(drop),
                 "notifications" => get_notifications_page_inner(1, &state).await.map(drop),
                 "mark read" => mark_notifications_read_inner(&state).await,
-                "notes" => get_entry_details_inner(1, &state).await.map(drop),
-                "save notes" => {
-                    update_entry_details_inner(1, Some("Edited".into()), None, None, None, &state)
-                        .await
-                        .map(drop)
-                }
+                "notes" => get_entry_details(1, &state).await.map(drop),
+                "save notes" => update_entry_details_target(
+                    1,
+                    Some("Edited".into()),
+                    None,
+                    None,
+                    None,
+                    None,
+                    &state,
+                )
+                .await
+                .map(drop),
                 _ => save_entry_inner(&state, 1, Some("CURRENT".into()), Some(11), None, None)
                     .await
                     .map(drop),
@@ -7278,7 +7192,7 @@ mod persistence_tests {
             let (api, mut requests) = anilist::mock_api(replies).await;
             let state = state(api);
             let pending = conflicted_intent(&state);
-            assert!(sync_my_list_inner(&state, None).await.is_err(), "{failure}");
+            assert!(sync_my_list_inner(&state).await.is_err(), "{failure}");
             assert_eq!(state.db.get_entry(1).unwrap().unwrap().score, Some(70.0));
             assert!(state.db.get_entry(2).unwrap().is_none());
             assert!(state.anilist.lock().has_token());
@@ -7586,7 +7500,7 @@ mod persistence_tests {
                 .unwrap();
             }
             let editing = state.clone();
-            let mut task = tokio::spawn(async move { delete_entry_inner(1, &editing).await });
+            let mut task = tokio::spawn(async move { delete_entry_cmd(1, &editing).await });
             identity_request_while_running(&mut requests, &mut task).await;
             let mut events = state.events.subscribe();
             let mut signing_out = None;
@@ -7913,12 +7827,13 @@ mod persistence_tests {
             let started = confirmed_started.clone();
             let completed = confirmed_completed.clone();
             let mut task = tokio::spawn(async move {
-                update_entry_details_inner(
+                update_entry_details_target(
                     1,
                     Some("Confirmed note".into()),
                     Some(started),
                     Some(completed),
-                    Some(vec!["Favorites".into()]),
+                    crate::CustomListEdits::between(&[], &["Favorites".into()]),
+                    None,
                     &editing,
                 )
                 .await
@@ -8386,7 +8301,7 @@ mod persistence_tests {
                     .await
                     .unwrap_err()
             } else {
-                delete_entry_inner(1, &state).await.unwrap_err()
+                delete_entry_cmd(1, &state).await.unwrap_err()
             };
             assert_eq!(err, SESSION_EXPIRED, "{mode}");
             assert!(!state.anilist.lock().has_token(), "{mode}");

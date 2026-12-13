@@ -1292,7 +1292,6 @@ impl Workspace {
                         }
                     }
                 } else if result.is_ok() {
-                    // Retire the saved draft only when it still matches the submitted revision.
                     if this.library_screen.bind.as_ref().is_some_and(|bind| {
                         bind.id == bind_id && bind.revision == save_revision && !bind.busy
                     }) {

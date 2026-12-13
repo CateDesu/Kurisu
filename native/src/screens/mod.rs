@@ -328,8 +328,6 @@ pub struct Workspace {
     read_lifetime: Arc<std::sync::Mutex<HashMap<&'static str, Vec<tokio::task::AbortHandle>>>>,
     event_stop: Arc<std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>>,
     list_epoch: u64,
-    #[cfg(test)]
-    list_response_gate: Option<tokio::sync::oneshot::Receiver<()>>,
     // A sync keeps the local read scope until it can replace or replay it.
     list_read: Option<ListReadScope>,
     list_scope: Option<HashSet<i64>>,
@@ -557,8 +555,6 @@ impl Workspace {
             read_lifetime: Arc::new(std::sync::Mutex::new(HashMap::new())),
             event_stop: Arc::new(std::sync::Mutex::new(None)),
             list_epoch: 0,
-            #[cfg(test)]
-            list_response_gate: None,
             list_read: None,
             list_scope: None,
             list_refresh_queued: false,
@@ -2374,14 +2370,8 @@ impl Workspace {
         let worker = core.clone();
         let job = core.spawn(async move { worker.local_entries().await });
         self.replace_reads("list", vec![job.abort_handle()]);
-        #[cfg(test)]
-        let gate = self.list_response_gate.take();
         cx.spawn_in(window, async move |this, cx| {
             let result = joined(job.await);
-            #[cfg(test)]
-            if let Some(gate) = gate {
-                let _ = gate.await;
-            }
             let _ = this.update_in(cx, |this, window, cx| {
                 if this.stopping
                     || generation != this.generation
@@ -2670,14 +2660,8 @@ impl Workspace {
         let read_ids = ids.clone();
         let job = core.spawn(async move { worker.local_entry_updates(read_ids, account).await });
         self.replace_reads("list", vec![job.abort_handle()]);
-        #[cfg(test)]
-        let gate = self.list_response_gate.take();
         cx.spawn_in(window, async move |this, cx| {
             let result = joined(job.await);
-            #[cfg(test)]
-            if let Some(gate) = gate {
-                let _ = gate.await;
-            }
             let _ = this.update_in(cx, |this, window, cx| {
                 if this.stopping
                     || generation != this.generation

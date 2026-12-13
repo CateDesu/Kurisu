@@ -577,7 +577,8 @@ impl Db {
         })
     }
 
-    pub fn delete_media(&self, media_id: i64) -> Result<()> {
+    #[cfg(test)]
+    pub(crate) fn delete_media(&self, media_id: i64) -> Result<()> {
         self.0
             .lock()
             .execute("DELETE FROM media WHERE id = ?", [media_id])?;
@@ -612,7 +613,8 @@ impl Db {
         Ok(())
     }
 
-    pub fn replace_list_snapshot(&self, entries: &[ListEntry]) -> Result<()> {
+    #[cfg(test)]
+    pub(crate) fn replace_list_snapshot(&self, entries: &[ListEntry]) -> Result<()> {
         let mut c = self.0.lock();
         let tx = c.transaction()?;
         Self::write_list_snapshot(&tx, entries)?;
