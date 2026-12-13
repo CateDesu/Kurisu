@@ -2028,14 +2028,15 @@ mod core_tests {
             let child = dir.0.join(exe.file_name().unwrap());
             std::fs::copy(&exe, &child).unwrap();
             let output = tokio::task::spawn_blocking(move || {
-                std::process::Command::new(&child)
+                let mut command = std::process::Command::new(&child);
+                command
                     .args([
                         "--exact",
                         "core_tests::update_failed_clear_and_take_consume_recovery_and_marker_only_when_present",
                         "--nocapture",
                     ])
-                    .env(CHILD, "1")
-                    .output()
+                    .env(CHILD, "1");
+                updater::output_copied_test_exe(&mut command)
             })
             .await
             .unwrap();

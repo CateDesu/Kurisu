@@ -193,7 +193,7 @@ class PackagingTests(unittest.TestCase):
                 original = {path.name: path.read_bytes() for path in bundle.parent.iterdir()}
                 replace = Path.replace
 
-                def fail_checksum(source, destination):
+                def fail_checksum(source, destination, checksum=checksum, replace=replace):
                     if destination == checksum:
                         raise PermissionError("fixture checksum promotion failure")
                     return replace(source, destination)
@@ -345,7 +345,7 @@ class PackagingTests(unittest.TestCase):
             with self.subTest(flags=flags), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
 
-                def build(command, **options):
+                def build(command, flags=flags, root=root, **options):
                     if command[0] == "cargo":
                         target = command[command.index("--target") + 1]
                         self.assertEqual(target, "x86_64-pc-windows-msvc")

@@ -1083,6 +1083,22 @@ fn fixture_platform_assets(version: &str) -> HashMap<String, String> {
 }
 
 #[cfg(test)]
+pub(crate) fn output_copied_test_exe(
+    command: &mut std::process::Command,
+) -> io::Result<std::process::Output> {
+    // Concurrent test forks can briefly hold a copied binary's write fd before exec.
+    for _ in 0..20 {
+        match command.output() {
+            Err(error) if error.kind() == io::ErrorKind::ExecutableFileBusy => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            result => return result,
+        }
+    }
+    command.output()
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1260,22 +1276,6 @@ mod tests {
                 .await
                 .is_err()
         );
-    }
-
-    #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
-    fn output_copied_test_exe(
-        command: &mut std::process::Command,
-    ) -> io::Result<std::process::Output> {
-        // Concurrent test forks can briefly hold a copied binary's write fd before exec.
-        for _ in 0..20 {
-            match command.output() {
-                Err(error) if error.kind() == io::ErrorKind::ExecutableFileBusy => {
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                result => return result,
-            }
-        }
-        command.output()
     }
 
     #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
