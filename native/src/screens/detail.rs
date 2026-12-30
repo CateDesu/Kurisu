@@ -774,36 +774,42 @@ impl Workspace {
                     "Progress changed on your list. Review before saving.".into()
                 }));
         if let Some(review) = self.progress.review(self.generation, id) {
+            let action_id = review.action_id();
             if review.progress.is_some() {
                 let review = review.clone();
-                banner = banner.child(button("detail-use-edit", "Use my edit", disabled).on_click(
-                    cx.listener(move |this, _, window, cx| {
+                banner = banner.child(
+                    button(
+                        format!("detail-use-edit-{action_id}"),
+                        "Use my edit",
+                        disabled,
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
                         this.resolve_progress_review(&review, true, window, cx)
-                    }),
-                ));
+                    })),
+                );
             }
             let label = if review.progress.is_some() {
                 "Keep latest"
             } else {
                 "Discard edit"
             };
-            banner = banner.child(button("detail-keep-latest", label, disabled).on_click(
-                cx.listener(move |this, _, window, cx| {
-                    this.resolve_progress_review(&review, false, window, cx)
-                }),
-            ));
+            banner = banner.child(
+                button(format!("detail-keep-latest-{action_id}"), label, disabled).on_click(
+                    cx.listener(move |this, _, window, cx| {
+                        this.resolve_progress_review(&review, false, window, cx)
+                    }),
+                ),
+            );
         } else {
             banner = banner.child(
                 button(
-                    "detail-retry-progress",
+                    format!("detail-retry-progress-{id}"),
                     "Retry",
-                    disabled || !self.can_retry_progress_errors(),
+                    disabled || !edit.can_retry(),
                 )
                 .debug_selector(|| "detail-retry-progress".into())
                 .on_click(cx.listener(move |this, _, window, cx| {
-                    if !this.progress.busy(this.generation, id) {
-                        this.retry_progress_errors(window, cx);
-                    }
+                    this.retry_detail_progress(id, window, cx);
                 })),
             );
         }
@@ -851,6 +857,28 @@ impl Workspace {
         .detach();
     }
 
+    pub(super) fn finish_detail_recommendations(
+        &mut self,
+        id: i64,
+        request: u64,
+        result: Result<Vec<Media>, String>,
+        window: &gpui::Window,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        if self.route != Route::Anime(id) || !self.detail.current(id, request) {
+            if let Ok(recommendations) = &result {
+                self.refresh_cached_catalog(recommendations, window, cx);
+            }
+            return;
+        }
+        if let Ok(recommendations) = &result {
+            self.apply_catalog_totals(recommendations, window, cx);
+        }
+        self.detail.finish_recommendations(id, request, result);
+        self.refresh_detail_covers(window.scale_factor());
+        cx.notify();
+    }
+
     fn reload_detail_recommendations(
         &mut self,
         id: i64,
@@ -878,15 +906,10 @@ impl Workspace {
         cx.spawn_in(window, async move |this, cx| {
             let result = super::joined(job.await);
             let _ = this.update_in(cx, |this, window, cx| {
-                if !this.read_scope_current(generation, account)
-                    || this.route != Route::Anime(id)
-                    || !this.detail.current(id, request)
-                {
+                if !this.read_scope_current(generation, account) {
                     return;
                 }
-                this.detail.finish_recommendations(id, request, result);
-                this.refresh_detail_covers(window.scale_factor());
-                cx.notify();
+                this.finish_detail_recommendations(id, request, result, window, cx);
             });
         })
         .detach();
@@ -1067,7 +1090,7 @@ mod tests {
         AccessibleAction, KeyDownEvent, KeyUpEvent, Keystroke, TestAppContext, VisualTestContext,
         px, size,
     };
-    use kurisu_core::models::{ListEntry, Media, MediaDetail, User};
+    use kurisu_core::models::{LibraryFile, ListEntry, Media, MediaDetail, User};
 
     use crate::screens::workspace_tests::fixture;
 
@@ -1391,6 +1414,185 @@ mod tests {
         workspace.read_with(cx, |w, _| {
             assert!(w.progress.edit(w.generation, 9).is_none());
             assert!(!w.progress.blocks_add(w.generation, 9));
+        });
+    }
+
+    #[gpui::test]
+    fn search_completion_updates_stepper_and_play_next_without_a_refresh(cx: &mut TestAppContext) {
+        let (core, _runtime, _dir) = fixture();
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            Workspace::new_with_session_restore(core, window, cx, false)
+        });
+        view.update_in(cx, |w, _, cx| {
+            let mut entry = ListEntry {
+                media_id: 9,
+                id: Some(90),
+                progress: 3,
+                status: "CURRENT".into(),
+                media: Some(Media {
+                    id: 9,
+                    episodes: Some(12),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let mut other = entry.clone();
+            other.id = Some(100);
+            other.media_id = 10;
+            other.media.as_mut().unwrap().id = 10;
+            w.list.replace(vec![entry.clone(), other.clone()], 0);
+            w.progress.entry(w.generation, &entry);
+            w.progress.entry(w.generation, &other);
+            w.detail.start(9);
+            w.detail.reconcile_entry(Some(entry.clone()));
+            w.library_files.replace(vec![LibraryFile {
+                path: "04.mkv".into(),
+                media_id: Some(9),
+                episode: Some(4),
+                ..Default::default()
+            }]);
+            assert!(w.detail_next_file(9).is_some());
+            let before = entry.clone();
+            let other_before = other.clone();
+            for completed in [&mut entry, &mut other] {
+                completed.progress = 12;
+                completed.status = "COMPLETED".into();
+            }
+            w.accept_discovery_entry(Some(&other_before), other, cx);
+            w.accept_discovery_entry(Some(&before), entry.clone(), cx);
+            w.list.error = "Refresh failed".into();
+            assert_eq!(w.list.entry(10).unwrap().progress, 12);
+            let other_edit = w.progress.edit(w.generation, 10).unwrap();
+            assert_eq!((other_edit.saved, other_edit.pending), (12, 12));
+            assert_eq!(w.list.entry(9).unwrap().progress, 12);
+            let edit = w.progress.edit(w.generation, 9).unwrap();
+            assert_eq!((edit.saved, edit.pending), (12, 12));
+            assert_eq!(w.detail_progress(w.detail.entry.as_ref().unwrap()), 12);
+            assert!(w.detail_next_file(9).is_none());
+            let mut newer = before.clone();
+            newer.progress = 5;
+            w.list.apply_one(newer, 0);
+            w.accept_discovery_entry(Some(&before), entry, cx);
+            assert_eq!(w.list.entry(9).unwrap().progress, 5);
+        });
+    }
+
+    #[gpui::test]
+    fn stale_review_clicks_cannot_apply_to_new_progress_or_a_replacement(tc: &mut TestAppContext) {
+        use super::super::workspace_tests::{accessible_button, click_button};
+
+        for route in [Route::MyList, Route::Anime(9)] {
+            let (core, _runtime, _dir) = fixture();
+            let (view, cx) = tc.add_window_view(|win, cx| {
+                Workspace::new_with_session_restore(core, win, cx, false)
+            });
+            let media = Media {
+                id: 9,
+                episodes: Some(12),
+                ..Default::default()
+            };
+            let mut entry = ListEntry {
+                id: Some(90),
+                media_id: 9,
+                progress: 2,
+                status: "CURRENT".into(),
+                media: Some(media.clone()),
+                ..Default::default()
+            };
+            view.update(cx, |w, cx| {
+                w.profile = Some(User {
+                    id: 7,
+                    offline: true,
+                    ..Default::default()
+                });
+                w.route = route;
+                let request = w.detail.start(9);
+                w.detail.finish_detail(
+                    9,
+                    request,
+                    Ok(MediaDetail {
+                        media,
+                        relations: vec![],
+                        characters: vec![],
+                        staff: vec![],
+                        cached_at: None,
+                        warning: None,
+                        unavailable_sections: vec![],
+                    }),
+                );
+                assert!(
+                    w.progress
+                        .entry(w.generation, &entry)
+                        .step(1, std::time::Instant::now())
+                );
+                cx.notify();
+            });
+            cx.simulate_accessibility_activation();
+            let mut previous = None;
+            for (id, progress) in [(90, 5), (90, 6), (91, 6)] {
+                entry.id = Some(id);
+                entry.progress = progress;
+                view.update(cx, |w, cx| {
+                    w.list.replace(vec![entry.clone()], 0);
+                    w.progress.reconcile_entries(w.generation, &w.list);
+                    w.detail.reconcile_entry(Some(entry.clone()));
+                    w.update_step_error();
+                    cx.notify();
+                });
+                let current = accessible_button(cx, "Use my edit");
+                if let Some(stale) = previous {
+                    assert_ne!(stale, current);
+                    click_button(cx, stale);
+                    view.read_with(cx, |w, _| {
+                        assert_eq!(w.active_writes, 0);
+                        let review = w.progress.review(w.generation, 9).unwrap();
+                        assert_eq!(review.progress, Some(progress));
+                        assert_eq!(review.identity, Some(entry.identity()));
+                    });
+                }
+                previous = Some(current);
+            }
+            click_button(cx, previous.unwrap());
+            view.read_with(cx, |w, _| {
+                assert_eq!(w.active_writes, 1);
+                assert!(w.progress.busy(w.generation, 9));
+                assert!(w.progress.review(w.generation, 9).is_none());
+            });
+        }
+    }
+
+    #[gpui::test]
+    fn detail_retry_submits_only_the_displayed_entry(cx: &mut TestAppContext) {
+        let (core, _runtime, _dir) = fixture();
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            Workspace::new_with_session_restore(core, window, cx, false)
+        });
+        view.update_in(cx, |w, window, cx| {
+            w.profile = Some(User {
+                id: 7,
+                ..Default::default()
+            });
+            w.route = Route::Anime(9);
+            for id in [9, 10] {
+                let entry = ListEntry {
+                    media_id: id,
+                    progress: 2,
+                    ..Default::default()
+                };
+                let edit = w.progress.entry(w.generation, &entry);
+                assert!(edit.step(1, std::time::Instant::now()));
+                edit.begin_save().unwrap();
+                edit.finish_save(Err("Failed".into()));
+            }
+            w.retry_detail_progress(9, window, cx);
+            assert_eq!(w.active_writes, 1);
+            assert!(w.progress.busy(w.generation, 9));
+            let other = w.progress.edit(w.generation, 10).unwrap();
+            assert!(!other.in_flight);
+            assert_eq!(other.error.as_deref(), Some("Failed"));
+            w.route = Route::MyList;
+            w.retry_progress_errors(window, cx);
+            assert_eq!(w.active_writes, 2);
         });
     }
 

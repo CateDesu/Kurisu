@@ -1,10 +1,11 @@
 use std::future::Future;
+use std::ops::ControlFlow;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::{Core, EventKind, EventOrigin};
+use crate::{Core, EventKind, EventOrigin, ListEntry};
 #[cfg(target_os = "linux")]
 use mpris::{PlaybackStatus, PlayerFinder};
 use parking_lot::Mutex;
@@ -140,6 +141,7 @@ struct ActiveTrack {
     was_playing: bool,
     eof_after_playing: bool,
     prompt_watch: Option<PromptWatch>,
+    qualifying_entry: Option<crate::EntryIdentity>,
     incremented: bool,
     asked: bool,
     fail_count: u32,
@@ -172,6 +174,7 @@ impl ActiveTrack {
             was_playing: false,
             eof_after_playing: false,
             prompt_watch: None,
+            qualifying_entry: None,
             incremented: false,
             asked: false,
             fail_count: 0,
@@ -383,9 +386,83 @@ impl PlaybackFile {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct WatchedEpisode {
     key: TrackKey,
     recorded: Arc<AtomicBool>,
+}
+
+pub(crate) struct DetectedWatch {
+    origin: EventOrigin,
+    identity: crate::EntryIdentity,
+    watched: WatchedEpisode,
+}
+
+impl Core {
+    /// Capture the qualified file at click time, before the player can stop.
+    pub fn set_detected_progress(
+        &self,
+        media_id: i64,
+        progress: i64,
+        expected: i64,
+        account_id: Option<i64>,
+        identity: crate::EntryIdentity,
+    ) -> impl Future<Output = Result<ControlFlow<ListEntry, ListEntry>, String>> + Send + 'static
+    {
+        let app = self.clone();
+        let origin = self.state.origin();
+        let watched = self
+            .detected_watch
+            .lock()
+            .as_ref()
+            .filter(|watch| {
+                watch.origin == origin
+                    && watch.watched.key.media_id == Some(media_id)
+                    && watch.watched.key.episode == Some(progress)
+            })
+            .map(|watch| (watch.identity.clone(), watch.watched.clone()));
+        async move {
+            if !app.state.origin_is_current(origin) {
+                return Err("Your AniList account changed. Try again.".into());
+            }
+            let (saved, saved_origin) = commands::save_progress_with_cleanup(
+                &app.state,
+                media_id,
+                progress,
+                Some(expected),
+                Some((account_id, identity.clone())),
+            )
+            .await?;
+            if let Some((qualified, watched)) = watched {
+                let (ControlFlow::Continue(entry) | ControlFlow::Break(entry)) = &saved.value;
+                let _guard = app.state.entry_lock.lock().await;
+                if entry.progress >= progress
+                    && identity.matches(entry)
+                    && same_entry(&app.state, &qualified, entry)?
+                {
+                    watched.record(&app.state, origin);
+                }
+            }
+            let outcome = saved.finish()?;
+            if let ControlFlow::Continue(entry) = &outcome {
+                crate::sync_queue::publish_from(&app.state, saved_origin, entry);
+            }
+            Ok(outcome)
+        }
+    }
+}
+
+fn same_entry(
+    state: &AppState,
+    identity: &crate::EntryIdentity,
+    entry: &ListEntry,
+) -> Result<bool, String> {
+    Ok(identity.matches(entry)
+        && state
+            .db
+            .get_entry(entry.media_id)
+            .map_err(|e| e.to_string())?
+            .is_some_and(|current| identity.matches(&current)))
 }
 
 // A sent confirmation can outlive the active track and its prompt.
@@ -653,6 +730,7 @@ pub(crate) fn spawn(app: Core) -> PlaybackTask {
             worker.join_retired(true).await;
         }
         drop(active);
+        app.detected_watch.lock().take();
     });
     PlaybackTask {
         cancel,
@@ -679,6 +757,8 @@ struct TickInfo {
     rate: Option<f64>,
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     recognition_conflict: bool,
+    #[cfg(target_os = "linux")]
+    paired: Option<PairedMetadata>,
     media_id: Option<i64>,
     matched_title: Option<String>,
     episode: Option<i64>,
@@ -717,6 +797,39 @@ impl TickInfo {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[derive(Clone)]
+struct PairedMetadata {
+    title: String,
+    location: String,
+    ipc_title: String,
+}
+
+struct RecognitionStamp {
+    binding_revision: u64,
+    matchers: std::sync::Weak<Vec<crate::recognize::Matcher>>,
+}
+
+impl RecognitionStamp {
+    // Recheck the original player evidence even if the player has since stopped.
+    fn still_matches(&self, state: &AppState, info: &TickInfo) -> Result<bool, String> {
+        let matchers = state.matchers.lock().clone();
+        if self.matchers.ptr_eq(&Arc::downgrade(&matchers))
+            && library::binding_revision(&state.db).map_err(|e| e.to_string())?
+                == self.binding_revision
+        {
+            return Ok(true);
+        }
+        let mut cache = RecognitionCache::default();
+        let matches = PlaybackMatches::new(&state.db, &matchers, &mut cache);
+        let current = matches.recognize_sample(info).ok().flatten();
+        Ok((
+            current.map(|(m, _)| m.media_id),
+            current.and_then(|(_, ep)| ep),
+        ) == (info.media_id, info.episode))
+    }
+}
+
 async fn tick(
     app: &Core,
     work: &PlaybackWork,
@@ -726,6 +839,10 @@ async fn tick(
     let state = app.state();
     let origin = state.origin();
     let expected_token = state.anilist.lock().token();
+    let stamp = RecognitionStamp {
+        binding_revision: library::binding_revision(&state.db)?,
+        matchers: Arc::downgrade(&state.matchers.lock()),
+    };
     let probe_token = expected_token.clone();
     let app_for_blocking = app.clone();
     let previous = active
@@ -739,7 +856,7 @@ async fn tick(
                 let key = info.key(probe_token);
                 (info, key)
             };
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             if let Some(info) = cache.probe_result.take() {
                 return (cache, Ok(info.map(identify)));
             }
@@ -754,11 +871,24 @@ async fn tick(
     let _session_guard = state.entry_lock.lock().await;
     if state.anilist.lock().token() != expected_token || !state.origin_is_current(origin) {
         *active = None;
+        app.detected_watch.lock().take();
         app.update_discord(None);
         return Ok(());
     }
 
+    let sample = match sample {
+        Some((info, _))
+            if !stamp
+                .still_matches(state, &info)
+                .map_err(anyhow::Error::msg)? =>
+        {
+            state.clear_tracking_prompt_from(origin);
+            None
+        }
+        sample => sample,
+    };
     let Some((info, mut key)) = sample else {
+        app.detected_watch.lock().take();
         if active.is_some() {
             state.emit_from(origin, EventKind::NowPlaying(idle()));
             *active = None;
@@ -779,6 +909,7 @@ async fn tick(
         track
     } else {
         state.clear_tracking_prompt_from(origin);
+        app.detected_watch.lock().take();
         active.insert(ActiveTrack::new(key, work.clone()))
     };
     state.emit_from(
@@ -838,6 +969,7 @@ async fn tick(
                     playing: info.playing,
                     length_us: info.length_us,
                     position_us: info.position_us,
+                    rate: discord::playback_rate(info.rate),
                     cover_url,
                     total_episodes,
                 })
@@ -858,7 +990,11 @@ async fn tick(
     let Some(entry) = entry else {
         return Ok(());
     };
-    let progress = entry.progress;
+    let progress = state
+        .staged_progress
+        .lock()
+        .filter(|(id, _)| *id == media_id)
+        .map_or(entry.progress, |(_, progress)| progress);
 
     if track.push.as_ref().is_some_and(|push| push.is_finished()) {
         let result = track
@@ -869,18 +1005,7 @@ async fn tick(
             .unwrap_or_else(|error| Err(error.to_string()));
         match result {
             Ok(ProgressOutcome::Rejected) => {}
-            Ok(ProgressOutcome::Accepted) => {
-                track.incremented = true;
-                if state
-                    .db
-                    .get_entry(media_id)
-                    .ok()
-                    .flatten()
-                    .is_some_and(|entry| entry.progress >= episode)
-                {
-                    record_history(state, origin, &track.key, &track.history_recorded);
-                }
-            }
+            Ok(ProgressOutcome::Accepted) => track.incremented = true,
             Err(e) => {
                 track.fail_count += 1;
                 track.retry_at = Some(Instant::now() + auto_push_backoff(track.fail_count));
@@ -941,6 +1066,22 @@ async fn tick(
     };
     let eligible_sample = watched_sample || track.eof_after_playing;
     let watched_enough = eligible_sample && gate.watched_enough();
+    if watched_enough {
+        let identity = track
+            .qualifying_entry
+            .get_or_insert_with(|| entry.identity());
+        if !identity.matches(entry) {
+            app.detected_watch.lock().take();
+            return Ok(());
+        }
+        if matches!(track.key.source, TrackSource::File(_)) {
+            *app.detected_watch.lock() = Some(DetectedWatch {
+                origin,
+                identity: entry.identity(),
+                watched: track.watched_episode(),
+            });
+        }
+    }
     if watched_enough && progress >= episode {
         record_history(state, origin, &track.key, &track.history_recorded);
     }
@@ -970,6 +1111,7 @@ async fn tick(
         "auto" if eligible_sample && gate.should_push() && track.push.is_none() => {
             let handle = app.clone();
             let watched = track.watched_episode();
+            let identity = entry.identity();
             track.push = Some(work.spawn(async move {
                 let state = handle.state();
                 let result = commands::watcher_set_progress_from(
@@ -978,6 +1120,8 @@ async fn tick(
                     media_id,
                     episode,
                     expected_token.as_deref(),
+                    &identity,
+                    &|| stamp.still_matches(state, &info),
                 )
                 .await?;
                 let _guard = state.entry_lock.lock().await;
@@ -986,17 +1130,25 @@ async fn tick(
                 {
                     return Ok(ProgressOutcome::Rejected);
                 }
-                if let Some(entry) = result {
-                    state.emit_from(origin, EventKind::EpisodeUpdated(entry.clone()));
+                use commands::WatcherProgress;
+                let entry = match &result {
+                    WatcherProgress::Rejected => return Ok(ProgressOutcome::Rejected),
+                    WatcherProgress::AlreadyReached(entry) => entry,
+                    WatcherProgress::Saved(saved) => &saved.value,
+                };
+                if !same_entry(state, &identity, entry)? {
+                    return Ok(ProgressOutcome::Rejected);
                 }
-                let progress_reached = state
-                    .db
-                    .get_entry(media_id)
-                    .ok()
-                    .flatten()
-                    .is_some_and(|entry| entry.progress >= episode);
-                if progress_reached {
+                if entry.progress >= episode {
                     watched.record(state, origin);
+                }
+                if let WatcherProgress::Saved(saved) = result {
+                    match saved.finish() {
+                        Ok(entry) => state.emit_from(origin, EventKind::EpisodeUpdated(entry)),
+                        Err(error) => {
+                            log::warn!("could not clear acknowledged playback update: {error}")
+                        }
+                    }
                 }
                 Ok(ProgressOutcome::Accepted)
             }));
@@ -1148,6 +1300,8 @@ fn mpv_snapshot_info(matches: &PlaybackMatches<'_>, snap: &mpvipc::MpvSnapshot) 
         position_us: snap.position_us,
         rate: snap.rate,
         recognition_conflict: recognition.is_err(),
+        #[cfg(target_os = "linux")]
+        paired: None,
         media_id: matched.map(|(m, _)| m.media_id),
         matched_title: matched.map(|(m, _)| m.display.clone()),
         episode,
@@ -1163,7 +1317,7 @@ struct RecognitionCache {
     entries: std::collections::VecDeque<RecognizedTitle>,
     #[cfg(test)]
     recognitions: usize,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     probe_result: Option<Option<TickInfo>>,
 }
 
@@ -1317,7 +1471,7 @@ impl<'a> PlaybackMatches<'a> {
         path: &str,
     ) -> TitleRecognition<(
         &'a crate::recognize::Matcher,
-        Option<library::LibraryBinding>,
+        Option<library::EpisodeBinding<'_>>,
     )> {
         if is_audio_url(path) {
             return Ok(None);
@@ -1332,6 +1486,39 @@ impl<'a> PlaybackMatches<'a> {
             .map(|matched| matched.map(|m| (m, None)))
     }
 
+    fn recognize_sample(
+        &self,
+        info: &TickInfo,
+    ) -> TitleRecognition<(&'a crate::recognize::Matcher, Option<i64>)> {
+        #[cfg(target_os = "linux")]
+        if let Some(pair) = &info.paired {
+            let matched = self.match_paired_playing(
+                &pair.title,
+                &pair.location,
+                &info.location,
+                &pair.ipc_title,
+            )?;
+            return Ok(matched.map(|(m, binding)| {
+                let episode = playing_episode_paired(
+                    m,
+                    &pair.title,
+                    &basename(&pair.location),
+                    &basename(&info.location),
+                    &pair.ipc_title,
+                    binding,
+                );
+                (m, episode)
+            }));
+        }
+        let matched = self.match_playing(&info.title, &info.location)?;
+        Ok(matched.map(|(m, binding)| {
+            (
+                m,
+                playing_episode(m, &info.title, &basename(&info.location), binding),
+            )
+        }))
+    }
+
     #[cfg(target_os = "linux")]
     fn match_paired_playing(
         &self,
@@ -1341,7 +1528,7 @@ impl<'a> PlaybackMatches<'a> {
         ipc_title: &str,
     ) -> TitleRecognition<(
         &'a crate::recognize::Matcher,
-        Option<library::LibraryBinding>,
+        Option<library::EpisodeBinding<'_>>,
     )> {
         if is_audio_url(ipc_location) || is_audio_url(mpris_location) {
             return Ok(None);
@@ -1349,7 +1536,10 @@ impl<'a> PlaybackMatches<'a> {
         let Some(bindings) = self.bindings() else {
             return Ok(None);
         };
-        if let Some((matched, binding)) = bindings.bound_match(self.matchers, ipc_location) {
+        if let Some((matched, binding)) = bindings
+            .bound_match(self.matchers, ipc_location)
+            .or_else(|| bindings.bound_match(self.matchers, mpris_location))
+        {
             return Ok(Some((matched, Some(binding))));
         }
         self.recognition
@@ -1369,7 +1559,7 @@ fn playing_episode(
     matched: &crate::recognize::Matcher,
     title: &str,
     filename: &str,
-    binding: Option<library::LibraryBinding>,
+    binding: Option<library::EpisodeBinding<'_>>,
 ) -> Option<i64> {
     let candidates = if binding.is_some() {
         [filename, title]
@@ -1386,7 +1576,7 @@ fn playing_episode_paired(
     mpris_filename: &str,
     ipc_filename: &str,
     ipc_title: &str,
-    binding: Option<library::LibraryBinding>,
+    binding: Option<library::EpisodeBinding<'_>>,
 ) -> Option<i64> {
     let raw = if binding.is_some() {
         [ipc_filename, title, mpris_filename, ipc_title]
@@ -1522,6 +1712,8 @@ fn mpris_source(player: &mpris::Player, matches: &PlaybackMatches<'_>, playing: 
         position_us,
         rate: player.get_playback_rate().ok(),
         recognition_conflict: recognition.is_err(),
+        #[cfg(target_os = "linux")]
+        paired: None,
         media_id: matched.map(|(m, _)| m.media_id),
         matched_title: matched.map(|(m, _)| m.display.clone()),
         episode,
@@ -1546,83 +1738,43 @@ fn preferred_linux_source(
             continue;
         };
         let mut snapshot = ipc.remove(index);
+        // A second socket can report the same MPV track without the MPRIS evidence.
+        ipc.retain(|other| {
+            other.process_id != snapshot.process_id
+                || !same_playback_location(&other.location, &snapshot.location)
+        });
         snapshot.player = std::mem::take(&mut session.player);
         snapshot.player_id = session.player_id.take();
         snapshot.player_track_id = session.player_track_id.take();
-        if snapshot.media_id.is_none()
+        let paired_title = !session.title.is_empty()
             && !snapshot.recognition_conflict
-            && !session.recognition_conflict
-            && (!session.title.is_empty() || !session.location.is_empty())
-            && !is_audio_url(&snapshot.location)
-        {
+            && (snapshot.media_id.is_some() || !session.recognition_conflict);
+        if !session.location.is_empty() || paired_title {
             let ipc_base = basename(&snapshot.location);
             let mpris_base = basename(&session.location);
             let ipc_title = strip_ext(&snapshot.title);
-            let extra_ipc_title = !snapshot.title.is_empty()
-                && ipc_title != ipc_base
+            let extra_title = if ipc_title != ipc_base
                 && ipc_title != mpris_base
-                && ipc_title != strip_ext(&session.title);
-            if session.location.is_empty()
-                || (!ipc_base.is_empty() && mpris_base != ipc_base)
-                || extra_ipc_title
+                && ipc_title != strip_ext(&session.title)
             {
-                let extra_title = if extra_ipc_title {
-                    ipc_title.as_str()
-                } else {
-                    ""
-                };
-                let recognition = if session.location.is_empty() && !extra_ipc_title {
-                    matches.match_playing(&session.title, &snapshot.location)
-                } else {
-                    matches.match_paired_playing(
-                        &session.title,
-                        &session.location,
-                        &snapshot.location,
-                        extra_title,
-                    )
-                };
-                session.recognition_conflict = recognition.is_err();
-                let matched = recognition.ok().flatten();
-                session.media_id = matched.map(|(m, _)| m.media_id);
-                session.matched_title = matched.map(|(m, _)| m.display.clone());
-                session.episode = matched.and_then(|(m, binding)| {
-                    if session.location.is_empty() && !extra_ipc_title {
-                        playing_episode(m, &session.title, &ipc_base, binding)
-                    } else {
-                        playing_episode_paired(
-                            m,
-                            &session.title,
-                            &mpris_base,
-                            &ipc_base,
-                            extra_title,
-                            binding,
-                        )
-                    }
-                });
-            }
-            if session.media_id.is_some() && !session.title.is_empty() {
+                ipc_title
+            } else {
+                String::new()
+            };
+            snapshot.paired = Some(PairedMetadata {
+                title: session.title.clone(),
+                location: std::mem::take(&mut session.location),
+                ipc_title: extra_title,
+            });
+            let recognition = matches.recognize_sample(&snapshot);
+            let matched = recognition.ok().flatten();
+            snapshot.recognition_conflict = recognition.is_err();
+            snapshot.episode = matched.and_then(|(_, ep)| ep);
+            if snapshot.media_id.is_none() && matched.is_some() && !session.title.is_empty() {
                 snapshot.title = std::mem::take(&mut session.title);
             }
-            snapshot.recognition_conflict = session.recognition_conflict;
-            snapshot.media_id = session.media_id;
-            snapshot.matched_title = session.matched_title.take();
-            snapshot.episode = session.episode;
-        } else if !session.location.is_empty()
-            && session.media_id == snapshot.media_id
-            && session.episode != snapshot.episode
-        {
-            if let Ok(Some((matched, None))) =
-                matches.match_playing(&snapshot.title, &snapshot.location)
-            {
-                snapshot.episode = playing_episode_paired(
-                    matched,
-                    &session.title,
-                    &basename(&session.location),
-                    &basename(&snapshot.location),
-                    &snapshot.title,
-                    None,
-                );
-            }
+            snapshot.media_id = matched.map(|(m, _)| m.media_id);
+            snapshot.matched_title = matched.map(|(m, _)| m.display.clone());
         }
         if snapshot.length_us <= 0 || snapshot.position_us < 0 {
             snapshot.length_us = session.length_us;
@@ -1818,20 +1970,78 @@ fn windows_video_session(
         || KNOWN_VIDEO_PLAYERS.iter().any(|name| app.contains(name))
 }
 
+#[cfg(any(windows, test))]
+fn windows_sources(
+    busy: &'static AtomicBool,
+    timeout: Duration,
+    smtc: impl FnOnce() -> Vec<TickInfo> + Send + 'static,
+    mpv: impl FnOnce() -> Vec<TickInfo>,
+) -> (Vec<TickInfo>, Vec<TickInfo>) {
+    // WinRT can block indefinitely. A stalled thread owns no app state or shutdown guard.
+    struct Permit(&'static AtomicBool);
+    impl Drop for Permit {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::Release);
+        }
+    }
+    if busy.swap(true, Ordering::AcqRel) {
+        return (Vec::new(), mpv());
+    }
+    let permit = Permit(busy);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let deadline = Instant::now() + timeout;
+    if let Err(error) = std::thread::Builder::new()
+        .name("kurisu-smtc".into())
+        .spawn(move || {
+            let _permit = permit;
+            let sessions = smtc();
+            if Instant::now() <= deadline {
+                let _ = tx.send(sessions);
+            }
+        })
+    {
+        log::debug!("Cannot start SMTC probe: {error}");
+    }
+    let ipc = mpv();
+    let sessions = rx
+        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        .unwrap_or_default();
+    (sessions, ipc)
+}
+
 #[cfg(windows)]
 fn read_now(
     app: &Core,
     cache: &mut RecognitionCache,
     previous: Option<(&TrackKey, Duration)>,
 ) -> anyhow::Result<Option<TickInfo>> {
+    let state = app.state();
+    let matchers = state.matchers.lock().clone();
+    let matches = PlaybackMatches::new(&state.db, &matchers, cache);
+    static SMTC_BUSY: AtomicBool = AtomicBool::new(false);
+    let (mut sessions, ipc) =
+        windows_sources(&SMTC_BUSY, Duration::from_secs(1), read_smtc, || {
+            probe_mpv(app, &matches)
+        });
+    for session in &mut sessions {
+        let recognition = matches.match_unbound(&session.title, "");
+        let matched = recognition.ok().flatten();
+        session.episode =
+            matched.and_then(|m| library::resolve_bound_episode(m, &[&session.title], None));
+        session.recognition_conflict = recognition.is_err();
+        session.media_id = matched.map(|m| m.media_id);
+        session.matched_title = matched.map(|m| m.display.clone());
+    }
+    Ok(preferred_source(sessions.into_iter().chain(ipc), previous))
+}
+
+#[cfg(windows)]
+fn read_smtc() -> Vec<TickInfo> {
     use windows::Media::Control::{
         GlobalSystemMediaTransportControlsSessionManager as SessionManager,
         GlobalSystemMediaTransportControlsSessionPlaybackStatus as PlaybackStatus,
     };
     use windows::Media::MediaPlaybackType;
-    let state = app.state();
-    let matchers = state.matchers.lock().clone();
-    let matches = PlaybackMatches::new(&state.db, &matchers, cache);
     let mut sources = Vec::new();
     let sessions = SessionManager::RequestAsync()
         .and_then(|request| request.join())
@@ -1897,10 +2107,6 @@ fn read_now(
                     .and_then(|t| t.Position().ok())
                     .map(|t| t.Duration),
             );
-            let recognition = matches.match_unbound(&title, "");
-            let matched = recognition.ok().flatten();
-            let episode =
-                matched.and_then(|m| library::resolve_bound_episode(m, &[title.as_str()], None));
             sources.push(TickInfo {
                 playing,
                 eof_reached: false,
@@ -1915,15 +2121,14 @@ fn read_now(
                 length_us,
                 position_us,
                 rate: playback.PlaybackRate().and_then(|rate| rate.Value()).ok(),
-                recognition_conflict: recognition.is_err(),
-                media_id: matched.map(|m| m.media_id),
-                matched_title: matched.map(|m| m.display.clone()),
-                episode,
+                recognition_conflict: false,
+                media_id: None,
+                matched_title: None,
+                episode: None,
             });
         }
     }
-    sources.extend(probe_mpv(app, &matches));
-    Ok(preferred_source(sources, previous))
+    sources
 }
 
 #[cfg(not(any(target_os = "linux", windows)))]
@@ -1935,8 +2140,82 @@ fn read_now(
     Ok(None)
 }
 
+#[cfg(any(test, feature = "test-support"))]
+mod fixture {
+    use super::*;
+
+    #[cfg(feature = "test-support")]
+    impl Core {
+        pub async fn qualify_detected_for_test(
+            &self,
+            path: &std::path::Path,
+            media_id: i64,
+            episode: i64,
+        ) {
+            qualified_tick(self, path, media_id, episode).await;
+        }
+    }
+
+    pub(super) fn source(
+        player: &str,
+        playing: bool,
+        media_id: Option<i64>,
+        episode: Option<i64>,
+    ) -> TickInfo {
+        TickInfo {
+            playing,
+            eof_reached: false,
+            player: player.into(),
+            player_id: None,
+            player_track_id: None,
+            mpv_endpoint: None,
+            process_id: None,
+            mpv_entry_id: None,
+            location: String::new(),
+            title: "Title".into(),
+            length_us: 0,
+            position_us: 0,
+            rate: None,
+            recognition_conflict: false,
+            #[cfg(target_os = "linux")]
+            paired: None,
+            media_id,
+            matched_title: media_id.map(|_| "Anime".into()),
+            episode,
+        }
+    }
+
+    pub(crate) async fn qualified_tick(
+        core: &Core,
+        path: &std::path::Path,
+        media_id: i64,
+        episode: i64,
+    ) {
+        let info = TickInfo {
+            location: path.to_str().unwrap().into(),
+            length_us: 100_000_000,
+            position_us: 90_000_000,
+            ..source("fixture", true, Some(media_id), Some(episode))
+        };
+        let work = PlaybackWork::default();
+        let mut track = ActiveTrack::new(info.key(core.state.anilist.lock().token()), work.clone());
+        track.was_playing = true;
+        track.last_position = Some(info.position_us);
+        track.accumulated = Duration::from_secs(60);
+        let mut cache = RecognitionCache {
+            probe_result: Some(Some(info)),
+            ..Default::default()
+        };
+        tick(core, &work, &mut Some(track), &mut cache)
+            .await
+            .unwrap();
+    }
+}
+
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
+    pub(crate) use super::fixture::qualified_tick;
+    use super::fixture::source;
     use super::*;
 
     struct NoPlatform;
@@ -2165,6 +2444,13 @@ mod tests {
     async fn tick_progress_accepts_updates_without_local_history() {
         for already_pending in [false, true] {
             assert_tick_progress_origin(false, false, already_pending, false).await;
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn replaced_auth_intent_rejects_an_admitted_playback_write() {
+        for pending in [false, true] {
+            assert_tick_progress_origin(false, true, pending, true).await;
         }
     }
 
@@ -2558,31 +2844,63 @@ mod tests {
         db
     }
 
-    fn source(
-        player: &str,
-        playing: bool,
-        media_id: Option<i64>,
-        episode: Option<i64>,
-    ) -> TickInfo {
-        TickInfo {
-            playing,
-            eof_reached: false,
-            player: player.into(),
-            player_id: None,
-            player_track_id: None,
-            mpv_endpoint: None,
-            process_id: None,
-            mpv_entry_id: None,
-            location: String::new(),
-            title: "Title".into(),
-            length_us: 0,
-            position_us: 0,
-            rate: None,
-            recognition_conflict: false,
-            media_id,
-            matched_title: media_id.map(|_| "Anime".into()),
-            episode,
+    #[tokio::test]
+    async fn stalled_smtc_preserves_mpv_and_shutdown_without_building_up_workers() {
+        static BUSY: AtomicBool = AtomicBool::new(false);
+        let work = PlaybackWork::default();
+        let (release, wait) = std::sync::mpsc::channel();
+        let mpv = || vec![source("mpv", true, Some(1), Some(3))];
+        let probe = work.spawn_blocking(move || {
+            windows_sources(
+                &BUSY,
+                Duration::from_millis(20),
+                move || {
+                    wait.recv().unwrap();
+                    vec![source("late", true, Some(2), Some(4))]
+                },
+                mpv,
+            )
+        });
+        let (sessions, ipc) = tokio::time::timeout(Duration::from_secs(2), probe)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(sessions.is_empty());
+        assert_eq!(preferred_source(ipc, None).unwrap().player, "mpv");
+        for _ in 0..3 {
+            let (sessions, ipc) = windows_sources(
+                &BUSY,
+                Duration::from_secs(1),
+                || vec![source("duplicate", true, None, None)],
+                mpv,
+            );
+            assert!(sessions.is_empty());
+            assert_eq!(ipc.len(), 1);
         }
+        let playback = PlaybackTask {
+            cancel: tokio::sync::watch::channel(false).0,
+            handle: None,
+            work,
+        };
+        tokio::time::timeout(Duration::from_secs(1), playback.shutdown())
+            .await
+            .unwrap();
+        release.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while BUSY.load(Ordering::Acquire) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let (sessions, _) = windows_sources(
+            &BUSY,
+            Duration::from_secs(1),
+            || vec![source("fresh", true, Some(3), Some(1))],
+            mpv,
+        );
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].player, "fresh");
     }
 
     #[test]
@@ -2631,6 +2949,60 @@ mod tests {
         assert!(!selected.eof_reached);
         paused.playing = true;
         assert!(preferred_source([paused, eof], None).unwrap().playing);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn conflicting_pair_does_not_hide_another_mpv_process_playing_the_same_path() {
+        let db = playback_binding_db();
+        let matchers = Arc::new(crate::recognize::build_matchers(&db));
+        let mut cache = RecognitionCache::default();
+        let matches = PlaybackMatches::new(&db, &matchers, &mut cache);
+        let mut session = source("mpv", true, Some(1), Some(3));
+        session.title = "Some Show - 03".into();
+        session.location = "file:///fixture/clip.mkv".into();
+        session.process_id = Some(8);
+        let mut ipc = source("mpv", true, Some(2), Some(3));
+        ipc.title = "Other Show - 03".into();
+        ipc.location = "/fixture/clip.mkv".into();
+        ipc.process_id = Some(8);
+        let mut other = ipc.clone();
+        other.process_id = Some(9);
+        let selected =
+            preferred_linux_source(vec![session], vec![ipc, other], &matches, None).unwrap();
+        assert_eq!(selected.process_id, Some(9));
+        assert_eq!(selected.media_id, Some(2));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn paired_ipc_season_refines_a_plain_mpris_title_at_eof() {
+        let db = playback_binding_db();
+        db.upsert_media(&crate::Media {
+            id: 2,
+            title_english: Some("Some Show Season 2".into()),
+            episodes: Some(12),
+            ..Default::default()
+        })
+        .unwrap();
+        let matchers = Arc::new(crate::recognize::build_matchers(&db));
+        let mut cache = RecognitionCache::default();
+        let matches = PlaybackMatches::new(&db, &matchers, &mut cache);
+        let mut session = source("mpv", true, Some(1), None);
+        session.title = "Some Show".into();
+        session.process_id = Some(8);
+        session.location = "file:///fixture/clip.mkv".into();
+        let mut ipc = source("mpv", false, Some(2), Some(3));
+        ipc.title = "Some Show S02E03".into();
+        ipc.location = "/fixture/clip.mkv".into();
+        ipc.process_id = session.process_id;
+        ipc.eof_reached = true;
+        ipc.length_us = 100_000_000;
+        ipc.position_us = 99_000_000;
+        let selected = preferred_linux_source(vec![session], vec![ipc], &matches, None).unwrap();
+        assert_eq!((selected.media_id, selected.episode), (Some(2), Some(3)));
+        assert!(selected.eof_reached && !selected.playing);
+        assert_eq!(selected.position_us, 99_000_000);
     }
 
     #[cfg(target_os = "linux")]

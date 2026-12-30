@@ -1,4 +1,4 @@
-// Modified for Kurisu: hide, restore, and zoom toggle the retained Windows window.
+// Modified for Kurisu: retain the Windows window and refresh focus before IME input.
 #![deny(unsafe_op_in_unsafe_fn)]
 
 use std::{
@@ -397,6 +397,7 @@ impl WindowsWindowInner {
 
 #[derive(Default)]
 pub(crate) struct Callbacks {
+    pub(crate) before_ime: Cell<Option<Box<dyn FnMut()>>>,
     pub(crate) request_frame: Cell<Option<Box<dyn FnMut(RequestFrameOptions)>>>,
     pub(crate) input: Cell<Option<Box<dyn FnMut(PlatformInput) -> DispatchEventResult>>>,
     pub(crate) active_status_change: Cell<Option<Box<dyn FnMut(bool)>>>,
@@ -996,6 +997,10 @@ impl PlatformWindow for WindowsWindow {
 
     fn on_request_frame(&self, callback: Box<dyn FnMut(RequestFrameOptions)>) {
         self.state.callbacks.request_frame.set(Some(callback));
+    }
+
+    fn on_before_ime(&self, callback: Box<dyn FnMut()>) {
+        self.state.callbacks.before_ime.set(Some(callback));
     }
 
     fn on_input(&self, callback: Box<dyn FnMut(PlatformInput) -> DispatchEventResult>) {

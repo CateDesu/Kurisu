@@ -44,6 +44,15 @@ use state::{
     SortKey,
 };
 
+enum PendingAction {
+    KeepRemote,
+    Send,
+    Correct {
+        progress: Option<i64>,
+        score: Option<f64>,
+    },
+}
+
 fn now_seconds() -> i64 {
     Utc::now().timestamp()
 }
@@ -355,10 +364,11 @@ pub struct Workspace {
     progress_timers: HashMap<(u64, i64), u64>,
     pending_editor: Option<PendingEditor>,
     editor: Option<EditorState>,
-    editor_delete_confirmation: u64,
+    editor_action_revision: u64,
     editor_drafts: HashMap<i64, EditorDraft>,
     library_drafts: HashMap<i64, library::LibraryDraft>,
     library_bind_id: u64,
+    removal_revision: u64,
     editor_status_open: bool,
     editor_inputs: Option<EditorInputs>,
     fenced_editor_inputs: Option<[String; 10]>,
@@ -394,6 +404,7 @@ pub struct Workspace {
     update_failed: String,
     dismissed_update: String,
     update_busy: bool,
+    confirmed_update_tag: Option<String>,
     active_writes: usize,
     #[cfg(test)]
     torrent_open_result: Option<tokio::sync::oneshot::Receiver<Result<(), String>>>,
@@ -404,6 +415,7 @@ pub struct Workspace {
     close_ready: bool,
     route_entry_deferred: bool,
     barrier_error: String,
+    barrier_revision: u64,
     logout_confirming: bool,
     global_error: String,
     tray_error: Option<String>,
@@ -581,10 +593,11 @@ impl Workspace {
             progress_timers: HashMap::new(),
             pending_editor: None,
             editor: None,
-            editor_delete_confirmation: 0,
+            editor_action_revision: 0,
             editor_drafts: HashMap::new(),
             library_drafts: HashMap::new(),
             library_bind_id: 0,
+            removal_revision: 0,
             editor_status_open: false,
             editor_inputs: None,
             fenced_editor_inputs: None,
@@ -620,6 +633,7 @@ impl Workspace {
             update_failed: String::new(),
             dismissed_update: String::new(),
             update_busy: false,
+            confirmed_update_tag: None,
             active_writes: 0,
             #[cfg(test)]
             torrent_open_result: None,
@@ -630,6 +644,7 @@ impl Workspace {
             close_ready: false,
             route_entry_deferred: false,
             barrier_error: String::new(),
+            barrier_revision: 0,
             logout_confirming: false,
             global_error: String::new(),
             tray_error: None,
@@ -750,9 +765,7 @@ impl Workspace {
             return;
         }
         self.stopping = true;
-        if self.auth_abort.is_none() {
-            self.core.cancel_login();
-        }
+        self.core.begin_quit();
         self.stop_pending_auth();
         self.auth_request = self.auth_request.wrapping_add(1);
         self.stop_event_subscription();
@@ -1873,6 +1886,7 @@ impl Workspace {
             if draft.details_open && draft.editor.details.is_none() {
                 draft.editor.details_error.clear();
             }
+            self.editor_action_revision = self.editor_action_revision.wrapping_add(1);
             self.editor = Some(draft.editor);
             self.editor_inputs = draft.inputs;
             self.editor_subscriptions = draft.subscriptions;
@@ -1907,6 +1921,8 @@ impl Workspace {
             cx,
         );
         if switched_account {
+            self.route = Route::MyList;
+            self.back_stack.clear();
             self.preference_reset += 1;
             self.last_sync_attempt = None;
             self.list.filter = "CURRENT".into();
@@ -2626,7 +2642,7 @@ impl Workspace {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
-        if self.stopping || self.profile.is_none() || self.core.generation() != self.generation {
+        if !self.read_scope_current(self.generation, Some(account)) {
             return;
         }
         if self.close_ready {
@@ -2663,9 +2679,7 @@ impl Workspace {
         cx.spawn_in(window, async move |this, cx| {
             let result = joined(job.await);
             let _ = this.update_in(cx, |this, window, cx| {
-                if this.stopping
-                    || generation != this.generation
-                    || this.core.generation() != generation
+                if !this.read_scope_current(generation, Some(account))
                     || request != this.list_request
                 {
                     return;
@@ -2930,12 +2944,7 @@ impl Workspace {
     fn save_progress(&mut self, id: i64, window: &Window, cx: &mut Context<Self>) {
         let generation = self.generation;
         let account = self.profile.as_ref().map(|user| user.id);
-        let entry_revision = self.list.revision();
-        let list_baseline = move |list: &state::ListState| {
-            list.entry(id)
-                .map(|entry| (entry.identity(), entry.progress))
-        };
-        let prior_baseline = list_baseline(&self.list);
+        let previous = self.list.entry(id).cloned();
         let Some((value, expected, identity)) =
             self.progress.edit_mut(generation, id).and_then(|edit| {
                 let (value, expected) = edit.begin_save()?;
@@ -2966,7 +2975,7 @@ impl Workspace {
                     this.check_barrier(window, cx);
                     return;
                 }
-                let superseded = this.list.revision() != entry_revision;
+                let superseded = !this.list.entry_matches(id, previous.as_ref());
                 let conflict = matches!(&result, Ok(ControlFlow::Break(_)));
                 if let Some(edit) = this.progress.edit_mut(generation, id) {
                     match &result {
@@ -2981,7 +2990,13 @@ impl Workspace {
                 if superseded
                     && !conflict
                     && this.list.loaded
-                    && list_baseline(&this.list) != prior_baseline
+                    && this
+                        .list
+                        .entry(id)
+                        .map(|entry| (entry.identity(), entry.progress))
+                        != previous
+                            .as_ref()
+                            .map(|entry| (entry.identity(), entry.progress))
                 {
                     this.progress
                         .reconcile_scoped_entries(generation, &this.list, &[id]);
@@ -2990,7 +3005,29 @@ impl Workspace {
                     this.queue_list_refresh(Some(vec![id]), window, cx);
                 }
                 if let Ok(ControlFlow::Continue(entry) | ControlFlow::Break(entry)) = result {
-                    if !superseded {
+                    let current = this.list.entry(id);
+                    let wait_for_refresh = superseded
+                        && (!this.list.loaded
+                            || current.is_some_and(|row| row.progress == expected));
+                    let accepted = if !superseded {
+                        Some(entry)
+                    } else if !conflict
+                        && let (Some(old), Some(row)) = (&previous, current)
+                        && old.identity().matches(row)
+                        && old.progress == row.progress
+                        && row.progress == expected
+                    {
+                        // Keep refreshed metadata while the cache read catches up.
+                        let mut merged = row.clone();
+                        merged.progress = entry.progress;
+                        if row.status == old.status {
+                            merged.status = entry.status;
+                        }
+                        Some(merged)
+                    } else {
+                        None
+                    };
+                    if let Some(entry) = accepted {
                         this.progress.reconcile_entry(generation, &entry);
                         let change = this.list.apply_one(entry, now_seconds());
                         this.apply_list_change(change);
@@ -3001,14 +3038,7 @@ impl Workspace {
                         }
                     }
                     if !conflict {
-                        // An unchanged baseline may belong to an earlier read of this entry.
-                        if !superseded
-                            || this.list.loaded
-                                && this
-                                    .list
-                                    .entry(id)
-                                    .is_none_or(|entry| entry.progress != expected)
-                        {
+                        if !wait_for_refresh {
                             this.finish_pending_editor_refresh(Some(&[id]), None, window, cx);
                         } else {
                             let auto_open = !this.edits_fenced() && !this.modal_open();
@@ -3091,17 +3121,32 @@ impl Workspace {
         cx.notify();
     }
 
+    fn retry_detail_progress(&mut self, id: i64, window: &Window, cx: &mut Context<Self>) {
+        if self.route == Route::Anime(id)
+            && !self.edits_fenced()
+            && !self.modal_open()
+            && !self.progress.busy(self.generation, id)
+            && self.progress.retry_error(self.generation, id)
+        {
+            self.save_progress(id, window, cx);
+        }
+    }
+
     fn retry_progress_errors(&mut self, window: &Window, cx: &mut Context<Self>) {
         if !self.can_retry_progress_errors() {
             return;
         }
+        self.submit_progress_retries(window, cx);
+        self.update_step_error();
+        cx.notify();
+    }
+
+    fn submit_progress_retries(&mut self, window: &Window, cx: &mut Context<Self>) {
         for id in self.progress.dirty_ids(self.generation) {
             if self.progress.retry_error(self.generation, id) {
                 self.save_progress(id, window, cx);
             }
         }
-        self.update_step_error();
-        cx.notify();
     }
 
     fn can_retry_progress_errors(&self) -> bool {
@@ -3149,10 +3194,18 @@ impl Workspace {
         cx.spawn_in(window, async move |this, cx| {
             let mut result = joined(detail_job.await);
             let _ = this.update_in(cx, |this, window, cx| {
-                if !this.read_scope_current(generation, account)
-                    || this.route != Route::Anime(id)
-                    || !this.detail.current(id, request)
-                {
+                if !this.read_scope_current(generation, account) {
+                    return;
+                }
+                if this.route != Route::Anime(id) || !this.detail.current(id, request) {
+                    if let Ok(detail) = &result {
+                        this.refresh_cached_catalog(
+                            std::iter::once(&detail.media)
+                                .chain(detail.relations.iter().map(|relation| &relation.media)),
+                            window,
+                            cx,
+                        );
+                    }
                     return;
                 }
                 if let Ok(detail) = &mut result
@@ -3165,6 +3218,17 @@ impl Workspace {
                         detail.media.episodes = media.episodes;
                     }
                     this.queue_list_refresh(Some(vec![id]), window, cx);
+                }
+                if let Ok(detail) = &result {
+                    this.apply_catalog_totals(
+                        detail
+                            .relations
+                            .iter()
+                            .map(|relation| &relation.media)
+                            .filter(|media| media.id != id),
+                        window,
+                        cx,
+                    );
                 }
                 this.detail.finish_detail(id, request, result);
                 this.refresh_detail_covers(window.scale_factor());
@@ -3188,15 +3252,10 @@ impl Workspace {
         cx.spawn_in(window, async move |this, cx| {
             let result = joined(recs_job.await);
             let _ = this.update_in(cx, |this, window, cx| {
-                if !this.read_scope_current(generation, account)
-                    || this.route != Route::Anime(id)
-                    || !this.detail.current(id, request)
-                {
+                if !this.read_scope_current(generation, account) {
                     return;
                 }
-                this.detail.finish_recommendations(id, request, result);
-                this.refresh_detail_covers(window.scale_factor());
-                cx.notify();
+                this.finish_detail_recommendations(id, request, result, window, cx);
             });
         })
         .detach();
@@ -3232,7 +3291,7 @@ impl Workspace {
         cx.notify();
         let generation = self.generation;
         let account = self.profile.as_ref().map(|user| user.id);
-        let revision = self.list.revision();
+        let previous = self.list.entry(id).cloned();
         let core = self.core.clone();
         cx.spawn_in(window, async move |this, cx| {
             let worker = core.clone();
@@ -3264,12 +3323,7 @@ impl Workspace {
                 match result {
                     Ok(entry) => {
                         this.added_recommendations.insert(id);
-                        if this.list.revision() == revision {
-                            let change = this.list.apply_one(entry, now_seconds());
-                            this.apply_list_change(change);
-                            this.discovery_list_changed();
-                            this.reconcile_open_entries(Some(&[id]), cx);
-                        }
+                        this.accept_discovery_entry(previous.as_ref(), entry, cx);
                         this.queue_list_refresh(Some(vec![id]), window, cx);
                     }
                     Err(error) => {
@@ -3437,7 +3491,7 @@ impl Workspace {
 
     fn resolve_pending(
         &mut self,
-        keep_local: bool,
+        action: PendingAction,
         displayed: PendingChange,
         window: &Window,
         cx: &mut Context<Self>,
@@ -3447,7 +3501,14 @@ impl Workspace {
         }
         let id = displayed.media_id;
         let account = displayed.account_id;
-        if self.profile.as_ref().map(|user| user.id) != Some(account)
+        let keep_local = !matches!(action, PendingAction::KeepRemote);
+        let available = match action {
+            PendingAction::KeepRemote => true,
+            PendingAction::Send => displayed.absent_correction.is_none(),
+            PendingAction::Correct { .. } => displayed.absent_correction.is_some(),
+        };
+        if !available
+            || !self.read_scope_current(self.generation, Some(account))
             || !self
                 .pending
                 .iter()
@@ -3466,9 +3527,16 @@ impl Workspace {
         cx.spawn_in(window, async move |this, cx| {
             let worker = core.clone();
             let result = joined(
-                core.spawn(
-                    async move { worker.resolve_pending_change(keep_local, &displayed).await },
-                )
+                core.spawn(async move {
+                    match action {
+                        PendingAction::Correct { progress, score } => {
+                            worker
+                                .correct_absent_pending_change(&displayed, progress, score)
+                                .await
+                        }
+                        _ => worker.resolve_pending_change(keep_local, &displayed).await,
+                    }
+                })
                 .await,
             );
             let _ = this.update_in(cx, |this, window, cx| {
@@ -3755,6 +3823,7 @@ impl Workspace {
         self.capture_fenced_inputs(cx);
         self.barrier_blocked_by_inactive_drafts = false;
         self.barrier_can_retry = false;
+        self.confirmed_update_tag = None;
         self.barrier = Some(match self.barrier {
             Some(BarrierAction::Logout | BarrierAction::LogoutThenClose(_)) => {
                 BarrierAction::LogoutThenClose(intent)
@@ -3839,12 +3908,18 @@ impl Workspace {
         self.capture_fenced_inputs(cx);
         self.barrier_blocked_by_inactive_drafts = false;
         self.barrier_can_retry = false;
+        self.confirmed_update_tag = if action == BarrierAction::Install {
+            self.update.as_ref().map(|update| update.tag.clone())
+        } else {
+            None
+        };
         self.barrier = Some(action);
         self.barrier_error.clear();
         self.check_barrier(window, cx);
     }
 
     fn cancel_barrier(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.confirmed_update_tag = None;
         if matches!(
             self.barrier.take(),
             Some(BarrierAction::Close(_) | BarrierAction::LogoutThenClose(_))
@@ -3869,6 +3944,9 @@ impl Workspace {
         let Some(action) = self.barrier else {
             return;
         };
+        if self.barrier_error.is_empty() {
+            self.barrier_revision = self.barrier_revision.wrapping_add(1);
+        }
         if !self.query_error.is_empty() {
             self.barrier_can_retry = true;
             self.barrier_error = format!(
@@ -3908,7 +3986,7 @@ impl Workspace {
             return;
         }
         if let Some(error) = self.progress.first_settled_error(self.generation) {
-            self.barrier_can_retry = true;
+            self.barrier_can_retry = self.progress.has_retryable_error(self.generation);
             self.barrier_error = format!("Could not save progress: {error}. Kurisu is still open.");
             cx.notify();
             return;
@@ -3993,7 +4071,9 @@ impl Workspace {
                 self.clear_fenced_inputs_if_idle(cx);
             }
             BarrierAction::Install => {
-                self.perform_install(window, cx);
+                if let Some(tag) = self.confirmed_update_tag.take() {
+                    self.perform_install(tag, window, cx);
+                }
                 self.clear_fenced_inputs_if_idle(cx);
             }
             BarrierAction::Login => {
@@ -4042,10 +4122,7 @@ impl Workspace {
         }
         self.barrier_error.clear();
         self.query_error.clear();
-        let ids = self.progress.dirty_ids(self.generation);
-        for id in ids {
-            self.progress.retry_error(self.generation, id);
-        }
+        self.submit_progress_retries(window, cx);
         if let Some(editor) = self.editor.as_mut() {
             editor.error.clear();
         }
@@ -4216,7 +4293,9 @@ impl Workspace {
 
     fn stop_pending_auth(&mut self) {
         if let Some(job) = self.auth_abort.take() {
-            self.core.cancel_login();
+            if !self.stopping {
+                self.core.cancel_login();
+            }
             job.abort();
             self.auth_intent += 1;
         }
@@ -4281,7 +4360,7 @@ impl Workspace {
         .detach();
     }
 
-    fn perform_install(&mut self, window: &Window, cx: &mut Context<Self>) {
+    fn perform_install(&mut self, tag: String, window: &Window, cx: &mut Context<Self>) {
         if self.close_ready || self.update_busy || self.restart_pending {
             return;
         }
@@ -4294,7 +4373,7 @@ impl Workspace {
         cx.spawn_in(window, async move |this, cx| {
             let worker = core.clone();
             let result = joined(
-                core.spawn(async move { worker.install_update().await })
+                core.spawn(async move { worker.install_confirmed_update(tag).await })
                     .await,
             );
             let _ = this.update_in(cx, |this, window, cx| {
@@ -4389,7 +4468,7 @@ mod menu_focus_tests {
                 [serde_json::json!({
                     "media_id": 9,
                     "base": null,
-                    "patch": {"status": "CURRENT", "progress": 5},
+                    "patch": {"status": "CURRENT", "progress": 5, "review_target":{"entry_id":42}},
                     "error": "Conflict",
                     "conflict": true,
                     "revision": "current-revision",
@@ -4410,15 +4489,21 @@ mod menu_focus_tests {
                 media_id: 9,
                 revision: "stale-revision".into(),
                 title: "Synthetic series".into(),
-                progress: Some(4),
+                progress: Some(5),
                 status: Some("CURRENT".into()),
                 score: None,
+                needs_score_correction: false,
+                needs_progress_correction: false,
+                target_entry_id: Some(41),
+                absent_correction: None,
                 repeat: None,
                 error: Some("Conflict".into()),
                 conflict: true,
+                deleting: false,
+                damaged: false,
                 missing_media: false,
             }];
-            w.resolve_pending(true, w.pending[0].clone(), window, cx);
+            w.resolve_pending(PendingAction::Send, w.pending[0].clone(), window, cx);
         });
         crate::screens::workspace_tests::settle(cx, &runtime);
         workspace.read_with(cx, |w, _| {
@@ -4426,6 +4511,7 @@ mod menu_focus_tests {
             assert_eq!(w.pending.len(), 1);
             assert_eq!(w.pending[0].revision, "current-revision");
             assert_eq!(w.pending[0].progress, Some(5));
+            assert_eq!(w.pending[0].target_entry_id, Some(42));
             assert!(
                 w.pending_error.contains("Review it before choosing"),
                 "{}",
@@ -4667,8 +4753,14 @@ mod menu_focus_tests {
                 status: Some("CURRENT".into()),
                 progress: Some(5),
                 score: None,
+                needs_score_correction: false,
+                needs_progress_correction: false,
+                target_entry_id: None,
+                absent_correction: None,
                 repeat: None,
                 conflict: true,
+                deleting: false,
+                damaged: false,
                 missing_media: true,
                 error: Some("Conflict".into()),
             }];
@@ -4704,13 +4796,19 @@ mod menu_focus_tests {
                 status: Some("CURRENT".into()),
                 progress: Some(5),
                 score: None,
+                needs_score_correction: false,
+                needs_progress_correction: false,
+                target_entry_id: None,
+                absent_correction: None,
                 repeat: None,
                 conflict: true,
+                deleting: false,
+                damaged: false,
                 missing_media: true,
                 error: Some("Conflict".into()),
             }];
             let generation = w.generation;
-            w.resolve_pending(false, w.pending[0].clone(), window, cx);
+            w.resolve_pending(PendingAction::KeepRemote, w.pending[0].clone(), window, cx);
             assert!(w.pending_busy);
             w.set_profile_at(None, generation, window, cx);
             assert_eq!(w.generation, generation);

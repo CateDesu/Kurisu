@@ -305,6 +305,118 @@ fn pending_folder_picker_is_fenced_until_final_quit(tc: &mut TestAppContext) {
     );
 }
 
+#[cfg(target_os = "linux")]
+#[gpui::test]
+fn wayland_restore_waits_for_unmap_and_a_fresh_visible_frame(tc: &mut TestAppContext) {
+    use crate::platform::InstanceError;
+    use gpui::WindowVisibility::{Hidden, Visible};
+
+    let fixture = Fixture::new(tc);
+    let path = &fixture.profile.path;
+    let mut instance = InstanceGuard::acquire(path).unwrap();
+    instance.start_activation(path).unwrap();
+    let instance = Arc::new(instance);
+    let (shell, cx) = tc.add_window_view(|win, cx| {
+        Shell::new(
+            fixture.core.clone(),
+            Arc::new(Mutex::new(None)),
+            instance.clone(),
+            win,
+            cx,
+        )
+    });
+    shell.update(cx, |s, _| s.close_test_has_tray = true);
+    cx.run_until_parked();
+    for configure in [true, false] {
+        shell.update_in(cx, |s, win, _| {
+            assert!(win.is_visible());
+            s.minimize_window(win);
+        });
+        std::thread::scope(|scope| {
+            let contender = scope.spawn(|| InstanceGuard::acquire(path));
+            instance.wait_for_pending_activations(1);
+            cx.executor().advance_clock(Duration::from_millis(180));
+            cx.run_until_parked();
+            shell.read_with(cx, |s, _| {
+                assert!(s.hidden_to_tray && s.restore_activation.is_some())
+            });
+            assert!(instance.has_pending_activation());
+            cx.simulate_visibility_change(Hidden);
+            shell.read_with(cx, |s, _| {
+                assert!(!s.hidden_to_tray && s.restore_activation.is_some())
+            });
+            assert!(instance.has_pending_activation());
+            if configure {
+                cx.simulate_visibility_change(Visible);
+                assert!(matches!(
+                    contender.join().unwrap(),
+                    Err(InstanceError::Activated)
+                ));
+            } else {
+                cx.executor().advance_clock(Duration::from_millis(350));
+                cx.run_until_parked();
+                assert!(matches!(
+                    contender.join().unwrap(),
+                    Err(InstanceError::Declined)
+                ));
+            }
+            shell.read_with(cx, |s, _| assert!(s.restore_activation.is_none()));
+        });
+    }
+}
+
+#[gpui::test]
+fn queued_tray_click_precedes_a_simultaneous_launch(tc: &mut TestAppContext) {
+    use crate::platform::InstanceError;
+    use gpui::WindowVisibility::{Hidden, Visible};
+
+    let fixture = Fixture::new(tc);
+    let path = &fixture.profile.path;
+    let mut instance = InstanceGuard::acquire(path).unwrap();
+    instance.start_activation(path).unwrap();
+    let instance = Arc::new(instance);
+    let (shell, cx) = tc.add_window_view(|win, cx| {
+        Shell::new(
+            fixture.core.clone(),
+            Arc::new(Mutex::new(None)),
+            instance.clone(),
+            win,
+            cx,
+        )
+    });
+    cx.run_until_parked();
+    for hidden in [true, false] {
+        shell.update(cx, |s, _| {
+            s.close_test_has_tray = true;
+            s.hidden_to_tray = hidden;
+            s.close_test_tray_click = true;
+        });
+        if hidden {
+            cx.simulate_visibility_change(Hidden);
+        }
+        std::thread::scope(|scope| {
+            let contender = scope.spawn(|| InstanceGuard::acquire(path));
+            instance.wait_for_pending_activations(1);
+            cx.executor().advance_clock(Duration::from_millis(180));
+            cx.run_until_parked();
+            shell.read_with(cx, |s, _| assert_eq!(s.hidden_to_tray, !hidden));
+            if hidden {
+                assert!(instance.has_pending_activation());
+                cx.simulate_visibility_change(Visible);
+                assert!(matches!(
+                    contender.join().unwrap(),
+                    Err(InstanceError::Activated)
+                ));
+            } else {
+                assert!(matches!(
+                    contender.join().unwrap(),
+                    Err(InstanceError::Declined)
+                ));
+            }
+        });
+    }
+}
+
 #[gpui::test]
 fn minimizing_cancels_a_pending_restore_without_blocking_the_next_launch(tc: &mut TestAppContext) {
     let fixture = Fixture::new(tc);
@@ -332,7 +444,7 @@ fn minimizing_cancels_a_pending_restore_without_blocking_the_next_launch(tc: &mu
         instance.wait_for_pending_activations(1);
         cx.executor().advance_clock(Duration::from_millis(180));
         cx.run_until_parked();
-        assert!(shell.read_with(cx, |shell, _| shell.restore_activation));
+        assert!(shell.read_with(cx, |shell, _| shell.restore_activation.is_some()));
         shell.update_in(cx, |shell, window, _| shell.minimize_window(window));
         assert!(matches!(
             contender.join().unwrap(),
@@ -340,14 +452,28 @@ fn minimizing_cancels_a_pending_restore_without_blocking_the_next_launch(tc: &mu
         ));
         assert!(!instance.has_pending_activation());
         shell.read_with(cx, |shell, _| {
-            assert!(!shell.restore_activation);
+            assert!(shell.restore_activation.is_none());
             assert!(shell.minimized_by_program);
         });
+
+        let obscured = scope.spawn(|| InstanceGuard::acquire(path));
+        instance.wait_for_pending_activations(1);
+        cx.executor().advance_clock(Duration::from_millis(180));
+        cx.run_until_parked();
+        assert!(shell.read_with(cx, |shell, _| shell.restore_activation.is_some()));
+        cx.executor().advance_clock(Duration::from_millis(350));
+        cx.run_until_parked();
+        assert!(matches!(
+            obscured.join().unwrap(),
+            Err(crate::platform::InstanceError::Declined)
+        ));
+        assert!(shell.read_with(cx, |shell, _| shell.restore_activation.is_none()));
 
         let next = scope.spawn(|| InstanceGuard::acquire(path));
         instance.wait_for_pending_activations(1);
         cx.executor().advance_clock(Duration::from_millis(180));
         cx.run_until_parked();
+        assert!(instance.has_pending_activation());
         cx.simulate_visibility_change(gpui::WindowVisibility::Visible);
         assert!(matches!(
             next.join().unwrap(),

@@ -500,7 +500,9 @@ fn pending_editor_retries_failed_writes_and_covering_reads(tc: &mut TestAppConte
         w.open_editor(9, win, cx);
         assert_eq!(w.active_writes, 1);
         assert!(w.editor.is_none());
-        w.list.apply_scoped(&[10], vec![None], 0);
+        let mut refreshed = entry.clone();
+        refreshed.updated_at = Some(2);
+        w.list.apply_one(refreshed, 0);
     });
     wait(cx, &runtime, |cx| {
         view.read_with(cx, |w, _| {
@@ -511,6 +513,9 @@ fn pending_editor_retries_failed_writes_and_covering_reads(tc: &mut TestAppConte
         })
     });
     assert_eq!(db.get_entry(9).unwrap().unwrap().progress, 3);
+    view.read_with(cx, |w, _| {
+        assert_eq!(w.list.entry(9).unwrap().updated_at, Some(2))
+    });
     settle(cx, &runtime);
     for scope in [Some(vec![10]), Some(vec![9]), None] {
         rename("list_entry", "held_entries");
@@ -601,6 +606,205 @@ fn discovery_routes_load_after_tray_close(cx: &mut TestAppContext) {
     fixture_cases(&[Route::Calendar, Route::Seasons], |route, child| {
         restore_route_after_tray_close(cx, route, child)
     });
+}
+
+#[gpui::test]
+fn overlapping_stepper_saves_accept_each_entry_before_delayed_refresh(tc: &mut TestAppContext) {
+    fixture_cases(&[false, true], |editor, child| {
+        overlapping_saves(tc, editor, child)
+    });
+}
+
+fn overlapping_saves(tc: &mut TestAppContext, editor: bool, child: &str) {
+    use serde_json::json;
+
+    if child_gate(child).is_none() {
+        let mut progress = std::collections::HashMap::from([(9, 2), (10, 3)]);
+        let mut writes = Vec::new();
+        serve(
+            std::thread::current().name().unwrap(),
+            child,
+            "KURISU_FIXTURE_GRAPHQL",
+            |mut http, _| {
+                let request = http.json();
+                let query = request["query"].as_str().unwrap();
+                let save = query.contains("SaveMediaListEntry");
+                if !save && !query.contains("mediaListEntry") {
+                    assert!(query.contains("Viewer"), "Unexpected query: {query}");
+                    http.reply_json(
+                        200,
+                        json!({"data":{"Page":{"notifications":[]},
+                            "Viewer":{"id":7,"name":"Saved","unreadNotificationCount":0,
+                                "mediaListOptions":{"scoreFormat":"POINT_5"}}}}),
+                    )
+                    .unwrap();
+                    return;
+                }
+                let vars = &request["variables"];
+                let id = vars["mediaId"]
+                    .as_i64()
+                    .unwrap_or_else(|| vars["id"].as_i64().unwrap() / 10);
+                let value = progress.get_mut(&id).unwrap();
+                if save {
+                    *value = vars["progress"].as_i64().unwrap();
+                    writes.push((id, *value));
+                }
+                let entry = json!({"id":id*10, "mediaId":id, "progress":*value,
+                    "status":"CURRENT", "score":0, "repeat":0, "updatedAt":1});
+                let data = if save {
+                    json!({"SaveMediaListEntry":entry})
+                } else {
+                    json!({"Media":{"id":id, "episodes":12, "mediaListEntry":entry}})
+                };
+                http.reply_json(200, json!({"data":data})).unwrap();
+            },
+        );
+        writes.sort_unstable();
+        assert_eq!(writes, [(9, 3), (10, 4), (10, 5)]);
+        return;
+    }
+    let (core, runtime, _dir, db, user, entry) = pending_editor_fixture();
+    let mut other = entry.clone();
+    other.id = Some(100);
+    other.media_id = 10;
+    other.progress = 3;
+    other.media.as_mut().unwrap().id = 10;
+    db.upsert_media(other.media.as_ref().unwrap()).unwrap();
+    db.upsert_entry(&other).unwrap();
+    let (view, cx) =
+        tc.add_window_view(|win, cx| Workspace::new_with_session_restore(core, win, cx, false));
+    let release = editor.then(super::super::editor::hold_editor_acknowledgement);
+    view.update_in(cx, |w, win, cx| {
+        w.profile = Some(user);
+        w.offline = true;
+        w.list.replace(vec![entry, other], 0);
+        w.reset_list_widget();
+        // Hold both notifications behind a single refresh.
+        w.stop_event_subscription();
+        w.step_progress(9, 1, win, cx);
+        w.save_progress(9, win, cx);
+        if editor {
+            w.open_editor(10, win, cx);
+            w.cancel_reads("editor-recs");
+            w.editor_inputs
+                .as_ref()
+                .unwrap()
+                .progress
+                .update(cx, |field, cx| field.set_value("4", cx));
+            w.save_editor(win, cx);
+        } else {
+            w.step_progress(10, 1, win, cx);
+            w.save_progress(10, win, cx);
+        }
+        assert_eq!(w.active_writes, 2);
+        if !editor {
+            let mut refreshed = w.list.entry(10).unwrap().clone();
+            refreshed.updated_at = Some(42);
+            refreshed.media.as_mut().unwrap().title_english = Some("Updated title".into());
+            w.list.apply_one(refreshed, 0);
+        }
+        w.queue_list_refresh(Some(vec![9, 10]), win, cx);
+    });
+    if let Some(release) = release {
+        wait(cx, &runtime, |cx| {
+            view.read_with(cx, |w, _| {
+                w.active_writes == 1 && w.list.entry(9).unwrap().progress == 3
+            })
+        });
+        release.send(()).unwrap();
+    }
+    wait(cx, &runtime, |cx| {
+        view.read_with(cx, |w, _| w.active_writes == 0)
+    });
+    view.read_with(cx, |w, _| {
+        assert!(w.list_refresh_queued);
+        assert_eq!(w.list.entry(9).unwrap().progress, 3);
+        let refreshed = w.list.entry(10).unwrap();
+        if !editor {
+            assert_eq!(refreshed.updated_at, Some(42));
+            assert_eq!(
+                refreshed.media.as_ref().unwrap().title_english.as_deref(),
+                Some("Updated title")
+            );
+        }
+        assert!(w.editor.is_none());
+        assert_eq!(refreshed.progress, 4);
+    });
+    let bounds = cx.debug_bounds("stepper-10").unwrap();
+    cx.simulate_click(
+        gpui::point(bounds.right() - gpui::px(12.), bounds.center().y),
+        gpui::Modifiers::default(),
+    );
+    view.read_with(cx, |w, _| {
+        assert_eq!(w.progress.edit(w.generation, 10).unwrap().pending, 5)
+    });
+    cx.run_until_parked();
+    cx.executor().advance_clock(Duration::from_millis(350));
+    wait(cx, &runtime, |cx| {
+        view.read_with(cx, |w, _| !w.list_refresh_queued && w.list_read.is_none())
+    });
+    view.read_with(cx, |w, _| {
+        let edit = w.progress.edit(w.generation, 10).unwrap();
+        assert_eq!((edit.saved, edit.pending), (4, 5));
+    });
+    cx.executor().advance_clock(Duration::from_secs(3));
+    wait(cx, &runtime, |cx| {
+        view.read_with(cx, |w, _| w.active_writes == 0)
+    });
+    assert_eq!(db.get_entry(10).unwrap().unwrap().progress, 5);
+}
+
+#[gpui::test]
+fn close_retry_submits_failed_progress_while_another_entry_needs_review(tc: &mut TestAppContext) {
+    if fixture_server("progress").is_none() {
+        return;
+    }
+    let (core, runtime, _dir, db, user, entry) = pending_editor_fixture();
+    let mut other = entry.clone();
+    other.id = Some(80);
+    other.media_id = 8;
+    other.media.as_mut().unwrap().id = 8;
+    let (view, cx) =
+        tc.add_window_view(|win, cx| Workspace::new_with_session_restore(core, win, cx, false));
+    view.update_in(cx, |w, win, cx| {
+        w.profile = Some(user);
+        w.offline = true;
+        let failed = w.progress.entry(w.generation, &entry);
+        assert!(failed.step(1, Instant::now()));
+        assert!(failed.begin_save().is_some());
+        failed.finish_save(Err("Save failed".into()));
+        let review = w.progress.entry(w.generation, &other);
+        assert!(review.step(1, Instant::now()));
+        other.progress = 5;
+        w.list.replace(vec![other, entry], 0);
+        w.progress.reconcile_entries(w.generation, &w.list);
+        w.request_close(CloseIntent::Window, win, cx);
+        assert!(w.barrier_can_retry);
+    });
+    cx.run_until_parked();
+    let retry = cx.debug_bounds("retry-barrier").unwrap();
+    cx.simulate_click(retry.center(), gpui::Modifiers::default());
+    view.read_with(cx, |w, _| {
+        assert!(w.progress.busy(w.generation, 9));
+        assert!(!w.barrier_can_retry && !w.close_ready);
+    });
+    assert!(cx.debug_bounds("retry-barrier").is_none());
+    let cancel = cx.debug_bounds("cancel-failed-barrier").unwrap();
+    cx.simulate_click(cancel.center(), gpui::Modifiers::default());
+    view.update_in(cx, |w, win, cx| {
+        assert!(w.barrier.is_none());
+        let review = w.progress.review(w.generation, 8).unwrap();
+        w.resolve_progress_review(&review, false, win, cx);
+    });
+    wait(cx, &runtime, |cx| {
+        view.read_with(cx, |w, _| w.active_writes == 0)
+    });
+    view.read_with(cx, |w, _| {
+        assert!(w.progress.dirty_ids(w.generation).is_empty());
+        assert!(w.list.step_error.is_empty());
+        assert_eq!(w.list.entry(9).unwrap().progress, 3);
+    });
+    assert_eq!(db.get_entry(9).unwrap().unwrap().progress, 3);
 }
 
 #[gpui::test]

@@ -1,3 +1,4 @@
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import importlib.util
 import io
@@ -10,6 +11,7 @@ import sys
 import tempfile
 import tarfile
 import textwrap
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -95,6 +97,138 @@ class BuildVersionTests(unittest.TestCase):
 
 
 class PackagingTests(unittest.TestCase):
+    @unittest.skipUnless(os.name == "posix", "File link fixtures")
+    def test_artifacts_and_notices_replace_links_without_touching_their_targets(self):
+        for kind in ("symlink", "hardlink", "dangling"):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                release = root / "release"
+                release.mkdir()
+                target = root / "unrelated"
+                if kind != "dangling":
+                    target.write_bytes(b"untouched")
+                for name in ("binary", "binary.sha256", "LICENSE", "THIRD_PARTY_NOTICES.txt"):
+                    link = release / name
+                    if kind == "hardlink":
+                        link.hardlink_to(target)
+                    else:
+                        link.symlink_to(target)
+                inputs = [root / "LICENSE", root / "THIRD_PARTY_NOTICES.txt"]
+                for source in inputs:
+                    source.write_bytes(b"new companion")
+                with BUILD.stage_artifact(release / "binary", inputs) as staged:
+                    staged.write_bytes(b"new binary")
+                if kind == "dangling":
+                    self.assertFalse(target.exists())
+                else:
+                    self.assertEqual(target.read_bytes(), b"untouched")
+                for output in release.iterdir():
+                    self.assertFalse(output.is_symlink())
+                    self.assertEqual(output.stat().st_nlink, 1)
+                for source in inputs:
+                    self.assertEqual((release / source.name).read_bytes(), b"new companion")
+
+    def test_second_companion_failure_preserves_complete_previous_set(self):
+        for operation in ("copy", "replace", "interrupt", "failed restore"):
+            with self.subTest(operation=operation), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                release = root / "release"
+                release.mkdir()
+                inputs = [root / "LICENSE", root / "THIRD_PARTY_NOTICES.txt"]
+                for source in inputs:
+                    source.write_bytes(f"new {source.name}".encode())
+                    (release / source.name).write_bytes(f"old {source.name}".encode())
+                binary = release / "binary"
+                binary.write_bytes(b"old binary")
+                BUILD.write_sidecar(binary)
+                original = {p.name: p.read_bytes() for p in release.iterdir()}
+                copy, replace = shutil.copyfile, Path.replace
+
+                def fail_copy(source, destination, **kwargs):
+                    if source == inputs[1] and operation == "copy":
+                        destination.write_bytes(b"partial")
+                        raise OSError("fixture failure")
+                    return copy(source, destination, **kwargs)
+
+                def fail_replace(source, destination):
+                    if source.name == inputs[1].name and operation == "replace":
+                        raise OSError("fixture failure")
+                    if source.name == "previous-2" and operation == "failed restore":
+                        raise PermissionError("locked license")
+                    result = replace(source, destination)
+                    if source.name == inputs[0].name and operation in ("interrupt", "failed restore"):
+                        raise KeyboardInterrupt("fixture failure")
+                    return result
+
+                error = KeyboardInterrupt if operation == "interrupt" else OSError
+                message = "Recovery files are in" if operation == "failed restore" else "fixture failure"
+                with patch.object(shutil, "copyfile", fail_copy), patch.object(Path, "replace", fail_replace):
+                    with self.assertRaisesRegex(error, message):
+                        with BUILD.stage_artifact(binary, inputs) as staged:
+                            staged.write_bytes(b"new binary")
+                if operation == "failed restore":
+                    self.assertEqual((staged.parent / "previous-2").read_bytes(), original.pop("LICENSE"))
+                    self.assertEqual((release / "LICENSE").read_bytes(), b"new LICENSE")
+                    for name, content in original.items():
+                        self.assertEqual((release / name).read_bytes(), content)
+                else:
+                    self.assertEqual({p.name: p.read_bytes() for p in release.iterdir()}, original)
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux bundle fixture")
+    def test_interleaved_versions_keep_private_notices_and_matching_bundles(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "packaging").mkdir()
+            for name in ("kurisu.png", "kurisu.desktop"):
+                (root / "packaging" / name).write_text(name)
+            package = BUILD.package_linux
+            first_ready, second_started, second_entered = (threading.Event() for _ in range(3))
+            current = threading.local()
+            stages = []
+
+            def notices(destination, offline, target):
+                stages.append(destination)
+                if current.version == "2.0.0":
+                    second_entered.set()
+                for name in ("LICENSE", "THIRD_PARTY_NOTICES.txt"):
+                    (destination / name).write_text(current.version)
+
+            def run(command, **options):
+                if command[0] == "cargo":
+                    compiled = root / "target/fixture/release/kurisu-native"
+                    compiled.parent.mkdir(parents=True, exist_ok=True)
+                    compiled.write_text(options["env"]["KURISU_BUILD_VERSION"])
+                    return
+                version = Path(command[0]).read_text()
+                stdout = version.encode() if command[1] == "--notices" else f"kurisu-native {version}"
+                return BUILD.subprocess.CompletedProcess(command, 0, stdout=stdout)
+
+            def package_with_gate(version, binary, release):
+                if version == "1.0.0":
+                    first_ready.set()
+                    self.assertTrue(second_started.wait(3))
+                    self.assertFalse(second_entered.wait(0.2))
+                return package(version, binary, release)
+
+            def build(version):
+                current.version = version
+                if version == "2.0.0":
+                    self.assertTrue(first_ready.wait(3))
+                    second_started.set()
+                return BUILD.main(["--offline", "--build-version", version])
+
+            versions = ["1.0.0", "2.0.0"]
+            with (patch.object(BUILD, "ROOT", root), patch.object(BUILD, "build_target", return_value="fixture"),
+                  patch.object(BUILD, "write_notices", notices), patch.object(BUILD.subprocess, "run", run),
+                  patch.object(BUILD, "package_linux", package_with_gate), ThreadPoolExecutor(2) as pool):
+                self.assertEqual(list(pool.map(build, versions)), [0, 0])
+            self.assertEqual(len(set(stages)), 2)
+            self.assertFalse(any(stage.exists() for stage in stages))
+            for version in versions:
+                with tarfile.open(root / f"target/release/bundle/Kurisu_{version}_linux-x64.tar.gz") as bundle:
+                    for name in ("kurisu", "LICENSE", "THIRD_PARTY_NOTICES.txt"):
+                        self.assertEqual(bundle.extractfile("Kurisu/" + name).read(), version.encode())
+
     def test_cleanup_failure_preserves_promotion_result(self):
         for promote in (False, True):
             with self.subTest(promote=promote), tempfile.TemporaryDirectory() as directory:
@@ -139,6 +273,64 @@ class PackagingTests(unittest.TestCase):
                 BUILD.package_linux("1.2.3", binary)
 
             self.assertEqual({path.name: path.read_bytes() for path in archive.parent.iterdir()}, original)
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux bundle fixture")
+    def test_same_version_bundle_failure_preserves_the_entire_release(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            release = root / "target/release"
+            (release / "bundle").mkdir(parents=True)
+            archive = release / "bundle/Kurisu_1.2.3_linux-x64.tar.gz"
+            binary = release / "kurisu-native"
+            for artifact in (binary, archive):
+                artifact.write_bytes(f"previous {artifact.name}".encode())
+                BUILD.write_sidecar(artifact)
+            for name in ("LICENSE", "THIRD_PARTY_NOTICES.txt"):
+                (release / name).write_bytes(f"previous {name}".encode())
+
+            def snapshot():
+                return {path: path.read_bytes() for path in release.rglob("*") if path.is_file()}
+
+            def notices(destination, offline, target):
+                for name in ("LICENSE", "THIRD_PARTY_NOTICES.txt"):
+                    (destination / name).write_bytes(f"new {name}".encode())
+
+            def run(command, **options):
+                if command[0] == "cargo":
+                    compiled = root / "target/fixture/release/kurisu-native"
+                    compiled.parent.mkdir(parents=True, exist_ok=True)
+                    compiled.write_bytes(b"new executable")
+                    return
+                stdout = b"new THIRD_PARTY_NOTICES.txt" if command[1] == "--notices" else "kurisu-native 1.2.3\n"
+                return BUILD.subprocess.CompletedProcess(command, 0, stdout=stdout)
+
+            original = snapshot()
+            replace = Path.replace
+
+            def fail_archive(source, destination):
+                if destination == blocked and source.name == blocked.name:
+                    raise PermissionError("fixture archive promotion failure")
+                return replace(source, destination)
+
+            args = ["--offline", "--build-version", "1.2.3"]
+            with (patch.object(BUILD, "ROOT", root), patch.object(BUILD, "build_target", return_value="fixture"),
+                  patch.object(BUILD, "write_notices", notices), patch.object(BUILD.subprocess, "run", run)):
+                # Missing packaging inputs fail before any output is replaced.
+                with (patch.object(Path, "replace", side_effect=AssertionError("premature promotion")),
+                      patch.object(BUILD.sys, "stderr", io.StringIO()) as stderr):
+                    self.assertEqual(BUILD.main(args), 1)
+                self.assertIn("kurisu.png", stderr.getvalue())
+                self.assertEqual(snapshot(), original)
+                (root / "packaging").mkdir()
+                for name in ("kurisu.png", "kurisu.desktop"):
+                    (root / "packaging" / name).write_text(name)
+                for blocked in (archive, archive.with_name(archive.name + ".sha256")):
+                    with self.subTest(blocked=blocked.name), patch.object(Path, "replace", fail_archive):
+                        with patch.object(BUILD.sys, "stderr", io.StringIO()) as stderr:
+                            self.assertEqual(BUILD.main(args), 1)
+                        self.assertIn("fixture archive promotion failure", stderr.getvalue())
+                        self.assertEqual(snapshot(), original)
+                        self.assertFalse(list(release.glob(".packaging-*")))
 
     def test_windows_packaging_failure_preserves_existing_bundle(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -282,7 +474,7 @@ class PackagingTests(unittest.TestCase):
                 self.assertEqual(bundle.getmember("Kurisu/kurisu").mode, 0o755)
 
     @unittest.skipUnless(sys.platform == "linux", "Linux Cargo fixture")
-    def test_forced_cargo_version_preserves_existing_release_artifacts(self):
+    def test_forced_cargo_version_or_notices_preserve_existing_release_artifacts(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / "src").mkdir()
@@ -290,7 +482,10 @@ class PackagingTests(unittest.TestCase):
             (root / "Cargo.toml").write_text('[package]\nname="kurisu-native"\nversion="1.2.3"\nedition="2024"\n')
             (root / ".cargo/config.toml").write_text(
                 '[env]\nKURISU_BUILD_VERSION = { value = "9.9.9", force = true }\n')
-            (root / "src/main.rs").write_text('fn main() { println!("kurisu-native {}", env!("KURISU_BUILD_VERSION")); }')
+            (root / "src/main.rs").write_text(
+                'fn main() { if std::env::args().any(|arg| arg == "--notices") {'
+                'print!("{}", include_str!(env!("KURISU_BUNDLED_NOTICES")));'
+                '} else { println!("kurisu-native {}", env!("KURISU_BUILD_VERSION")); } }')
             (root / "packaging").mkdir()
             for name in ("kurisu.png", "kurisu.desktop"):
                 (root / "packaging" / name).write_text("fixture")
@@ -326,6 +521,18 @@ class PackagingTests(unittest.TestCase):
                                  b"kurisu-native 9.9.9\n")
                 self.assertEqual({path: path.read_bytes() for path in existing}, existing)
                 self.assertFalse(list(binary.parent.glob(".packaging-*")))
+                stale = root / "stale-notices"
+                stale.write_bytes(b"current companion\n")
+                (root / ".cargo/config.toml").write_text(
+                    '[env]\nKURISU_BUNDLED_NOTICES = { value = "' + str(stale) + '", force = true }\n')
+                with patch.object(BUILD.sys, "stderr", io.StringIO()) as stderr:
+                    self.assertEqual(BUILD.main(args), 1)
+                self.assertIn("generated notices", stderr.getvalue())
+                self.assertEqual(run([compiled, "--version"], check=True, capture_output=True).stdout,
+                                 b"kurisu-native 1.2.3\n")
+                self.assertEqual(run([compiled, "--notices"], check=True, capture_output=True).stdout, stale.read_bytes())
+                self.assertEqual({path: path.read_bytes() for path in existing}, existing)
+                self.assertFalse(list(binary.parent.glob(".packaging-*")))
                 (root / ".cargo/config.toml").unlink()
                 self.assertEqual(BUILD.main(args), 0)
             self.assertEqual(run([binary, "--version"], check=True, capture_output=True).stdout,
@@ -356,20 +563,36 @@ class PackagingTests(unittest.TestCase):
                         compiled = root / "target" / target / "release/kurisu-native.exe"
                         compiled.parent.mkdir(parents=True)
                         compiled.write_bytes(b"standalone Windows executable")
+                    elif command[0] == "makensis":
+                        defines = dict(arg[2:].split("=", 1) for arg in command if arg.startswith("/D"))
+                        self.assertFalse((root / "target/release/kurisu-native.exe").exists())
+                        self.assertEqual(Path(defines["BINARY"]).read_bytes(), b"standalone Windows executable")
+                        self.assertEqual(Path(defines["NOTICES"]).read_bytes(), b"THIRD_PARTY_NOTICES.txt")
+                        Path(defines["OUTPUT"]).write_bytes(b"installer")
+                        return
                     else:
                         self.assertEqual(Path(command[0]).read_bytes(), b"standalone Windows executable")
-                    return BUILD.subprocess.CompletedProcess(command, 0, stdout="kurisu-native 1.1.0\n")
+                    stdout = b"THIRD_PARTY_NOTICES.txt" if command[1] == "--notices" else "kurisu-native 1.1.0\n"
+                    return BUILD.subprocess.CompletedProcess(command, 0, stdout=stdout)
 
                 def notices(destination, offline, target=None):
                     self.assertEqual(target, "x86_64-pc-windows-msvc")
                     for name in ("LICENSE", "THIRD_PARTY_NOTICES.txt"):
                         (destination / name).write_text(name)
 
+                installer = root / "target/release/bundle/Kurisu-Native_1.1.0_x64-install.exe"
+                args = ["--offline", "--build-version", "1.1.0"]
+                if "RUSTFLAGS" in flags:
+                    args.append("--installer")
                 with patch.object(BUILD, "ROOT", root), patch.object(BUILD.sys, "platform", "win32"), \
                         patch.dict(os.environ, flags, clear=True), \
+                        patch.object(BUILD.shutil, "which", return_value="makensis"), \
                         patch.object(BUILD.subprocess, "run", side_effect=build), \
                         patch.object(BUILD, "write_notices", side_effect=notices):
-                    self.assertEqual(BUILD.main(["--offline", "--build-version", "1.1.0"]), 0)
+                    self.assertEqual(BUILD.main(args), 0)
+                if "--installer" in args:
+                    self.assertEqual(installer.read_bytes(), b"installer")
+                    self.assertTrue(installer.with_name(installer.name + ".sha256").is_file())
                 staged = root / "target/release/kurisu-native.exe"
                 self.assertEqual(staged.read_bytes(), b"standalone Windows executable")
                 self.assertTrue(staged.with_name(staged.name + ".sha256").is_file())
@@ -469,8 +692,11 @@ class PackagingTests(unittest.TestCase):
                 running.terminate()
                 running.wait(timeout=5)
                 running.stdout.close()
+            embedded = BUILD.subprocess.run([binary, "--notices"], check=True, capture_output=True).stdout
+            self.assertEqual(embedded, (binary.parent / "THIRD_PARTY_NOTICES.txt").read_bytes())
             with tarfile.open(root / "target/release/bundle/Kurisu_1.2.3_linux-x64.tar.gz") as archive:
                 self.assertEqual(archive.extractfile("Kurisu/kurisu").read(), binary.read_bytes())
+                self.assertEqual(archive.extractfile("Kurisu/THIRD_PARTY_NOTICES.txt").read(), embedded)
             installed = root / "bare-install"
             installed.mkdir()
             payload = installed / "kurisu"

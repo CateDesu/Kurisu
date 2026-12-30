@@ -43,6 +43,7 @@ jobs:
             *\?*) webhook_url="${DISCORD_WEBHOOK}&wait=true" ;;
             *) webhook_url="${DISCORD_WEBHOOK}?wait=true" ;;
           esac
-          curl --silent --show-error --fail-with-body --connect-timeout 10 --max-time 60 \
-            -w '\nDiscord HTTP %{http_code}\n' -o "$RUNNER_TEMP/discord-response.json" \
-            -X POST "${form[@]}" "$webhook_url"
+          status=$(curl --silent --show-error --fail-with-body --connect-timeout 10 --max-time 60 \
+            -w '%{http_code}' -o "$RUNNER_TEMP/discord-response.json" \
+            -X POST "${form[@]}" "$webhook_url")
+          python3 .github/discord_notify.py --confirm "$status"

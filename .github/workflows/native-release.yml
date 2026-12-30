@@ -84,4 +84,5 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ inputs.tag }}
+          RELEASE_COMMIT: ${{ needs.plan.outputs.commit }}
         run: node .github/prune-native-releases.mjs "$RELEASE_TAG" release-assets

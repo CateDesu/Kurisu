@@ -1,4 +1,7 @@
-use super::{File, Path, PathBuf, Write, path_present, validate_profile_path};
+use super::{
+    File, MARKER_CONTENT, Path, PathBuf, ProfileWait, Write, path_present, profile_record_matches,
+    validate_profile_path,
+};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const READY: &str = ".kurisu-native-init";
@@ -10,17 +13,45 @@ const MARKER: &str = ".kurisu-native-profile";
 const CONFLICT: &str = "Existing profile data conflicts with initialization. Keep it for recovery";
 static SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
-pub(super) fn lock_destination(path: &Path) -> Result<File, String> {
-    check_destination(path)?;
-    let lock = lock(path)?;
-    check_destination(path)?;
+pub(super) fn lock_destination(path: &Path, wait: &ProfileWait) -> Result<File, String> {
+    wait.check()?;
+    if !path_present(&path.join(MARKER))?
+        && let Err(error) = super::has_native_profile_unlocked(path)
+        // A concurrent publisher may have staged or finished the profile during the check.
+        && !has_recovery_stage(path)
+        && !path_present(&path.join(MARKER))?
+    {
+        return Err(error);
+    }
+    check_destination(path, wait)?;
+    let lock = open_lock(path)?;
+    wait.lock(&lock)?;
+    check_destination(path, wait)?;
     Ok(lock)
 }
 
-fn check_destination(path: &Path) -> Result<(), String> {
+fn has_recovery_stage(path: &Path) -> bool {
+    let ready = path.join(READY);
+    if !path_present(&ready).unwrap_or(false) || !ready.is_dir() {
+        return false;
+    }
+    let matches = |name: &str, bytes: &[u8]| {
+        let file = ready.join(name);
+        path_present(&file).unwrap_or(false)
+            && profile_record_matches(&file, bytes).unwrap_or(false)
+    };
+    let staged = ready.join(DATABASE);
+    matches(MARKER, MARKER_CONTENT)
+        && (matches(MOVING, MOVE_CONTENT)
+            || path_present(&staged).unwrap_or(false)
+                && same_file::is_same_file(staged, path.join(DATABASE)).unwrap_or(false))
+}
+
+fn check_destination(path: &Path, wait: &ProfileWait) -> Result<(), String> {
+    wait.check()?;
     if path_present(&path.join(MARKER))? {
         #[cfg(unix)]
-        kurisu_core::secure_profile_dir(path, false)?;
+        wait.secure_profile_dir(path, false)?;
         return Ok(());
     }
     for entry in std::fs::read_dir(path).map_err(|error| error.to_string())? {
@@ -41,14 +72,11 @@ fn check_destination(path: &Path) -> Result<(), String> {
         if !bootstrap {
             if path_present(&path.join(MARKER))? {
                 #[cfg(unix)]
-                kurisu_core::secure_profile_dir(path, false)?;
+                wait.secure_profile_dir(path, false)?;
                 return Ok(());
             }
             #[cfg(unix)]
             {
-                use std::io;
-                #[cfg(not(any(target_os = "solaris", target_os = "vxworks")))]
-                use std::os::fd::AsRawFd;
                 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 
                 let directory = File::options()
@@ -61,28 +89,7 @@ fn check_destination(path: &Path) -> Result<(), String> {
                             path.display()
                         )
                     })?;
-                #[cfg(not(any(target_os = "solaris", target_os = "vxworks")))]
-                let lock = || {
-                    if unsafe { libc::flock(directory.as_raw_fd(), libc::LOCK_EX) } == 0 {
-                        Ok(())
-                    } else {
-                        Err(io::Error::last_os_error())
-                    }
-                };
-                #[cfg(any(target_os = "solaris", target_os = "vxworks"))]
-                let lock = || directory.lock();
-                loop {
-                    match lock() {
-                        Ok(()) => break,
-                        Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                        Err(error) => {
-                            return Err(format!(
-                                "Could not lock profile directory {}: {error}",
-                                path.display()
-                            ));
-                        }
-                    }
-                }
+                wait.lock(&directory)?;
                 let metadata = directory.metadata().map_err(|error| error.to_string())?;
                 if metadata.uid() != unsafe { libc::geteuid() } {
                     return Err(format!(
@@ -101,7 +108,7 @@ fn check_destination(path: &Path) -> Result<(), String> {
         }
     }
     #[cfg(unix)]
-    kurisu_core::secure_profile_dir(path, true)?;
+    wait.secure_profile_dir(path, true)?;
     Ok(())
 }
 
@@ -118,7 +125,7 @@ fn is_bootstrap_scratch(name: &str) -> bool {
         })
 }
 
-fn lock(path: &Path) -> Result<File, String> {
+fn open_lock(path: &Path) -> Result<File, String> {
     let name = path.join(LOCK);
     validate_profile_path(&name)?;
     let mut options = File::options();
@@ -136,7 +143,6 @@ fn lock(path: &Path) -> Result<File, String> {
     {
         return Err("The profile initialization lock must be a regular file".into());
     }
-    lock.lock().map_err(|error| error.to_string())?;
     Ok(lock)
 }
 
@@ -205,7 +211,7 @@ pub(super) fn create(path: &Path) -> Result<(), String> {
         .open(stage.0.join(MARKER))
         .map_err(|error| error.to_string())?;
     marker
-        .write_all(b"kurisu-native-v1\n")
+        .write_all(MARKER_CONTENT)
         .and_then(|()| marker.sync_all())
         .map_err(|error| error.to_string())?;
     drop(marker);
@@ -228,11 +234,7 @@ pub(super) fn recover(path: &Path) -> Result<(), String> {
     let moving = ready.join(MOVING);
     let by_move = path_present(&moving)?;
     if by_move {
-        let metadata = std::fs::metadata(&moving).map_err(|error| error.to_string())?;
-        if !metadata.is_file()
-            || metadata.len() != MOVE_CONTENT.len() as u64
-            || std::fs::read(&moving).map_err(|error| error.to_string())? != MOVE_CONTENT
-        {
+        if !profile_record_matches(&moving, MOVE_CONTENT)? {
             return Err(
                 "Profile initialization publication record is damaged. Keep it for recovery".into(),
             );
@@ -293,11 +295,7 @@ pub(super) fn recover(path: &Path) -> Result<(), String> {
             }
             path.join(MARKER)
         };
-        let metadata = std::fs::metadata(&marker).map_err(|error| error.to_string())?;
-        if !metadata.is_file()
-            || metadata.len() != b"kurisu-native-v1\n".len() as u64
-            || std::fs::read(&marker).map_err(|error| error.to_string())? != b"kurisu-native-v1\n"
-        {
+        if !profile_record_matches(&marker, MARKER_CONTENT)? {
             return Err("Profile initialization marker is damaged. Keep it for recovery".into());
         }
     }
@@ -487,6 +485,44 @@ mod tests {
         drop(kurisu_core::Db::open(&database).unwrap());
         std::fs::write(ready.join(MARKER), b"kurisu-native-v1\n").unwrap();
         ready
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unmarked_database_is_refused_without_touching_its_directory() {
+        use std::os::unix::fs::PermissionsExt;
+        for stage in ["absent", "file", "empty"] {
+            let profile = TempProfile::new("foreign");
+            let db = profile.0.join(DATABASE);
+            let ready = profile.0.join(READY);
+            std::fs::write(&db, b"foreign database").unwrap();
+            match stage {
+                "file" => std::fs::write(&ready, b"foreign stage").unwrap(),
+                "empty" => std::fs::create_dir(&ready).unwrap(),
+                _ => {}
+            }
+            std::fs::set_permissions(&profile.0, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let entries = || {
+                std::fs::read_dir(&profile.0)
+                    .unwrap()
+                    .map(|entry| entry.unwrap().file_name())
+                    .collect::<std::collections::BTreeSet<_>>()
+            };
+            let before = entries();
+            let error = super::super::data_dir(Some(profile.0.clone())).unwrap_err();
+            assert!(error.contains("lacks the native profile marker"), "{error}");
+            assert_eq!(
+                std::fs::metadata(&profile.0).unwrap().permissions().mode() & 0o777,
+                0o755
+            );
+            assert_eq!(entries(), before);
+            assert_eq!(std::fs::read(db).unwrap(), b"foreign database");
+            match stage {
+                "file" => assert_eq!(std::fs::read(&ready).unwrap(), b"foreign stage"),
+                "empty" => assert!(std::fs::read_dir(&ready).unwrap().next().is_none()),
+                _ => {}
+            }
+        }
     }
 
     #[test]

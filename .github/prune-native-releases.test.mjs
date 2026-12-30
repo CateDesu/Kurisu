@@ -8,10 +8,13 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { retentionPlan, pruneNativeReleases } from "./prune-native-releases.mjs";
 
+const commit = "a".repeat(40);
 const names = tag => ["kurisu-native", "kurisu-native.exe", `Kurisu-Native_${tag.slice(1)}_x64-install.exe`,
   `Kurisu_${tag.slice(1)}_linux-x64.tar.gz`].flatMap(name => [name, `${name}.sha256`]);
 const release = (id, tag, native = true) => ({ id, tag_name: tag, draft: false, prerelease: false,
-  assets: (native ? names(tag) : []).map((name, index) => ({ id: id * 100 + index, name, state: "uploaded" })) });
+  assets: (native ? names(tag) : []).map((name, index) => ({
+    id: id * 100 + index, name, state: "uploaded", size: name.endsWith(".sha256") ? 96 : 2048,
+  })) });
 const releases = () => [release(1, "v1.0.0", false), release(3, "v1.1.0"), release(4, "v1.1.4"), release(5, "v1.1.5")];
 
 test("keep newest native, drafts, prereleases and historical non-native tags while pruning older native releases", () => {
@@ -38,6 +41,20 @@ test("preserve incomplete or unknown old releases", () => {
   rows.push(release(8, "historical-build", false), release(9, "0.9.0"), release(10, "v0.65536.0"));
   assert.deepEqual(retentionPlan(rows, "v1.1.5").remove.map(row => row.id), [4]);
 });
+
+for (const fault of ["zero byte", "starter", "duplicate"]) {
+  test("preserve older releases with a " + fault + " mandatory asset", context => {
+    const f = fixture(context);
+    const older = f.remaining().find(row => row.id === 3);
+    const asset = older.assets.at(-1);
+    if (fault === "zero byte") asset.size = 0;
+    if (fault === "starter") asset.state = "starter";
+    if (fault === "duplicate") older.assets.push({ ...asset, id: 390 });
+    const result = pruneNativeReleases("v1.1.5", f.directory, f.execute, commit);
+    assert.deepEqual(result.removed, ["v1.1.4"]);
+    assert.ok(f.remaining().includes(older));
+  });
+}
 
 test("prune superseded native release carrying extra older assets", () => {
   const rows = releases();
@@ -88,6 +105,15 @@ function fixture(context, fault = "") {
       downloaded = true;
       return "";
     }
+    if (args[1]?.endsWith("/git/ref/tags/v1.1.5")) {
+      assert.ok(downloaded);
+      if (fault === "annotated") return JSON.stringify({object: {type: "tag", sha: "c".repeat(40)}});
+      const moved = fault === "moved" || (fault === "between" && !rows.some(row => row.id === 3));
+      return JSON.stringify({object: {type: "commit", sha: moved ? "b".repeat(40) : commit}});
+    }
+    if (args[1]?.endsWith("/git/tags/" + "c".repeat(40))) {
+      return JSON.stringify({object: {type: "commit", sha: commit}});
+    }
     assert.deepEqual(args.slice(0, 3), ["api", "--method", "DELETE"]);
     assert.match(args[3], /\/releases\/\d+$/);
     const id = Number(args[3].split("/").at(-1));
@@ -100,7 +126,7 @@ function fixture(context, fault = "") {
 test("verify published bytes before deleting only old native release records", context => {
   const f = fixture(context);
   f.remaining().unshift(release(8, "8.0.0"), release(9, "v65536.0.0"));
-  const result = pruneNativeReleases("v1.1.5", f.directory, f.execute);
+  const result = pruneNativeReleases("v1.1.5", f.directory, f.execute, commit);
   assert.deepEqual(result.removed, ["v1.1.0", "v1.1.4"]);
   assert.deepEqual(f.remaining().map(row => row.tag_name), ["8.0.0", "v65536.0.0", "v1.0.0", "v1.1.5"]);
   assert.ok(result.tagsRetained);
@@ -112,14 +138,27 @@ test("verify published bytes before deleting only old native release records", c
 for (const fault of ["public", "missing", "newer", "changed"]) {
   test(`${fault} publication failure prevents all deletion`, context => {
     const f = fixture(context, fault);
-    assert.throws(() => pruneNativeReleases("v1.1.5", f.directory, f.execute));
+    assert.throws(() => pruneNativeReleases("v1.1.5", f.directory, f.execute, commit));
     assert.equal(f.commands.filter(args => args.includes("DELETE")).length, 0);
   });
 }
 
+test("retention checks the planned tag after download and before each deletion", context => {
+  for (const [fault, count] of [["moved", 0], ["between", 1]]) {
+    const f = fixture(context, fault);
+    assert.throws(() => pruneNativeReleases("v1.1.5", f.directory, f.execute, commit), /planned commit/);
+    assert.equal(f.commands.filter(args => args.includes("DELETE")).length, count);
+  }
+  const f = fixture(context, "annotated");
+  assert.throws(() => pruneNativeReleases("v1.1.5", f.directory, f.execute, ""), /planned release commit/);
+  assert.equal(f.commands.length, 0);
+  assert.equal(pruneNativeReleases("v1.1.5", f.directory, f.execute, commit).removed.length, 2);
+  assert.equal(f.commands.filter(args => args[1]?.includes("/git/tags/")).length, 2);
+});
+
 test("a deletion that does not land stops cleanup", context => {
   const f = fixture(context, "not-deleted");
-  assert.throws(() => pruneNativeReleases("v1.1.5", f.directory, f.execute), /did not land/);
+  assert.throws(() => pruneNativeReleases("v1.1.5", f.directory, f.execute, commit), /did not land/);
   assert.equal(f.commands.filter(args => args.includes("DELETE")).length, 1);
 });
 
@@ -138,7 +177,7 @@ test("pruneNativeReleases honors GITHUB_REPOSITORY and rejects uppercase sidecar
         writeFileSync(join(destination, "kurisu-native.sha256"), `${original.toUpperCase()}  kurisu-native\n`);
       }
       return out;
-    }), /Published checksum does not match: kurisu-native/);
+    }, commit), /Published checksum does not match: kurisu-native/);
     assert.ok(f.commands[0].includes("repos/ForkOwner/Kurisu/releases?per_page=100"));
   } finally {
     if (prev === undefined) delete process.env.GITHUB_REPOSITORY;
@@ -184,6 +223,8 @@ if (args[0] === "api" && args.includes("--paginate")) {
     const name = args[index + 1];
     fs.copyFileSync(path.join(process.env.KURISU_ASSET_DIR, name), path.join(destination, name));
   }
+} else if (args[1]?.endsWith("/git/ref/tags/v1.1.5")) {
+  console.log(JSON.stringify({object: {type: "commit", sha: process.env.RELEASE_COMMIT}}));
 } else if (args[0] === "api" && args.includes("DELETE")) {
   const id = Number(args.at(-1).split("/").at(-1));
   const rows = JSON.parse(fs.readFileSync(process.env.KURISU_HUGE_RELEASES, "utf8")).filter(row => row.id !== id);
@@ -199,6 +240,7 @@ if (args[0] === "api" && args.includes("--paginate")) {
     env: {
       ...process.env,
       PATH: `${bin}:${process.env.PATH}`,
+      RELEASE_COMMIT: commit,
       KURISU_HUGE_RELEASES: releasesPath,
       KURISU_ASSET_DIR: f.directory,
     },

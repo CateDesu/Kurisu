@@ -703,13 +703,14 @@ impl Workspace {
         .detach();
     }
 
-    pub(super) fn install_settings_update(&mut self, window: &Window, cx: &mut Context<Self>) {
+    fn install_settings_update(&mut self, tag: &str, window: &Window, cx: &mut Context<Self>) {
         let Some(info) = self.settings.update.as_ref() else {
             return;
         };
         if self.edits_fenced()
             || self.restart_pending
             || !info.available
+            || info.tag != tag
             || !info.can_install
             || info.restart_pending
         {
@@ -1119,15 +1120,16 @@ impl Workspace {
         );
         if let Some(info) = &state.update {
             if info.available && info.can_install && !self.restart_pending {
+                let tag = info.tag.clone();
                 updates = updates.child(
                     button(
-                        "settings-install-update",
+                        format!("settings-install-update-{tag}"),
                         format!("Install {}", info.version),
                         fenced,
                     )
-                    .on_click(
-                        cx.listener(|this, _, window, cx| this.install_settings_update(window, cx)),
-                    ),
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.install_settings_update(&tag, window, cx)
+                    })),
                 );
             }
             let summary = if self.restart_pending {
@@ -1523,7 +1525,7 @@ impl Workspace {
     }
 
     pub(crate) fn close_test_start_install(&mut self, window: &Window, cx: &mut Context<Self>) {
-        self.perform_install(window, cx);
+        self.perform_install("v9.9.9".into(), window, cx);
     }
 
     pub(crate) fn close_test_try_overwrite_barrier(
@@ -1583,6 +1585,171 @@ impl Workspace {
 mod tests {
     use super::*;
     use gpui::{AccessibleAction, TestAppContext};
+
+    #[gpui::test]
+    fn focus_transfer_before_ime_keeps_the_saved_prompt_seconds(tc: &mut TestAppContext) {
+        use super::super::workspace_tests::{fixture, settle};
+        use gpui::Focusable;
+
+        let (core, runtime, _dir) = fixture();
+        let (view, cx) = tc.add_window_view(|win, cx| {
+            Workspace::new_with_session_restore(core.clone(), win, cx, false)
+        });
+        cx.simulate_resize(gpui::size(px(980.), px(1120.)));
+        view.update_in(cx, |w, win, cx| {
+            w.restoring_session = false;
+            w.route = crate::contracts::Route::Settings;
+            w.enter_settings(win, cx);
+        });
+        settle(cx, &runtime);
+        view.update_in(cx, |w, win, cx| {
+            assert!(w.settings.cfg_loaded);
+            w.edit_tracking_mode("prompt", cx);
+            let seconds = w.settings.seconds.as_ref().unwrap();
+            seconds.update(cx, |field, cx| field.set_value("345", cx));
+            win.focus(&seconds.read(cx).focus_handle(cx), cx);
+        });
+        cx.run_until_parked();
+        cx.update(|win, cx| win.simulate_next_frame(cx));
+        let first = cx.ime_position().unwrap();
+        let (socket, revision) = view.read_with(cx, |w, cx| {
+            (
+                w.settings
+                    .socket
+                    .as_ref()
+                    .unwrap()
+                    .read(cx)
+                    .focus_handle(cx),
+                w.settings.revision,
+            )
+        });
+        cx.simulate_ime_after_focus(&socket, "mp", true);
+        view.read_with(cx, |w, cx| {
+            assert_eq!(w.settings.socket.as_ref().unwrap().read(cx).value(), "mp");
+            assert_eq!(w.settings.revision, revision + 1);
+        });
+        cx.run_until_parked();
+        cx.update(|win, cx| win.simulate_next_frame(cx));
+        assert!(cx.ime_position().unwrap().top() > first.top());
+        cx.simulate_ime("mp", false);
+        view.update_in(cx, |w, win, cx| {
+            assert_eq!(w.settings.socket.as_ref().unwrap().read(cx).value(), "mp");
+            let seconds = w.settings.seconds.as_ref().unwrap();
+            win.focus(&seconds.read(cx).focus_handle(cx), cx);
+        });
+        cx.simulate_ime_after_focus(&socket, "v", false);
+        cx.run_until_parked();
+        cx.update(|win, cx| win.simulate_next_frame(cx));
+        assert!(cx.ime_position().unwrap().top() > first.top());
+        view.update_in(cx, |w, win, cx| {
+            assert_eq!(w.settings.seconds.as_ref().unwrap().read(cx).value(), "345");
+            assert_eq!(w.settings.socket.as_ref().unwrap().read(cx).value(), "mpv");
+            assert_eq!(w.settings.revision, revision + 3);
+            w.save_tracking_settings(win, cx);
+        });
+        settle(cx, &runtime);
+        let stored = runtime.block_on(core.try_get_tracking_config()).unwrap();
+        assert_eq!(stored.prompt_seconds, 345);
+        assert_eq!(stored.mpv_ipc_socket, "mpv");
+    }
+
+    #[gpui::test]
+    fn installation_keeps_the_confirmed_tag_while_waiting_for_writes(cx: &mut TestAppContext) {
+        use super::super::workspace_tests::{fixture, update_fixture};
+        let (core, _runtime, _dir) = fixture();
+        let (view, cx) =
+            cx.add_window_view(|win, cx| Workspace::new_with_session_restore(core, win, cx, false));
+        view.update_in(cx, |w, win, cx| {
+            w.settings.update = Some(update_fixture());
+            w.active_writes = 1;
+            w.install_settings_update("v1.5.0", win, cx);
+            assert!(w.barrier.is_none());
+            w.install_settings_update("v2.0.0", win, cx);
+            assert_eq!(w.barrier, Some(BarrierAction::Install));
+            w.show_update(UpdateInfo {
+                tag: "v3.0.0".into(),
+                version: "3.0.0".into(),
+                ..update_fixture()
+            });
+            assert_eq!(w.confirmed_update_tag.as_deref(), Some("v2.0.0"));
+            w.cancel_barrier(win, cx);
+            assert!(w.confirmed_update_tag.is_none());
+            assert_eq!(w.update.as_ref().unwrap().tag, "v3.0.0");
+        });
+    }
+
+    #[cfg(all(
+        feature = "fixture-runtime",
+        target_arch = "x86_64",
+        any(windows, all(target_os = "linux", target_env = "gnu"))
+    ))]
+    #[gpui::test]
+    fn changed_release_reports_refresh_and_requires_new_confirmation(cx: &mut TestAppContext) {
+        use super::super::fixture_server::{child_gate, serve};
+        use super::super::workspace_tests::{fixture, settle, update_fixture};
+        use std::time::{Duration, Instant};
+
+        const CHILD: &str = "KURISU_CONFIRM_UPDATE_TEST";
+        if child_gate(CHILD).is_none() {
+            serve(
+                std::thread::current().name().unwrap(),
+                CHILD,
+                "KURISU_FIXTURE_RELEASES",
+                |mut http, _| {
+                    let assets = ["kurisu-native", "Kurisu-Native_3.0.0_x64-install.exe"]
+                        .into_iter()
+                        .flat_map(|name| [name.to_owned(), format!("{name}.sha256")])
+                        .map(|name| serde_json::json!({
+                            "name": name, "browser_download_url": format!("https://example.invalid/{name}")
+                        }))
+                        .collect::<Vec<_>>();
+                    http.reply_json(
+                        200,
+                        serde_json::json!([{
+                            "tag_name":"v3.0.0", "draft":false, "prerelease":false, "assets":assets
+                        }]),
+                    )
+                    .unwrap();
+                },
+            );
+            return;
+        }
+        let (core, runtime, _dir) = fixture();
+        let mut latest = runtime.block_on(core.check_update()).unwrap();
+        latest.current = update_fixture().current;
+        latest.available =
+            latest.can_install && kurisu_core::updater::is_newer(&latest.version, &latest.current);
+        assert!(latest.available);
+        let (view, cx) =
+            cx.add_window_view(|win, cx| Workspace::new_with_session_restore(core, win, cx, false));
+        view.update_in(cx, |w, win, cx| {
+            w.settings.update = Some(update_fixture());
+            w.install_settings_update("v2.0.0", win, cx);
+            assert!(w.update_busy);
+            w.show_update(latest);
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while view.read_with(cx, |w, _| w.update_busy) {
+            assert!(Instant::now() < deadline);
+            settle(cx, &runtime);
+        }
+        view.update(cx, |w, cx| {
+            assert!(
+                w.update_failed.contains("Refresh updates"),
+                "{}",
+                w.update_failed
+            );
+            assert_eq!(
+                w.active_modal(),
+                Some(super::super::ModalLayer::UpdateFailed)
+            );
+            w.dismiss_update_failed(cx);
+            assert_eq!(w.active_modal(), Some(super::super::ModalLayer::Update));
+            assert_eq!(w.update.as_ref().unwrap().tag, "v3.0.0");
+            assert_eq!(w.update.as_ref().unwrap().version, "3.0.0");
+            assert!(!w.restart_pending && !w.update_busy);
+        });
+    }
 
     #[gpui::test]
     fn settings_release_open_ignores_stale_failure_and_sign_in_respects_fence(

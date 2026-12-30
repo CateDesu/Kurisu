@@ -420,13 +420,27 @@ fn torrent_reads_apply_saved_filters_and_keep_a_snapshot_on_total_failure(tc: &m
         assert!(!seen.contains(second.seen_guid.as_ref().unwrap()));
         assert!(!seen.contains(&second.guid));
     });
+    use super::super::workspace_tests::{accessible_button, click_button};
+    cx.simulate_accessibility_activation();
+    view.update_in(cx, |w, win, cx| {
+        w.ask_remove_torrent_feed(&format!("{origin}/second"), win, cx);
+    });
+    let stale = accessible_button(cx, "Remove");
     let old_refresh = view.update_in(cx, |w, window, cx| {
         let old_refresh = w.read_aborts["torrents-feed-items"][0].clone();
+        w.dismiss_torrent_remove(cx);
         w.ask_remove_torrent_feed(&format!("{origin}/first"), window, cx);
-        w.remove_torrent_feed(window, cx);
-        assert!(w.torrents.removing);
         old_refresh
     });
+    let current = accessible_button(cx, "Remove");
+    assert_ne!(current, stale);
+    click_button(cx, stale);
+    view.read_with(cx, |w, _| {
+        assert!(!w.torrents.removing && w.torrent_remove_open());
+        assert_eq!(w.active_writes, 0);
+    });
+    click_button(cx, current);
+    view.read_with(cx, |w, _| assert!(w.torrents.removing));
     wait(cx, &|cx| {
         view.read_with(cx, |w, _| {
             !w.torrents.removing && !w.torrents.loading && old_refresh.is_finished()
@@ -509,6 +523,97 @@ fn open_seeded_torrent_core(
 }
 
 #[gpui::test]
+fn first_list_retry_rematches_an_already_loaded_feed(tc: &mut TestAppContext) {
+    const CHILD: &str = "KURISU_TORRENT_FIRST_RETRY";
+    if child_gate(CHILD).is_none() {
+        let mut requests = 0;
+        let body = feed(&[release_item(
+            "[Sub] Added Off Route - 01 [1080p]",
+            "episode",
+            FIRST_HASH,
+        )]);
+        serve(
+            std::thread::current().name().unwrap(),
+            CHILD,
+            "KURISU_FIXTURE_RSS",
+            |mut request, _| {
+                requests += 1;
+                write!(
+                    request.stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            },
+        );
+        assert_eq!(requests, 2);
+        return;
+    }
+    let (core, runtime, dir, db) = open_seeded_torrent_core(&[]);
+    let origin = std::env::var("KURISU_FIXTURE_RSS").unwrap();
+    runtime
+        .block_on(core.add_rss_feed(format!("{origin}/catalog")))
+        .unwrap();
+    db.0.lock()
+        .execute_batch("ALTER TABLE list_entry RENAME TO held_entries")
+        .unwrap();
+    let (view, cx) = tc
+        .add_window_view(|window, cx| Workspace::new_with_session_restore(core, window, cx, false));
+    let wait = |cx: &mut TestAppContext| {
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while view.read_with(cx, |w, _| w.torrents.entries_loading || w.torrents.loading) {
+            assert!(Instant::now() < deadline);
+            cx.run_until_parked();
+            runtime.block_on(async { tokio::time::sleep(Duration::from_millis(1)).await });
+        }
+    };
+    view.update_in(cx, |w, window, cx| {
+        w.profile = Some(User {
+            id: 7,
+            ..Default::default()
+        });
+        w.offline = true;
+        w.torrents.feeds_loaded = true;
+        w.torrents.prefs_loaded = true;
+        w.switch_route(Route::Torrents, window, cx);
+    });
+    wait(cx);
+    let id = view.update_in(cx, |w, _, _| {
+        assert!(!w.torrents.entries_error.is_empty());
+        assert!(w.torrents.loaded, "{}", w.torrents.feed_error);
+        let release = &w.torrents.items[0];
+        assert_eq!(release.media_id, None);
+        let id = release_identity(release).to_owned();
+        w.torrents.opened_identities.insert(id.clone());
+        id
+    });
+    db.0.lock()
+        .execute_batch("ALTER TABLE held_entries RENAME TO list_entry")
+        .unwrap();
+    let entry = seeded_entry(2, "Added Off Route", 0, "CURRENT");
+    db.upsert_media(entry.media.as_ref().unwrap()).unwrap();
+    db.upsert_entry(&entry).unwrap();
+    view.update_in(cx, |w, win, cx| {
+        w.core = dir.open_core(&runtime);
+        w.load_torrent_entries(win, cx);
+    });
+    wait(cx);
+    view.read_with(cx, |w, _| {
+        assert!(w.torrents.entries_loaded && w.torrents.entries_error.is_empty());
+        let release = &w.torrents.items[0];
+        assert_eq!(release.media_id, Some(2));
+        assert_eq!(release_identity(release), id);
+        assert!(release.seen && !release.is_new);
+        assert!(
+            !w.torrents
+                .rows
+                .iter()
+                .any(|row| matches!(row, TorrentDisplayRow::Unmatched(_)))
+        );
+    });
+}
+
+#[gpui::test]
 fn off_route_list_edits_reload_torrents_entries_and_choices_on_return(tc: &mut TestAppContext) {
     const ROUTE_GATE_ENV: &str = "KURISU_OFF_ROUTE_TORRENTS_GATE";
     let Some(_gate) = child_gate(ROUTE_GATE_ENV) else {
@@ -528,7 +633,13 @@ fn off_route_list_edits_reload_torrents_entries_and_choices_on_return(tc: &mut T
                 .unwrap();
                 let pairs: HashMap<_, _> = url.query_pairs().collect();
                 let query = pairs.get("q").map_or("", |q| q.as_ref());
-                let body = if query == "Route Show" {
+                let body = if url.path() == "/catalog" {
+                    feed(&[release_item(
+                        "[Sub] Added Off Route - 01 [1080p]",
+                        "episode",
+                        FIRST_HASH,
+                    )])
+                } else if query == "Route Show" {
                     bare_requests += 1;
                     if bare_requests == 1 {
                         release("[Sub] Route Show - 05 [1080p]", false)
@@ -551,7 +662,11 @@ fn off_route_list_edits_reload_torrents_entries_and_choices_on_return(tc: &mut T
     };
 
     let show_a = seeded_entry(1, "Route Show", 4, "CURRENT");
-    let (core, runtime, _dir, db) = open_seeded_torrent_core(std::slice::from_ref(&show_a));
+    let (core, runtime, dir, db) = open_seeded_torrent_core(std::slice::from_ref(&show_a));
+    let origin = std::env::var("KURISU_FIXTURE_RSS").unwrap();
+    runtime
+        .block_on(core.add_rss_feed(format!("{origin}/catalog")))
+        .unwrap();
     let (view, cx) = tc
         .add_window_view(|window, cx| Workspace::new_with_session_restore(core, window, cx, false));
     let wait = |cx: &mut TestAppContext, done: &dyn Fn(&mut TestAppContext) -> bool| {
@@ -570,17 +685,24 @@ fn off_route_list_edits_reload_torrents_entries_and_choices_on_return(tc: &mut T
             id: 7,
             ..Default::default()
         });
-        w.torrents.loaded = true;
+        w.torrents.loaded = false;
         w.torrents.feeds_loaded = true;
         w.torrents.prefs_loaded = true;
         w.switch_route(Route::Torrents, window, cx);
     });
     wait(cx, &|cx| {
         view.read_with(cx, |w, _| {
-            w.torrents.entries_loaded && !w.torrents.entries_loading
+            w.torrents.entries_loaded && !w.torrents.entries_loading && w.torrents.loaded
         })
     });
-    view.update_in(cx, |w, window, cx| w.toggle_show_choices(1, window, cx));
+    let release_id = view.update_in(cx, |w, window, cx| {
+        let release = &w.torrents.items[0];
+        assert_eq!(release.media_id, None);
+        let id = release_identity(release).to_string();
+        w.torrents.opened_identities.insert(id.clone());
+        w.toggle_show_choices(1, window, cx);
+        id
+    });
     wait(cx, &|cx| {
         view.read_with(cx, |w, _| {
             w.torrents
@@ -606,13 +728,17 @@ fn off_route_list_edits_reload_torrents_entries_and_choices_on_return(tc: &mut T
         w.switch_route(Route::MyList, window, cx);
         w.cancel_reads("list");
         w.list.apply_one(advanced_a.clone(), 0);
-        w.list.apply_one(show_b.clone(), 0);
+        // Direct fixture writes bypass the matcher refresh performed by Search.
+        w.core = dir.open_core(&runtime);
+        w.accept_discovery_entry(None, show_b.clone(), cx);
         w.switch_route(Route::Torrents, window, cx);
     });
     wait(cx, &|cx| {
         view.read_with(cx, |w, _| {
             !w.torrents.entries_loading
                 && w.torrents.entries.len() == 2
+                && w.torrents.loaded
+                && !w.torrents.loading
                 && w.torrents.choices.get(&1).is_some_and(|choice| {
                     !choice.loading
                         && choice
@@ -626,6 +752,16 @@ fn off_route_list_edits_reload_torrents_entries_and_choices_on_return(tc: &mut T
         assert_eq!(
             w.torrents.choices[&1].choices.as_ref().unwrap().episodes[0].title,
             "[Sub] Route Show - 06 [1080p]"
+        );
+        let release = &w.torrents.items[0];
+        assert_eq!(release.media_id, Some(2));
+        assert_eq!(release_identity(release), release_id);
+        assert!(release.seen && !release.is_new);
+        assert!(
+            !w.torrents
+                .rows
+                .iter()
+                .any(|row| matches!(row, TorrentDisplayRow::Unmatched(_)))
         );
         assert!(w.torrents.rows.iter().any(|row| {
             matches!(row, TorrentDisplayRow::Show(group) if group.entry.media_id == 2)

@@ -215,6 +215,21 @@ impl ListState {
     pub fn entry(&self, id: i64) -> Option<&ListEntry> {
         self.entries.get(&id)
     }
+    pub(super) fn entry_matches(&self, id: i64, previous: Option<&ListEntry>) -> bool {
+        match (previous, self.entry(id)) {
+            (None, None) => true,
+            (Some(old), Some(current)) => {
+                old.identity() == current.identity()
+                    && old.progress == current.progress
+                    && old.status == current.status
+                    && old.score == current.score
+                    && old.repeat == current.repeat
+                    && old.updated_at == current.updated_at
+                    && old.media == current.media
+            }
+            _ => false,
+        }
+    }
     pub fn ordered_entries(&self) -> impl Iterator<Item = &ListEntry> {
         self.order.iter().filter_map(|id| self.entries.get(id))
     }
@@ -505,12 +520,21 @@ pub struct ProgressReview {
     pub identity: Option<kurisu_core::EntryIdentity>,
 }
 
+impl ProgressReview {
+    pub(super) fn action_id(&self) -> String {
+        format!(
+            "{}-{}-{:?}-{:?}",
+            self.generation, self.id, self.progress, self.identity
+        )
+    }
+}
+
 impl ProgressEdit {
     const CHANGED_PROGRESS: &str = "Progress changed on your list. Review before saving.";
     const MISSING_ENTRY: &str = "This entry is no longer on your list. Review the saved progress.";
     const REPLACED_ENTRY: &str = "AniList replaced this entry. Review before saving.";
 
-    fn can_retry(&self) -> bool {
+    pub(super) fn can_retry(&self) -> bool {
         !self.busy() && !self.requires_review && self.dirty() && self.error.is_some()
     }
 
@@ -793,14 +817,10 @@ impl ProgressRegistry {
         })
     }
 
-    pub fn first_review(&self, generation: u64) -> Option<ProgressReview> {
-        self.edits
-            .iter()
-            .filter_map(|(&(owner, id), edit)| {
-                (owner == generation && edit.requires_review).then_some(id)
-            })
-            .min()
-            .and_then(|id| self.review(generation, id))
+    pub fn first_progress_error(&self, generation: u64) -> Option<(&str, Option<ProgressReview>)> {
+        self.errors(generation)
+            .min_by_key(|(id, edit, _)| (!edit.requires_review, *id))
+            .map(|(id, _, message)| (message, self.review(generation, id)))
     }
 
     pub fn resolve_review(
@@ -920,23 +940,26 @@ impl ProgressRegistry {
                 .is_some_and(|edit| edit.requires_review || edit.dirty() || edit.error.is_some())
     }
     pub fn first_error(&self, generation: u64) -> Option<&str> {
-        self.errors(generation).next().map(|(_, error)| error)
+        self.first_progress_error(generation)
+            .map(|(error, _)| error)
     }
 
     pub fn first_settled_error(&self, generation: u64) -> Option<&str> {
         self.errors(generation)
-            .find_map(|(edit, error)| (!edit.busy()).then_some(error))
+            .filter(|(_, edit, _)| !edit.busy())
+            .min_by_key(|(id, edit, _)| (!edit.requires_review, *id))
+            .map(|(_, _, error)| error)
     }
 
-    fn errors(&self, generation: u64) -> impl Iterator<Item = (&ProgressEdit, &str)> {
-        self.edits.iter().filter_map(move |(&(owner, _), edit)| {
+    fn errors(&self, generation: u64) -> impl Iterator<Item = (i64, &ProgressEdit, &str)> {
+        self.edits.iter().filter_map(move |(&(owner, id), edit)| {
             if owner != generation || !edit.dirty() && !edit.requires_review {
                 return None;
             }
             let error = edit.error.as_deref().or(edit
                 .requires_review
                 .then_some("Review saved progress before continuing."))?;
-            Some((edit, error))
+            Some((id, edit, error))
         })
     }
     pub fn begin_delete(&mut self, generation: u64, id: i64) -> bool {
@@ -1017,6 +1040,7 @@ pub struct EditorState {
     pub displayed_format: Option<String>,
     score_format_revision: u64,
     pub score_cleared: bool,
+    pub score_edited: bool,
     pub repeat: i64,
     status_before_completion: Option<String>,
     status_chosen: bool,
@@ -1030,6 +1054,7 @@ pub struct EditorState {
     pub custom_lists: Vec<String>,
     pub busy: bool,
     pub confirming_delete: bool,
+    pub show_discard_hint: bool,
     pub review_progress: Option<i64>,
     pub details_error: String,
     pub error: String,
@@ -1046,6 +1071,7 @@ impl EditorState {
             displayed_format: None,
             score_format_revision: 0,
             score_cleared: false,
+            score_edited: false,
             repeat: entry.repeat,
             snapshot: entry,
             status_before_completion: None,
@@ -1060,6 +1086,7 @@ impl EditorState {
             custom_lists: Vec::new(),
             busy: false,
             confirming_delete: false,
+            show_discard_hint: false,
             review_progress: None,
             details_error: String::new(),
             error: String::new(),
@@ -1155,6 +1182,11 @@ impl EditorState {
         false
     }
 
+    pub(super) fn entered_progress(&self) -> Option<i64> {
+        self.progress_edited
+            .then_some(self.progress_before_completion.unwrap_or(self.progress))
+    }
+
     pub fn edit_progress(&mut self, progress: i64) {
         self.progress_edited = true;
         self.progress_before_completion = None;
@@ -1214,6 +1246,11 @@ impl EditorState {
     }
 
     pub fn set_score(&mut self, value: Option<f64>, format: Option<&str>) {
+        self.score_edited = true;
+        self.read_score(value, format);
+    }
+
+    pub fn read_score(&mut self, value: Option<f64>, format: Option<&str>) {
         self.score = value.map(|v| clamp_score(v, format));
         if self.score.is_some() {
             self.score_cleared = false;
@@ -1368,6 +1405,7 @@ impl EditorState {
             };
         }
         self.displayed_format = format;
+        self.score_edited = false;
         self.score_format_revision = self.score_format_revision.wrapping_add(1);
         self.score = None;
         self.snapshot.score = None;
@@ -1419,6 +1457,7 @@ impl EditorState {
         } else if self.score == submitted.score && self.score_cleared == submitted.score_cleared {
             self.score = entry.score;
             self.score_cleared = false;
+            self.score_edited = false;
         }
         if self.repeat == submitted.repeat {
             self.repeat = entry.repeat;
@@ -1576,6 +1615,32 @@ mod tests {
                 ..Default::default()
             }),
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn progress_warning_pairs_the_message_and_review_in_both_orders() {
+        for ids in [[9, 10], [10, 9]] {
+            let mut registry = ProgressRegistry::default();
+            for id in ids {
+                let item = entry(id, "A", "CURRENT", 2, Some(12));
+                let edit = registry.entry(4, &item);
+                edit.step(1, Instant::now());
+                edit.begin_save().unwrap();
+                if id == 9 {
+                    edit.finish_conflicted_save(&item);
+                } else {
+                    edit.finish_save(Err("Network failure".into()));
+                }
+            }
+            let (message, review) = registry.first_progress_error(4).unwrap();
+            assert_eq!(message, ProgressEdit::CHANGED_PROGRESS);
+            assert_eq!(review.unwrap().id, 9);
+            assert_eq!(registry.first_error(4), Some(message));
+            assert!(registry.resolve_review(4, 9, Some(2), false));
+            let (message, review) = registry.first_progress_error(4).unwrap();
+            assert_eq!(message, "Network failure");
+            assert!(review.is_none());
         }
     }
 

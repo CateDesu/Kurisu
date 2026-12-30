@@ -2,7 +2,7 @@
 """Build Kurisu without installing or publishing it."""
 
 import argparse
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import gzip
 import hashlib
 import json
@@ -119,8 +119,10 @@ def write_notices(destination, offline, target=None):
         command.append("--offline")
     metadata = subprocess.run(command, check=True, capture_output=True, encoding="utf-8")
     notices = collect_notices(json.loads(metadata.stdout))
-    (destination / "THIRD_PARTY_NOTICES.txt").write_text(notices, encoding="utf-8")
-    shutil.copyfile(ROOT.parent / "LICENSE", destination / "LICENSE")
+    with (destination / "THIRD_PARTY_NOTICES.txt").open("x", encoding="utf-8") as output:
+        output.write(notices)
+    with (destination / "LICENSE").open("xb") as output:
+        output.write((ROOT.parent / "LICENSE").read_bytes())
 
 
 def validate_version(value):
@@ -182,38 +184,79 @@ def write_sidecar(path):
 
 
 @contextmanager
-def stage_artifact(path):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = Path(tempfile.mkdtemp(dir=path.parent, prefix=".packaging-"))
-    keep_temporary = False
-    try:
+def build_lock(target):
+    target.mkdir(parents=True, exist_ok=True)
+    with (target / ".kurisu-build.lock").open("a+b") as lock:
+        if os.name == "nt":
+            import msvcrt
+            lock.seek(0)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        yield
+
+
+@contextmanager
+def stage_artifact(path, companions=(), release=None):
+    with (stage_release(path.parent) if release is None else nullcontext(release)) as (temporary, outputs):
         staged = temporary / path.name
         yield staged
         metadata = staged.lstat()
         if not stat.S_ISREG(metadata.st_mode) or not metadata.st_size:
             raise ValueError(f"Expected a nonempty artifact: {path.name}")
         sidecar = write_sidecar(staged)
-        previous = temporary / "previous"
-        try:
-            existing = path.lstat()
-        except FileNotFoundError:
-            existing = None
-        if existing is not None:
-            if not stat.S_ISREG(existing.st_mode):
-                raise ValueError(f"Expected a regular artifact: {path}")
-            shutil.copy2(path, previous)
-        staged.replace(path)
-        try:
-            sidecar.replace(path.with_name(sidecar.name))
-        except OSError:
+        files = [staged, sidecar]
+        for source in companions:
+            companion = temporary / source.name
+            shutil.copyfile(source, companion)
+            if not companion.stat().st_size:
+                raise ValueError(f"Expected a nonempty companion: {source.name}")
+            files.append(companion)
+        outputs.extend((source, path.parent / source.name) for source in files)
+
+
+@contextmanager
+def stage_release(directory):
+    directory.mkdir(parents=True, exist_ok=True)
+    temporary = Path(tempfile.mkdtemp(dir=directory, prefix=".packaging-"))
+    keep_temporary = False
+    try:
+        outputs = []
+        yield temporary, outputs
+        prepared = []
+        for index, (source, destination) in enumerate(outputs):
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            previous = temporary / ("previous" if not index else f"previous-{index}")
             try:
-                if existing is None:
-                    path.unlink()
-                else:
-                    previous.replace(path)
-            except OSError as error:
-                keep_temporary = True
-                raise OSError(f"Could not restore {path}: {error}. Recovery files are in {temporary}") from error
+                mode = destination.lstat().st_mode
+            except FileNotFoundError:
+                previous = None
+            else:
+                if not stat.S_ISREG(mode) and not stat.S_ISLNK(mode):
+                    raise ValueError(f"Expected a regular artifact: {destination}")
+                shutil.copy2(destination, previous, follow_symlinks=False)
+            prepared.append((source, destination, previous))
+        try:
+            for source, destination, _ in prepared:
+                source.replace(destination)
+        except BaseException:
+            keep_temporary = True
+            failures = []
+            for source, destination, previous in reversed(prepared):
+                try:
+                    # An interrupt can land just after replace moves the source.
+                    if source.exists():
+                        continue
+                    if previous is None:
+                        destination.unlink()
+                    else:
+                        previous.replace(destination)
+                except BaseException as error:
+                    failures.append(f"{destination}: {error}")
+            if failures:
+                raise OSError(f"Could not restore {directory}: {', '.join(failures)}. Recovery files are in {temporary}")
+            keep_temporary = False
             raise
     finally:
         if not keep_temporary:
@@ -223,7 +266,7 @@ def stage_artifact(path):
                 print(f"Could not clean packaging stage {temporary}: {error}", file=sys.stderr)
 
 
-def package_windows(version, binary):
+def package_windows(version, binary, release=None):
     compiler = shutil.which("makensis")
     if compiler is None:
         compiler_path = Path(os.environ.get("ProgramFiles(x86)", "C:/Program Files (x86)")) / "NSIS/makensis.exe"
@@ -234,21 +277,21 @@ def package_windows(version, binary):
     bundle = ROOT / "target/release/bundle"
     installer = bundle / f"Kurisu-Native_{version}_x64-install.exe"
     windows_version = ".".join((version.split(".") + ["0"] * 4)[:4])
-    with stage_artifact(installer) as staged:
+    with stage_artifact(installer, release=release) as staged:
         subprocess.run(
             [compiler, f"/DVERSION={version}", f"/DWINDOWS_VERSION={windows_version}",
              f"/DBINARY={binary}", f"/DNOTICES={binary.parent / 'THIRD_PARTY_NOTICES.txt'}",
              f"/DOUTPUT={staged}", str(ROOT / "packaging/windows.nsi")],
             check=True,
         )
-    print(installer)
+    return installer
 
 
-def package_linux(version, binary):
+def package_linux(version, binary, release=None):
     bundle = ROOT / "target/release/bundle"
     archive = bundle / f"Kurisu_{version}_linux-x64.tar.gz"
     with (
-        stage_artifact(archive) as staged,
+        stage_artifact(archive, release=release) as staged,
         staged.open("wb") as compressed,
         gzip.GzipFile(filename="", mode="wb", fileobj=compressed, mtime=0) as stream,
         tarfile.open(fileobj=stream, mode="w") as output,
@@ -288,41 +331,48 @@ def main(argv=None):
             print(version)
             return 0
         target = build_target()
-        notice_dir = ROOT / "target/notice-input" / target
-        notice_dir.mkdir(parents=True, exist_ok=True)
-        write_notices(notice_dir, args.offline, target)
-        command = ["cargo", "build", "--locked", "--release", "--target", target, "--manifest-path",
-                   str(ROOT / "Cargo.toml"), "--target-dir", str(ROOT / "target")]
-        if args.offline:
-            command.append("--offline")
-        environment = os.environ.copy()
-        environment["KURISU_BUILD_VERSION"] = version
-        environment["KURISU_BUNDLED_NOTICES"] = str(notice_dir / "THIRD_PARTY_NOTICES.txt")
-        environment.setdefault("CARGO_BUILD_JOBS", "3")
-        binary = ROOT / "target/release" / ("kurisu-native.exe" if sys.platform == "win32" else "kurisu-native")
-        compiled = ROOT / "target" / target / "release" / binary.name
-        if sys.platform == "win32":
-            if "CARGO_ENCODED_RUSTFLAGS" in environment:
-                environment["CARGO_ENCODED_RUSTFLAGS"] = "\x1f".join(filter(None, [
-                    environment["CARGO_ENCODED_RUSTFLAGS"], "-C", "target-feature=+crt-static",
-                ]))
-            else:
-                environment["RUSTFLAGS"] = (
-                    environment.get("RUSTFLAGS", "") + " -C target-feature=+crt-static"
-                ).strip()
-        subprocess.run(command, check=True, env=environment)
-        with stage_artifact(binary) as staged:
-            shutil.copy2(compiled, staged)
-            actual = subprocess.run([str(staged), "--version"], check=True, capture_output=True, encoding="utf-8")
-            if actual.stdout.strip() != f"kurisu-native {version}":
-                raise ValueError("The built executable does not report the requested version")
-        for name in ("LICENSE", "THIRD_PARTY_NOTICES.txt"):
-            shutil.copyfile(notice_dir / name, binary.parent / name)
-        print(binary)
-        if args.installer:
-            package_windows(version, binary)
-        elif sys.platform == "linux":
-            print(package_linux(version, binary))
+        output = ROOT / "target"
+        with build_lock(output), tempfile.TemporaryDirectory(dir=output, prefix=".notices-") as directory:
+            notice_dir = Path(directory)
+            write_notices(notice_dir, args.offline, target)
+            command = ["cargo", "build", "--locked", "--release", "--target", target, "--manifest-path",
+                       str(ROOT / "Cargo.toml"), "--target-dir", str(ROOT / "target")]
+            if args.offline:
+                command.append("--offline")
+            environment = os.environ.copy()
+            environment["KURISU_BUILD_VERSION"] = version
+            environment["KURISU_BUNDLED_NOTICES"] = str(notice_dir / "THIRD_PARTY_NOTICES.txt")
+            environment.setdefault("CARGO_BUILD_JOBS", "3")
+            binary = ROOT / "target/release" / ("kurisu-native.exe" if sys.platform == "win32" else "kurisu-native")
+            compiled = ROOT / "target" / target / "release" / binary.name
+            if sys.platform == "win32":
+                if "CARGO_ENCODED_RUSTFLAGS" in environment:
+                    environment["CARGO_ENCODED_RUSTFLAGS"] = "\x1f".join(filter(None, [
+                        environment["CARGO_ENCODED_RUSTFLAGS"], "-C", "target-feature=+crt-static",
+                    ]))
+                else:
+                    environment["RUSTFLAGS"] = (
+                        environment.get("RUSTFLAGS", "") + " -C target-feature=+crt-static"
+                    ).strip()
+            subprocess.run(command, check=True, env=environment)
+            companions = [notice_dir / name for name in ("LICENSE", "THIRD_PARTY_NOTICES.txt")]
+            bundle = None
+            with stage_release(binary.parent) as release:
+                with stage_artifact(binary, companions, release) as staged:
+                    shutil.copy2(compiled, staged)
+                    actual = subprocess.run([str(staged), "--version"], check=True, capture_output=True, encoding="utf-8")
+                    if actual.stdout.strip() != f"kurisu-native {version}":
+                        raise ValueError("The built executable does not report the requested version")
+                    embedded = subprocess.run([str(staged), "--notices"], check=True, capture_output=True)
+                    if embedded.stdout != (notice_dir / "THIRD_PARTY_NOTICES.txt").read_bytes():
+                        raise ValueError("The built executable does not contain the generated notices")
+                if args.installer:
+                    bundle = package_windows(version, staged, release)
+                elif sys.platform == "linux":
+                    bundle = package_linux(version, staged, release)
+            print(binary)
+            if bundle is not None:
+                print(bundle)
         return 0
     except (ValueError, OSError, subprocess.SubprocessError) as error:
         print(f"Native build failed: {error}", file=sys.stderr)

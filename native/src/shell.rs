@@ -169,6 +169,8 @@ pub struct Shell {
     #[cfg(test)]
     close_test_has_tray: bool,
     #[cfg(test)]
+    close_test_tray_click: bool,
+    #[cfg(test)]
     profile_open_result: Option<tokio::sync::oneshot::Receiver<Result<(), String>>>,
     #[cfg(test)]
     profile_opened_urls: Vec<String>,
@@ -177,7 +179,7 @@ pub struct Shell {
     hidden_to_tray: bool,
     minimized_by_program: bool,
     tray_clicks: TrayClickFilter,
-    restore_activation: bool,
+    restore_activation: Option<gpui::Task<()>>,
     services: Arc<Mutex<Option<Services>>>,
     tray: Option<Tray>,
     instance: Arc<InstanceGuard>,
@@ -298,17 +300,24 @@ impl Shell {
         let visibility_weak = cx.entity().downgrade();
         let visibility_subscription =
             window.observe_window_visibility(move |visibility, window, cx| {
-                if visibility.is_visible() {
-                    let _ = visibility_weak.update(cx, |this, _| {
+                let _ = visibility_weak.update(cx, |this, cx| {
+                    if this.stopping {
+                        return;
+                    }
+                    if this.hidden_to_tray {
+                        if !visibility.is_visible() && this.restore_activation.is_some() {
+                            this.show_from_tray(window, cx);
+                        }
+                    } else if visibility.is_visible() {
                         this.minimized_by_program = false;
-                        if std::mem::take(&mut this.restore_activation) && !this.stopping {
+                        if this.restore_activation.take().is_some() {
                             window.activate_window();
                             if !this.closing {
                                 this.instance.acknowledge_activations();
                             }
                         }
-                    });
-                }
+                    }
+                });
             });
         let weak = cx.entity().downgrade();
         window.on_window_should_close(cx, move |window, cx| {
@@ -350,6 +359,8 @@ impl Shell {
             #[cfg(test)]
             close_test_has_tray: false,
             #[cfg(test)]
+            close_test_tray_click: false,
+            #[cfg(test)]
             profile_open_result: None,
             #[cfg(test)]
             profile_opened_urls: Vec::new(),
@@ -358,7 +369,7 @@ impl Shell {
             hidden_to_tray: false,
             minimized_by_program: false,
             tray_clicks: TrayClickFilter::default(),
-            restore_activation: false,
+            restore_activation: None,
             services,
             tray,
             instance,
@@ -398,19 +409,10 @@ impl Shell {
                     if this.stopping {
                         return false;
                     }
-                    this.accept_instance_activation(window, cx);
-                    while let Ok(event) = TrayIconEvent::receiver().try_recv() {
-                        if this.stopping {
-                            return false;
-                        }
-                        let activate = this
-                            .tray
-                            .as_ref()
-                            .is_some_and(|tray| this.tray_clicks.accepts(&event, tray._icon.id()));
-                        if activate {
-                            this.toggle_from_tray(window, cx);
-                        }
+                    while !this.stopping && this.take_tray_click() {
+                        this.toggle_from_tray(window, cx);
                     }
+                    this.accept_instance_activation(window, cx);
                     !this.stopping
                 });
                 if !matches!(alive, Ok(true)) {
@@ -421,15 +423,32 @@ impl Shell {
         .detach();
     }
 
+    fn take_tray_click(&mut self) -> bool {
+        #[cfg(test)]
+        if std::mem::take(&mut self.close_test_tray_click) {
+            return true;
+        }
+        while let Ok(event) = TrayIconEvent::receiver().try_recv() {
+            if self
+                .tray
+                .as_ref()
+                .is_some_and(|tray| self.tray_clicks.accepts(&event, tray._icon.id()))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
     fn accept_instance_activation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.stopping
             || self.closing
-            || self.restore_activation
+            || self.restore_activation.is_some()
             || !self.instance.has_pending_activation()
         {
             return;
         }
-        if self.show_from_tray(window, cx) && !self.restore_activation {
+        if self.show_from_tray(window, cx) && self.restore_activation.is_none() {
             self.instance.acknowledge_activations();
         }
     }
@@ -574,7 +593,7 @@ impl Shell {
         result?;
         self.hidden_to_tray = true;
         self.minimized_by_program = false;
-        self.restore_activation = false;
+        self.restore_activation = None;
         self.workspace
             .update(cx, |workspace, cx| workspace.set_tray_error(None, cx));
         cx.notify();
@@ -607,6 +626,25 @@ impl Shell {
         }
     }
 
+    fn wait_for_visibility(&mut self, cx: &mut Context<Self>) {
+        if self.restore_activation.is_some() {
+            return;
+        }
+        self.restore_activation = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(350))
+                .await;
+            let _ = this.update(cx, |this, _| {
+                this.restore_activation = None;
+                if this.hidden_to_tray {
+                    this.hidden_to_tray = false;
+                    this.minimized_by_program = true;
+                }
+                this.instance.decline_activations();
+            });
+        }));
+    }
+
     fn show_from_tray(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.stopping {
             return false;
@@ -620,10 +658,19 @@ impl Shell {
             && !self.hidden_to_tray
             && self.minimized_by_program
             && platform_minimized.is_none()
-            && let Err(error) = self.hide_window_to_tray(window, cx)
         {
-            self.tray_failed("restore", error, cx);
-            return false;
+            if let Err(error) = self.hide_window_to_tray(window, cx) {
+                self.tray_failed("restore", error, cx);
+                return false;
+            }
+            // Wayland must report the unmap before a fresh configure can confirm the remap.
+            if window.is_visible() {
+                self.wait_for_visibility(cx);
+                return true;
+            }
+        }
+        if self.hidden_to_tray && self.restore_activation.is_some() && window.is_visible() {
+            return true;
         }
         if needs_show {
             #[cfg(test)]
@@ -635,17 +682,21 @@ impl Shell {
             #[cfg(not(test))]
             let result = show_from_tray(window, cx);
             if let Err(error) = result {
+                self.restore_activation = None;
+                self.instance.decline_activations();
                 self.tray_failed("show", error, cx);
                 return false;
             }
             self.hidden_to_tray = false;
-            self.restore_activation = !window.is_visible();
+        }
+        if !window.is_visible() {
+            self.wait_for_visibility(cx);
         }
         self.minimized_by_program = false;
         self.workspace
             .update(cx, |workspace, cx| workspace.set_tray_error(None, cx));
         cx.activate(true);
-        if !cfg!(windows) || !self.restore_activation {
+        if !cfg!(windows) || self.restore_activation.is_none() {
             window.activate_window();
         }
         cx.notify();
@@ -672,7 +723,7 @@ impl Shell {
         if self.closing || self.stopping {
             return;
         }
-        self.restore_activation = false;
+        self.restore_activation = None;
         self.instance.decline_activations();
         self.minimized_by_program = true;
         #[cfg(test)]
@@ -687,7 +738,7 @@ impl Shell {
             return;
         }
         self.instance.stop_activation();
-        self.restore_activation = false;
+        self.restore_activation = None;
         self.stopping = true;
         self.workspace
             .update(cx, |workspace, _| workspace.cancel_reads_for_quit());

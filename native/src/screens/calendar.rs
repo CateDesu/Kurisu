@@ -277,12 +277,20 @@ impl Workspace {
         cx.spawn_in(window, async move |this, cx| {
             let result = joined(job.await);
             let _ = this.update_in(cx, |this, window, cx| {
-                if !this.read_scope_current(generation, account) || this.calendar.request != request
+                if !this.read_scope_current(generation, account) {
+                    return;
+                }
+                let range_changed = this.calendar.range() != (start, end);
+                if (this.calendar.request != request || range_changed)
+                    && let Ok(items) = &result
                 {
+                    this.refresh_cached_catalog(items.iter().map(|item| &item.media), window, cx);
+                }
+                if this.calendar.request != request {
                     return;
                 }
                 this.calendar.loading = false;
-                if this.calendar.range() != (start, end) {
+                if range_changed {
                     this.calendar.loaded_once = false;
                     if this.writes_fenced() {
                         this.calendar.items.clear();
@@ -296,6 +304,14 @@ impl Workspace {
                 }
                 match result {
                     Ok(items) => {
+                        // The cache writes each airing in order, so the last one owns the total.
+                        let mut seen = std::collections::HashSet::new();
+                        let media = items
+                            .iter()
+                            .rev()
+                            .map(|item| &item.media)
+                            .filter(|media| seen.insert(media.id));
+                        this.apply_catalog_totals(media, window, cx);
                         this.calendar.loaded_once = true;
                         let anchor = this.calendar.scroll_anchor();
                         this.calendar.items = items;

@@ -1,12 +1,15 @@
 use std::{
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use gpui::{
     AppContext, Context, Entity, FocusHandle, Render, Role, Window, div, prelude::*, px, rgb,
 };
-use kurisu_core::{Core, Services, db_validate};
+use kurisu_core::{Core, ProfileWait, Services, db_validate};
 
 use crate::{
     components::{button, heading},
@@ -37,19 +40,20 @@ fn default_paths() -> Result<DefaultPaths, String> {
 
 fn prepare_profile_with(
     argument: Option<PathBuf>,
+    wait: &ProfileWait,
     resolve_default: impl FnOnce() -> Result<DefaultPaths, String>,
 ) -> Result<PathBuf, String> {
     if let Some(path) = argument {
-        return platform::data_dir(Some(path));
+        return platform::prepare_data_dir(Some(path), wait);
     }
-    prepare_default(resolve_default()?)
+    prepare_default(resolve_default()?, wait)
 }
 
-fn prepare_default(paths: DefaultPaths) -> Result<PathBuf, String> {
-    let current = platform::has_native_profile(&paths.native)?;
+fn prepare_default(paths: DefaultPaths, wait: &ProfileWait) -> Result<PathBuf, String> {
+    let current = platform::has_native_profile(&paths.native, wait)?;
     let previous = match paths.previous_native {
         Some(path) if platform::path_present(&path)? => {
-            if !platform::has_native_profile(&path)? {
+            if !platform::has_native_profile(&path, wait)? {
                 return Err(format!(
                     "An earlier native profile is incomplete at {}. Keep it for recovery before retrying.",
                     path.display()
@@ -63,9 +67,9 @@ fn prepare_default(paths: DefaultPaths) -> Result<PathBuf, String> {
         return Err("Two native profiles were found. Quit Kurisu and use --data-dir with the profile you want to keep.".into());
     }
     if let Some(path) = previous {
-        return platform::data_dir(Some(path));
+        return platform::prepare_data_dir(Some(path), wait);
     }
-    platform::data_dir(Some(paths.native))
+    platform::prepare_data_dir(Some(paths.native), wait)
 }
 
 struct Ready {
@@ -78,12 +82,21 @@ enum OpenOutcome {
     Activated,
 }
 
+#[cfg(test)]
 fn open_profile(
     argument: Option<PathBuf>,
     runtime: tokio::runtime::Handle,
 ) -> Result<OpenOutcome, String> {
-    let data_dir = prepare_profile_with(argument, default_paths)?;
-    let mut instance = match InstanceGuard::acquire(&data_dir) {
+    open_profile_with_wait(argument, runtime, &ProfileWait::new(Arc::default()))
+}
+
+fn open_profile_with_wait(
+    argument: Option<PathBuf>,
+    runtime: tokio::runtime::Handle,
+    wait: &ProfileWait,
+) -> Result<OpenOutcome, String> {
+    let data_dir = prepare_profile_with(argument, wait, default_paths)?;
+    let mut instance = match InstanceGuard::acquire_with_wait(&data_dir, wait) {
         Ok(instance) => instance,
         Err(InstanceError::Activated) => return Ok(OpenOutcome::Activated),
         Err(InstanceError::Declined) => {
@@ -106,7 +119,8 @@ fn open_profile(
             data_dir.display()
         )
     })?;
-    let core = Core::open(data_dir.clone(), runtime, Arc::new(NativePlatform))?;
+    wait.check()?;
+    let core = Core::open_with_wait(data_dir.clone(), runtime, Arc::new(NativePlatform), wait)?;
     if let Err(error) = instance.start_activation(&data_dir) {
         log::warn!("Could not enable profile window activation: {error}");
     }
@@ -122,8 +136,15 @@ pub(crate) struct Startup {
     services: Arc<Mutex<Option<Services>>>,
     shell: Option<Entity<Shell>>,
     pending: bool,
+    cancelled: Arc<AtomicBool>,
     error: String,
     focus: FocusHandle,
+}
+
+impl Drop for Startup {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
 }
 
 impl Startup {
@@ -140,12 +161,18 @@ impl Startup {
             cx.quit();
             true
         });
+        cx.on_app_quit(|this, _| {
+            this.cancelled.store(true, Ordering::Release);
+            async {}
+        })
+        .detach();
         let mut startup = Self {
             argument,
             runtime,
             services,
             shell: None,
             pending: false,
+            cancelled: Arc::default(),
             error: String::new(),
             focus,
         };
@@ -161,12 +188,16 @@ impl Startup {
         self.error.clear();
         let argument = self.argument.clone();
         let runtime = self.runtime.clone();
+        let wait = ProfileWait::new(self.cancelled.clone());
         let job = self
             .runtime
-            .spawn_blocking(move || open_profile(argument, runtime));
+            .spawn_blocking(move || open_profile_with_wait(argument, runtime, &wait));
         cx.spawn_in(window, async move |this, cx| {
             let result = job.await.unwrap_or_else(|error| Err(error.to_string()));
             let _ = this.update_in(cx, |this, window, cx| {
+                if this.cancelled.load(Ordering::Acquire) {
+                    return;
+                }
                 this.pending = false;
                 match result {
                     Ok(OpenOutcome::Ready(ready)) => {
@@ -469,6 +500,7 @@ mod tests {
             }
         }
 
+        let runtime = tokio::runtime::Runtime::new().unwrap();
         let profile = sandbox.0.join("partly-linked");
         let arm = sandbox.0.join("arm");
         let gate = sandbox.0.join("gate");
@@ -484,6 +516,23 @@ mod tests {
                 .unwrap(),
         );
         child.gate(&gate);
+        let started = std::time::Instant::now();
+        let error = open_profile(Some(profile.clone()), runtime.handle().clone())
+            .err()
+            .unwrap();
+        assert!(error.contains("initialization is busy"), "{error}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let wait = ProfileWait::new(cancelled.clone());
+        std::thread::scope(|scope| {
+            let contender = scope.spawn(|| {
+                open_profile_with_wait(Some(profile.clone()), runtime.handle().clone(), &wait)
+            });
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            cancelled.store(true, Ordering::Release);
+            let error = contender.join().unwrap().err().unwrap();
+            assert!(error.contains("cancelled"), "{error}");
+        });
         child.0.kill().unwrap();
         child.0.wait().unwrap();
         std::fs::remove_file(&arm).unwrap();
@@ -525,7 +574,6 @@ mod tests {
         }
 
         let profile = sandbox.0.join("collision");
-        let runtime = tokio::runtime::Runtime::new().unwrap();
         let arm = sandbox.0.join("arm");
         let gate = sandbox.0.join("gate");
         std::fs::write(&arm, []).unwrap();
@@ -598,6 +646,36 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn held_directory_lock_does_not_block_startup() {
+        use std::time::{Duration, Instant};
+
+        let paths = TestPaths::new();
+        let lock = std::fs::File::open(&paths.0).unwrap();
+        lock.try_lock().unwrap();
+        let started = Instant::now();
+        let error = platform::data_dir(Some(paths.0.clone())).unwrap_err();
+        assert!(error.contains("lock profile directory"), "{error}");
+        assert!(started.elapsed() < Duration::from_secs(2));
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let wait = ProfileWait::new(cancelled.clone());
+        std::thread::scope(|scope| {
+            let contender =
+                scope.spawn(|| platform::prepare_data_dir(Some(paths.0.clone()), &wait));
+            std::thread::sleep(Duration::from_millis(60));
+            cancelled.store(true, Ordering::Release);
+            assert!(contender.join().unwrap().unwrap_err().contains("cancelled"));
+        });
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                std::thread::sleep(Duration::from_millis(60));
+                drop(lock);
+            });
+            platform::data_dir(Some(paths.0.clone())).unwrap();
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn isolated_profile_is_private_and_rejects_linked_sidecars() {
         use std::os::unix::fs::{PermissionsExt, symlink};
         let paths = TestPaths::new();
@@ -637,6 +715,7 @@ mod tests {
                 services: Arc::new(Mutex::new(None)),
                 shell: None,
                 pending: false,
+                cancelled: Arc::default(),
                 error: "Keep your profile for recovery. ".repeat(200),
                 focus,
             }

@@ -20,6 +20,16 @@ use gpui::{
 };
 
 pub fn run(data_dir_override: Option<PathBuf>) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    const DISPLAY_REQUIRED: &str = "Kurisu requires an X11 or Wayland display.";
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("ZED_HEADLESS").is_some()
+        || ["DISPLAY", "WAYLAND_DISPLAY"]
+            .iter()
+            .all(|key| std::env::var_os(key).is_none_or(|value| value.is_empty()))
+    {
+        return Err(DISPLAY_REQUIRED.into());
+    }
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .worker_threads(4)
@@ -40,6 +50,12 @@ pub fn run(data_dir_override: Option<PathBuf>) -> Result<(), String> {
     gpui_platform::application()
         .with_assets(Assets)
         .run(move |cx: &mut App| {
+            #[cfg(target_os = "linux")]
+            if cx.graphical_environment().is_none() {
+                *error_out.lock().unwrap() = Some(DISPLAY_REQUIRED.into());
+                cx.quit();
+                return;
+            }
             cx.set_app_identity(&app_id, "Kurisu");
             shell::bind_keys(cx);
             let services_on_quit = services.clone();
@@ -97,5 +113,35 @@ pub fn run(data_dir_override: Option<PathBuf>) -> Result<(), String> {
         Err(error)
     } else {
         Ok(())
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn headless_launch_leaves_profile_untouched() {
+    const CHILD: &str = "KURISU_HEADLESS_TEST";
+    if let Some(path) = std::env::var_os(CHILD) {
+        let path = PathBuf::from(path);
+        assert!(run(Some(path.clone())).unwrap_err().contains("display"));
+        assert!(!path.exists());
+        return;
+    }
+    let path = std::env::temp_dir().join(format!("kurisu-headless-{}", std::process::id()));
+    for forced in [false, true] {
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command
+            .args([
+                "--exact",
+                "headless_launch_leaves_profile_untouched",
+                "--test-threads=1",
+            ])
+            .env(CHILD, &path)
+            .env_remove("DISPLAY")
+            .env_remove("WAYLAND_DISPLAY")
+            .env_remove("ZED_HEADLESS");
+        if forced {
+            command.env("ZED_HEADLESS", "1").env("DISPLAY", ":999");
+        }
+        assert!(command.status().unwrap().success());
     }
 }

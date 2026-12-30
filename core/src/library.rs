@@ -11,6 +11,7 @@ use crate::recognize::{match_file_stem, resolve_playback_episode, Matcher, VIDEO
 
 const FOLDERS_KEY: &str = "library_folders";
 const BINDINGS_KEY: &str = "library_bindings";
+const BINDING_REVISION_KEY: &str = "library_binding_revision";
 const MAX_DEPTH: usize = 8;
 static FOLDERS_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 static BINDINGS_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
@@ -126,6 +127,25 @@ pub fn get_bindings(db: &Db) -> Result<HashMap<String, LibraryBinding>> {
         .unwrap_or_default())
 }
 
+pub(crate) fn binding_revision(db: &Db) -> Result<u64> {
+    Ok(db
+        .get_setting(BINDING_REVISION_KEY)?
+        .map(|s| s.parse())
+        .transpose()?
+        .unwrap_or(0))
+}
+
+// BINDINGS_LOCK serializes the read and the transaction.
+fn save_bindings(db: &Db, bindings: &HashMap<String, LibraryBinding>) -> Result<()> {
+    let revision = binding_revision(db)?
+        .checked_add(1)
+        .ok_or_else(|| anyhow!("binding revision exhausted"))?;
+    db.set_settings(&[
+        (BINDINGS_KEY, &serde_json::to_string(bindings)?),
+        (BINDING_REVISION_KEY, &revision.to_string()),
+    ])
+}
+
 pub fn library_binding_folder(file: &str, roots: &[String]) -> Option<String> {
     let file = local_path(file);
     let folder = file.parent()?;
@@ -150,6 +170,7 @@ pub fn bind_scoped_path(
     scope: LibraryBindingScope,
     media_id: i64,
     episode_offset: i64,
+    expected_owner: Option<i64>,
 ) -> Result<()> {
     store_binding(
         db,
@@ -159,6 +180,7 @@ pub fn bind_scoped_path(
             episode_offset,
             scope: Some(scope),
         },
+        expected_owner,
     )
 }
 
@@ -172,10 +194,16 @@ pub fn bind_path(db: &Db, path: &str, media_id: i64, episode_offset: i64) -> Res
             episode_offset,
             scope: None,
         },
+        None,
     )
 }
 
-fn store_binding(db: &Db, path: &str, binding: LibraryBinding) -> Result<()> {
+fn store_binding(
+    db: &Db,
+    path: &str,
+    binding: LibraryBinding,
+    expected_owner: Option<i64>,
+) -> Result<()> {
     if !(-9999..=9999).contains(&binding.episode_offset) {
         return Err(anyhow!("episode offset must be between -9999 and 9999"));
     }
@@ -205,16 +233,30 @@ fn store_binding(db: &Db, path: &str, binding: LibraryBinding) -> Result<()> {
         }
         _ => {}
     }
-    bindings.retain(|saved, _| !same_path(&resolved_path(&local_path(saved)), &resolved));
+    let mut found = false;
+    let mut changed = false;
+    bindings.retain(|saved, owner| {
+        let exact = same_path(&resolved_path(&local_path(saved)), &resolved);
+        if exact {
+            found = true;
+            changed |= owner.media_id != expected_owner.unwrap_or(binding.media_id);
+        }
+        !exact
+    });
+    if binding.scope.is_some() && (changed || (expected_owner.is_some() && !found)) {
+        return Err(anyhow!(
+            "This link has changed or belongs to another show. Review it before relinking."
+        ));
+    }
     bindings.insert(path.to_string(), binding);
-    db.set_setting(BINDINGS_KEY, &serde_json::to_string(&bindings)?)
+    save_bindings(db, &bindings)
 }
 
 pub fn unbind_media(db: &Db, media_id: i64) -> Result<()> {
     let _guard = BINDINGS_LOCK.lock();
     let mut bindings = get_bindings(db)?;
     bindings.retain(|_, binding| binding.media_id != media_id);
-    db.set_setting(BINDINGS_KEY, &serde_json::to_string(&bindings)?)
+    save_bindings(db, &bindings)
 }
 
 pub fn binding_for_exact(db: &Db, path: &str) -> Result<Option<LibraryBinding>> {
@@ -647,20 +689,31 @@ fn local_path(path: &str) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(path))
 }
 
-fn binding_paths(bindings: &std::collections::HashMap<String, LibraryBinding>) -> Vec<BindingPath> {
-    bindings
-        .iter()
-        .filter_map(|(path, binding)| {
-            let resolved = resolved_path(&local_path(path));
-            let wrong_type = binding.scope.is_some_and(|scope| {
-                resolved.metadata().is_ok_and(|metadata| match scope {
-                    LibraryBindingScope::File => !metadata.is_file(),
-                    LibraryBindingScope::Folder => !metadata.is_dir(),
-                })
-            });
-            (!wrong_type).then(|| (path.clone(), resolved, *binding))
-        })
-        .collect()
+fn binding_paths(bindings: &HashMap<String, LibraryBinding>) -> Vec<BindingPath> {
+    binding_paths_cancellable(bindings, &|| false).unwrap()
+}
+
+fn binding_paths_cancellable(
+    bindings: &HashMap<String, LibraryBinding>,
+    cancelled: &dyn Fn() -> bool,
+) -> Option<Vec<BindingPath>> {
+    let mut paths = Vec::with_capacity(bindings.len());
+    for (path, binding) in bindings {
+        if cancelled() {
+            return None;
+        }
+        let resolved = resolved_path(&local_path(path));
+        let wrong_type = binding.scope.is_some_and(|scope| {
+            resolved.metadata().is_ok_and(|metadata| match scope {
+                LibraryBindingScope::File => !metadata.is_file(),
+                LibraryBindingScope::Folder => !metadata.is_dir(),
+            })
+        });
+        if !wrong_type {
+            paths.push((path.clone(), resolved, *binding));
+        }
+    }
+    Some(paths)
 }
 
 fn bound_path_id(
@@ -736,6 +789,24 @@ fn bound_resolved_path<'a>(
     best(resolved, false, false, &mut resolve_parent)
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct EpisodeBinding<'a> {
+    offset: i64,
+    file_source: Option<&'a str>,
+}
+
+fn episode_binding<'a>(
+    (source, path, binding): &'a BindingPath,
+    resolved: &Path,
+) -> EpisodeBinding<'a> {
+    EpisodeBinding {
+        offset: binding.episode_offset,
+        file_source: (binding.scope != Some(LibraryBindingScope::Folder)
+            && same_path(path, resolved))
+        .then_some(source),
+    }
+}
+
 pub(crate) struct BindingPaths(Vec<BindingPath>);
 
 impl BindingPaths {
@@ -747,25 +818,11 @@ impl BindingPaths {
         &self,
         matchers: &'a [Matcher],
         path: &str,
-    ) -> Option<(&'a Matcher, LibraryBinding)> {
-        match_bound_path(
-            matchers,
-            &self.0,
-            path,
-            &resolved_path(&local_path(path)),
-            resolved_path,
-        )
-        .map(|(matcher, binding)| (matcher, binding.2))
+    ) -> Option<(&'a Matcher, EpisodeBinding<'_>)> {
+        let resolved = resolved_path(&local_path(path));
+        match_bound_path(matchers, &self.0, path, &resolved, resolved_path)
+            .map(|(matcher, binding)| (matcher, episode_binding(binding, &resolved)))
     }
-}
-
-#[cfg(all(test, unix))]
-pub(crate) fn bound_match<'a>(
-    matchers: &'a [Matcher],
-    bindings: &std::collections::HashMap<String, LibraryBinding>,
-    path: &str,
-) -> Option<(&'a Matcher, LibraryBinding)> {
-    BindingPaths::new(bindings).bound_match(matchers, path)
 }
 
 fn match_bound_path<'a, 'b>(
@@ -786,13 +843,16 @@ fn match_bound_path<'a, 'b>(
     Some((matched, binding))
 }
 
-/// Bound candidates start with the filename used by Library.
+/// A file offset belongs to the saved filename, even when a player reports its target.
 pub(crate) fn resolve_bound_episode(
     matched: &Matcher,
     candidates: &[&str],
-    binding: Option<LibraryBinding>,
+    binding: Option<EpisodeBinding<'_>>,
 ) -> Option<i64> {
-    let episode = if binding.is_some() && matched.episodes != Some(1) {
+    let episode = if let Some(source) = binding.and_then(|binding| binding.file_source) {
+        let stem = crate::recognize::basename(source);
+        crate::recognize::resolve_file_playback_episode(matched, &stem, candidates)
+    } else if binding.is_some() && matched.episodes != Some(1) {
         if candidates.first().is_some_and(|candidate| {
             crate::recognize::excluded_playback_release(matched, candidate)
         }) {
@@ -805,7 +865,7 @@ pub(crate) fn resolve_bound_episode(
         resolve_playback_episode(matched, candidates, binding.is_some())
     };
     episode?
-        .checked_add(binding.map_or(0, |b| b.episode_offset))
+        .checked_add(binding.map_or(0, |b| b.offset))
         .filter(|episode| {
             *episode > 0
                 && matched
@@ -815,6 +875,7 @@ pub(crate) fn resolve_bound_episode(
         })
 }
 
+#[derive(Clone)]
 struct CachedMatch {
     resolved: PathBuf,
     binding: Option<LibraryBinding>,
@@ -823,12 +884,12 @@ struct CachedMatch {
     episode: Option<i64>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct ScanCache {
     matchers: Weak<Vec<Matcher>>,
     bindings: Vec<BindingPath>,
     year: i32,
-    files: HashMap<String, CachedMatch>,
+    files: Arc<HashMap<String, CachedMatch>>,
     #[cfg(test)]
     recognized: usize,
 }
@@ -839,14 +900,28 @@ impl ScanCache {
         self.recognized
     }
 
-    /// Call from spawn_blocking.
+    #[cfg(test)]
     pub(crate) fn scan(
         &mut self,
         folders: &[String],
         matchers: &Arc<Vec<Matcher>>,
         bindings: &HashMap<String, LibraryBinding>,
     ) -> LibraryScan {
-        let mut bindings = binding_paths(bindings);
+        self.scan_cancellable(folders, matchers, bindings, &|| false)
+            .unwrap()
+    }
+
+    pub(crate) fn scan_cancellable(
+        &mut self,
+        folders: &[String],
+        matchers: &Arc<Vec<Matcher>>,
+        bindings: &HashMap<String, LibraryBinding>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Option<LibraryScan> {
+        if cancelled() {
+            return None;
+        }
+        let mut bindings = binding_paths_cancellable(bindings, cancelled)?;
         bindings.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         let same_matchers = self
             .matchers
@@ -855,15 +930,20 @@ impl ScanCache {
         // Recent years are release metadata.
         let year = chrono::Utc::now().year();
         if !same_matchers || self.bindings != bindings || self.year != year {
-            self.files.clear();
+            self.files = Default::default();
         }
         self.matchers = Arc::downgrade(matchers);
         self.bindings = bindings;
         self.year = year;
-        self.scan_paths(folders, matchers)
+        self.scan_paths(folders, matchers, cancelled)
     }
 
-    fn scan_paths(&mut self, folders: &[String], matchers: &[Matcher]) -> LibraryScan {
+    fn scan_paths(
+        &mut self,
+        folders: &[String],
+        matchers: &[Matcher],
+        cancelled: &dyn Fn() -> bool,
+    ) -> Option<LibraryScan> {
         let mut paths = HashMap::<String, bool>::new();
         let mut unreadable = Vec::new();
         let scopes: Vec<_> = self
@@ -881,13 +961,17 @@ impl ScanCache {
                 &scopes,
                 |path, direct| *paths.entry(path).or_default() |= direct,
                 &mut unreadable,
-            );
+                cancelled,
+            )?;
         }
 
         let mut candidates = Vec::with_capacity(paths.len());
         let mut retained = HashMap::with_capacity(paths.len());
         let mut parents = HashMap::<PathBuf, PathBuf>::new();
         for (path, direct_from_root) in paths {
+            if cancelled() {
+                return None;
+            }
             let local = Path::new(&path);
             let resolved = resolved_path(local);
             let direct = is_direct_path(local, &resolved);
@@ -912,8 +996,9 @@ impl ScanCache {
             });
             let cached = self
                 .files
-                .remove(&path)
-                .filter(|cached| cached.resolved == resolved && cached.binding == binding);
+                .get(&path)
+                .filter(|cached| cached.resolved == resolved && cached.binding == binding)
+                .cloned();
             let recognized = cached.unwrap_or_else(|| {
                 #[cfg(test)]
                 {
@@ -926,7 +1011,13 @@ impl ScanCache {
                 let matched = bound
                     .map(|(m, _)| m)
                     .or_else(|| match_file_stem(matchers, base));
-                let episode = matched.and_then(|m| resolve_bound_episode(m, &[base], binding));
+                let episode = matched.and_then(|m| {
+                    resolve_bound_episode(
+                        m,
+                        &[base],
+                        bound.map(|(_, binding)| episode_binding(binding, &resolved)),
+                    )
+                });
                 CachedMatch {
                     resolved,
                     binding,
@@ -951,6 +1042,9 @@ impl ScanCache {
         let mut seen = SeenPaths::default();
         let mut files = Vec::with_capacity(candidates.len());
         for (_, path) in candidates {
+            if cancelled() {
+                return None;
+            }
             let recognized = &retained[&path];
             if seen.insert(recognized.resolved.clone()) {
                 files.push(LibraryFile {
@@ -963,8 +1057,8 @@ impl ScanCache {
             }
         }
         files.sort_unstable_by(|a, b| a.path.cmp(&b.path));
-        self.files = retained;
-        LibraryScan { files, unreadable }
+        self.files = Arc::new(retained);
+        Some(LibraryScan { files, unreadable })
     }
 }
 
@@ -978,7 +1072,8 @@ fn scan_paths(
         bindings: binding_paths(bindings),
         ..Default::default()
     }
-    .scan_paths(folders, matchers)
+    .scan_paths(folders, matchers, &|| false)
+    .unwrap()
 }
 
 fn collect_videos(
@@ -987,12 +1082,19 @@ fn collect_videos(
     binding_scopes: &[(PathBuf, &Path, Option<LibraryBindingScope>)],
     mut visit_video: impl FnMut(String, bool),
     unreadable: &mut Vec<UnreadableFolder>,
-) {
+    cancelled: &dyn Fn() -> bool,
+) -> Option<()> {
+    if cancelled() {
+        return None;
+    }
     let resolved_root = resolved_path(root);
     let mut pending =
         std::collections::VecDeque::from([(root.to_path_buf(), depth, Vec::new(), None)]);
     let mut visited = HashMap::<_, SeenPaths>::new();
     while let Some((dir, depth, mut ancestors, parent_scope)) = pending.pop_front() {
+        if cancelled() {
+            return None;
+        }
         let resolved = if dir == root {
             resolved_root.clone()
         } else {
@@ -1052,6 +1154,9 @@ fn collect_videos(
         };
         let mut entries = Vec::new();
         for entry in read {
+            if cancelled() {
+                return None;
+            }
             match entry {
                 Ok(entry) => entries.push(entry),
                 Err(error) => unreadable.push(UnreadableFolder {
@@ -1062,6 +1167,9 @@ fn collect_videos(
         }
         entries.sort_by_key(|entry| entry.file_name());
         for entry in entries {
+            if cancelled() {
+                return None;
+            }
             let name = entry.file_name();
             let name = name.to_string_lossy();
             if name.starts_with('.') {
@@ -1102,6 +1210,7 @@ fn collect_videos(
             }
         }
     }
+    Some(())
 }
 
 fn followed_file_type(path: &std::path::Path) -> std::io::Result<std::fs::FileType> {
@@ -1168,12 +1277,13 @@ mod tests {
         symlink(&folder, &directory_alias).unwrap();
         symlink(&folder, folder.join("loop")).unwrap();
         let url = reqwest::Url::from_directory_path(&directory_alias).unwrap();
-        super::bind_scoped_path(&db, url.as_str(), Folder, 5, -12).unwrap();
+        super::bind_scoped_path(&db, url.as_str(), Folder, 5, -12, None).unwrap();
         let bindings = super::get_bindings(&db).unwrap();
         let scan = scan_paths(&[folder.to_str().unwrap().into()], &matchers, &bindings);
         let url = reqwest::Url::from_file_path(directory_alias.join("Episode 13.mkv")).unwrap();
-        let playback =
-            super::bound_match(&matchers, &bindings, url.as_str()).map(|(matched, binding)| {
+        let playback = super::BindingPaths::new(&bindings)
+            .bound_match(&matchers, url.as_str())
+            .map(|(matched, binding)| {
                 (
                     matched.media_id,
                     super::resolve_bound_episode(matched, &["Episode 13.mkv"], Some(binding)),
@@ -1191,7 +1301,7 @@ mod tests {
         let dotted_outside = folder.join("../unbound.mkv");
         let dotted_outside_binding =
             super::effective_binding(&db, dotted_outside.to_str().unwrap(), &matchers).unwrap();
-        super::bind_scoped_path(&db, linked.to_str().unwrap(), File, 6, -11).unwrap();
+        super::bind_scoped_path(&db, linked.to_str().unwrap(), File, 6, -11, None).unwrap();
         let override_binding = super::effective_binding(&db, url.as_str(), &matchers).unwrap();
         let exact_target =
             super::effective_binding(&db, target.to_str().unwrap(), &matchers).unwrap();
@@ -1238,7 +1348,9 @@ mod tests {
         let bindings = super::get_bindings(&db).unwrap();
         assert_eq!(bindings["/anime/first"], 1.into());
         assert_eq!(bindings["/anime/second"].episode_offset, -12);
+        assert_eq!(super::binding_revision(&db).unwrap(), 0);
         super::bind_path(&db, "/anime/first", 1, 3).unwrap();
+        assert_eq!(super::binding_revision(&db).unwrap(), 1);
         assert_eq!(
             super::binding_for_exact(&db, "/anime/first")
                 .unwrap()
@@ -1251,7 +1363,9 @@ mod tests {
             -12
         );
         assert!(super::bind_path(&db, "/anime/first", 1, i64::MAX).is_err());
+        assert_eq!(super::binding_revision(&db).unwrap(), 1);
         super::unbind_media(&db, 1).unwrap();
+        assert_eq!(super::binding_revision(&db).unwrap(), 2);
         assert_eq!(super::get_bindings(&db).unwrap().len(), 1);
     }
 

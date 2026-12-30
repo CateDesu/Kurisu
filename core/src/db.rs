@@ -252,38 +252,7 @@ impl Db {
         }
         if version < 8 {
             Self::ensure_column(conn, "list_entry", "queued_creation", "TEXT")?;
-            conn.execute(
-                "UPDATE pending_change
-                 SET payload = json_set(payload, '$.patch.creation_key', lower(hex(randomblob(16))))
-                 WHERE json_valid(payload)
-                   AND json_type(payload, '$.base') = 'null'
-                   AND json_extract(payload, '$.patch.creation_key') IS NULL",
-                [],
-            )?;
-            let active_account: Option<String> = conn
-                .query_row(
-                    "SELECT value FROM settings WHERE key = 'anilist_user_id'",
-                    [],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            if let Some(account_id) = parse_valid_account_id(active_account.as_deref()) {
-                conn.execute(
-                    "UPDATE list_entry AS e
-                     SET queued_creation = json_extract(p.payload, '$.patch.creation_key')
-                     FROM pending_change AS p
-                     WHERE p.account_id = ?1
-                       AND p.media_id = e.media_id
-                       AND e.entry_id IS NULL
-                       AND e.queued_creation IS NULL
-                       AND json_valid(p.payload)
-                       AND json_type(p.payload, '$.base') = 'null'
-                       AND COALESCE(json_extract(p.payload, '$.deleting'), 0) = 0
-                       AND COALESCE(json_extract(p.payload, '$.missing_media'), 0) = 0
-                       AND json_type(p.payload, '$.patch.creation_key') = 'text'",
-                    [account_id],
-                )?;
-            }
+            Self::migrate_queued_creations(conn)?;
         }
         if version <= 8 {
             // Selected nulls have different semantics from episode-only rows.
@@ -296,6 +265,60 @@ impl Db {
         }
         if version < SCHEMA_VERSION {
             conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;
+        }
+        Ok(())
+    }
+
+    fn migrate_queued_creations(conn: &Connection) -> Result<()> {
+        let active_account: Option<String> = conn
+            .query_row(
+                "SELECT value FROM settings WHERE key = 'anilist_user_id'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let active_account = parse_valid_account_id(active_account.as_deref());
+        let mut candidates = conn.prepare(
+            "SELECT account_id, media_id, CAST(payload AS BLOB) FROM pending_change
+             WHERE CASE WHEN json_valid(payload) THEN json_type(payload, '$.base') = 'null' END",
+        )?;
+        let mut rows = candidates.query([])?;
+        let mut creations = Vec::new();
+        while let Some(row) = rows.next()? {
+            let account = row.get::<_, i64>(0)?;
+            let media_id = row.get(1)?;
+            if let Ok(pending) =
+                crate::sync_queue::parse_pending(media_id, row.get_ref(2)?.as_blob()?)
+            {
+                let copy =
+                    Some(account) == active_account && !pending.deleting && !pending.missing_media;
+                creations.push((
+                    account,
+                    media_id,
+                    pending.patch.creation_key.is_none(),
+                    copy,
+                ));
+            }
+        }
+        let mut assign = conn.prepare(
+            "UPDATE pending_change
+             SET payload = json_set(payload, '$.patch.creation_key', lower(hex(randomblob(16))))
+             WHERE account_id = ? AND media_id = ?",
+        )?;
+        let mut cache = conn.prepare(
+            "UPDATE list_entry AS e
+             SET queued_creation = json_extract(p.payload, '$.patch.creation_key')
+             FROM pending_change AS p
+             WHERE p.account_id = ? AND p.media_id = ? AND p.media_id = e.media_id
+               AND e.entry_id IS NULL AND e.queued_creation IS NULL",
+        )?;
+        for (account, media_id, generate, copy) in creations {
+            if generate {
+                assign.execute([account, media_id])?;
+            }
+            if copy {
+                cache.execute([account, media_id])?;
+            }
         }
         Ok(())
     }
@@ -1549,6 +1572,79 @@ mod tests {
             assert_eq!(history[0].title, "Old Show");
             drop(db);
             let _ = std::fs::remove_file(&path);
+        }
+    }
+
+    #[test]
+    fn creation_key_migration_only_updates_valid_pending_creations() {
+        use serde_json::json;
+        for from in 5..=7 {
+            let path = temp_db_path(&format!("creations-v{from}"));
+            build_db_at_version(&path, from);
+            let conn = Connection::open(&path).unwrap();
+            conn.execute("INSERT INTO settings VALUES ('anilist_user_id','7')", [])
+                .unwrap();
+            let mut damaged = Vec::new();
+            for id in 1..=5 {
+                conn.execute(
+                    "INSERT INTO list_entry (media_id,status) VALUES (?,'CURRENT')",
+                    [id],
+                )
+                .unwrap();
+                for account in [7, 9] {
+                    let mut payload = json!({"media_id":id,"base":null,
+                        "patch":{"status":"CURRENT"},"conflict":false});
+                    match id {
+                        2 => payload["media_id"] = json!(1),
+                        3 => {
+                            payload.as_object_mut().unwrap().remove("patch");
+                        }
+                        4 => {
+                            payload["media_id"] = json!(5);
+                            payload["patch"]["creation_key"] = json!("wrong-entry");
+                        }
+                        _ => {}
+                    }
+                    let raw = serde_json::to_string_pretty(&payload).unwrap();
+                    conn.execute(
+                        "INSERT INTO pending_change VALUES (?,?,?)",
+                        rusqlite::params![account, id, raw],
+                    )
+                    .unwrap();
+                    if (2..=4).contains(&id) {
+                        damaged.push((account, id, raw));
+                    }
+                }
+            }
+            drop(conn);
+            let db = Db::open(&path).unwrap();
+            for (account, id, expected) in damaged {
+                let actual: Vec<u8> = db.0.lock().query_row(
+                    "SELECT CAST(payload AS BLOB) FROM pending_change WHERE account_id=? AND media_id=?",
+                    [account, id], |r| r.get(0)).unwrap();
+                assert_eq!(actual, expected.as_bytes());
+                assert!(db.get_entry(id).unwrap().unwrap().queued_creation.is_none());
+            }
+            for id in [1, 5] {
+                let key = |account| {
+                    db.pending_change(account, id)
+                        .unwrap()
+                        .unwrap()
+                        .patch
+                        .creation_key
+                        .unwrap()
+                };
+                let active = key(7);
+                let other = key(9);
+                assert_eq!((active.len(), other.len()), (32, 32));
+                assert_ne!(active, other);
+                assert_eq!(
+                    db.get_entry(id).unwrap().unwrap().queued_creation,
+                    Some(active)
+                );
+            }
+            drop(db);
+            std::fs::remove_file(path).unwrap();
         }
     }
 

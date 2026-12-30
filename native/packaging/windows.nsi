@@ -4,6 +4,7 @@ SetCompressor /SOLID lzma
 !include "MUI2.nsh"
 !include "x64.nsh"
 !include "FileFunc.nsh"
+!include "WordFunc.nsh"
 
 !ifndef VERSION
   !error "Build with native/build.py --installer"
@@ -26,6 +27,8 @@ VIAddVersionKey /LANG=1033 "FileDescription" "Kurisu installer"
 VIAddVersionKey /LANG=1033 "LegalCopyright" "CateDesu"
 
 Var CandidateDir
+Var RegisteredDir
+Var MoveFlags
 Var StopAttempts
 Var InstallerMutex
 Var RestoreFailed
@@ -47,10 +50,30 @@ Var PlacedIcon
 !insertmacro MUI_PAGE_LICENSE "..\..\LICENSE"
 !insertmacro MUI_PAGE_INSTFILES
 !define MUI_FINISHPAGE_RUN "$INSTDIR\kurisu.exe"
+!define MUI_FINISHPAGE_RUN_FUNCTION LaunchKurisu
 !insertmacro MUI_PAGE_FINISH
 !insertmacro MUI_UNPAGE_CONFIRM
 !insertmacro MUI_UNPAGE_INSTFILES
 !insertmacro MUI_LANGUAGE "English"
+
+Function LaunchKurisu
+  System::Call 'kernel32::GetEnvironmentVariableW(w "KURISU_UPDATE_DATA_DIR", w .r0, i ${NSIS_MAX_STRLEN}) i .r1 ?e'
+  Pop $2
+  ${If} $1 == 0
+  ${AndIf} $2 == 203
+    Exec '"$INSTDIR\kurisu.exe"'
+    Return
+  ${EndIf}
+  System::Call 'kernel32::SetEnvironmentVariableW(w "KURISU_UPDATE_DATA_DIR", p 0)'
+  StrLen $2 '"$INSTDIR\kurisu.exe" --data-dir ""'
+  IntOp $2 $2 + $1
+  ${If} $1 == 0
+  ${OrIf} $2 >= ${NSIS_MAX_STRLEN}
+    MessageBox MB_OK|MB_ICONEXCLAMATION "The update finished, but Kurisu could not reopen this profile. Start Kurisu with your original --data-dir path." /SD IDOK
+    Return
+  ${EndIf}
+  Exec '"$INSTDIR\kurisu.exe" --data-dir "$0"'
+FunctionEnd
 
 ; NSIS runs as x86, so PROCESSENTRY32W has a 36-byte header.
 !macro ProcessGuard Prefix
@@ -116,7 +139,6 @@ Function .onInit
     MessageBox MB_OK|MB_ICONSTOP "An all-users Kurisu installation exists. Keep it and contact the maintainer before installing this per-user release."
     Abort
   ${EndIf}
-  ReadRegStr $CandidateDir HKCU "Software\Kurisu Native" "InstallDir"
   SetRegView 64
 FunctionEnd
 
@@ -243,6 +265,7 @@ FunctionEnd
     Delete "$INSTDIR\.kurisu-install.tmp\LICENSE.bak"
     Delete "$INSTDIR\.kurisu-install.tmp\THIRD_PARTY_NOTICES.txt.bak"
     Delete "$INSTDIR\.kurisu-install.tmp\kurisu.ico.bak"
+    Delete "$INSTDIR\.kurisu-install.tmp\.owner"
     Delete "$INSTDIR\.kurisu-install.tmp\.registration"
     Delete "$INSTDIR\.kurisu-install.tmp\.registering"
     !if "${Prefix}" == "un."
@@ -309,7 +332,7 @@ FunctionEnd
 !macroend
 
 !macro PlaceStagedFile Name PlacedVar
-  System::Call 'kernel32::MoveFileExW(w "$INSTDIR\.kurisu-install.tmp\${Name}", w "$INSTDIR\${Name}", i 9) i .r0'
+  System::Call 'kernel32::MoveFileExW(w "$INSTDIR\.kurisu-install.tmp\${Name}", w "$INSTDIR\${Name}", i $MoveFlags) i .r0'
   ${If} $0 == 0
     Call RollbackStagedSwap
   ${EndIf}
@@ -317,7 +340,8 @@ FunctionEnd
 !macroend
 
 !macro SwapStagedFile Name BackedUpVar PlacedVar
-  ${If} ${FileExists} "$INSTDIR\${Name}"
+  ${If} $RegisteredDir != ""
+  ${AndIf} ${FileExists} "$INSTDIR\${Name}"
     System::Call 'kernel32::MoveFileExW(w "$INSTDIR\${Name}", w "$INSTDIR\.kurisu-install.tmp\${Name}.bak", i 1) i .r0'
     ${If} $0 == 0
       Call RollbackStagedSwap
@@ -330,7 +354,8 @@ FunctionEnd
 !macroend
 
 !macro CopySwapBackup Name BackedUpVar
-  ${If} ${FileExists} "$INSTDIR\${Name}"
+  ${If} $RegisteredDir != ""
+  ${AndIf} ${FileExists} "$INSTDIR\${Name}"
     System::Call 'kernel32::CopyFileW(w "$INSTDIR\${Name}", w "$INSTDIR\.kurisu-install.tmp\${Name}.bak", i 1) i .r0'
     ${If} $0 == 0
       !insertmacro CleanStagingDir ""
@@ -410,19 +435,127 @@ FunctionEnd
   ${EndIf}
 !macroend
 
+!macro CheckFreshTarget Name
+  System::Call 'kernel32::GetFileAttributesW(w "$INSTDIR\${Name}") i .r0 ?e'
+  Pop $1
+  ${If} $0 != -1
+  ${OrIf} $1 != 2
+    !insertmacro FailWithMessage "" "Kurisu cannot replace an existing ${Name} in an unregistered folder. Choose a different installation folder."
+  ${EndIf}
+!macroend
+
+Function CheckInstallDestination
+  ${If} $RegisteredDir == ""
+  ${AndIf} ${FileExists} "$INSTDIR\.kurisu-install.tmp"
+    ReadINIStr $0 "$INSTDIR\.kurisu-install.tmp\.owner" "Kurisu" "stage"
+    ${If} $0 != 1
+      ; Earlier releases wrote the registration journal before beginning a swap.
+      ${IfNot} ${FileExists} "$INSTDIR\.kurisu-install.tmp\.swapping"
+        Goto unknown_stage
+      ${EndIf}
+      ${IfNot} ${FileExists} "$INSTDIR\.kurisu-install.tmp\.registration"
+      ${AndIfNot} ${FileExists} "$INSTDIR\.kurisu-install.tmp\.registering"
+        Goto unknown_stage
+      ${EndIf}
+    ${EndIf}
+  ${EndIf}
+  Call RecoverInterruptedSwap
+  ReadRegStr $RegisteredDir HKCU "${PRODUCTKEY}" ""
+  StrCpy $MoveFlags 9
+  ${If} $RegisteredDir == ""
+    ; Never replace a file that appeared after the initial check.
+    StrCpy $MoveFlags 8
+    !insertmacro CheckFreshTarget "kurisu.exe"
+    !insertmacro CheckFreshTarget "uninstall.exe"
+    !insertmacro CheckFreshTarget "LICENSE"
+    !insertmacro CheckFreshTarget "THIRD_PARTY_NOTICES.txt"
+    !insertmacro CheckFreshTarget "kurisu.ico"
+  ${ElseIf} $RegisteredDir != $INSTDIR
+    !insertmacro FailWithMessage "" "Kurisu restored a different installation folder. Run the installer again."
+  ${EndIf}
+  Return
+  unknown_stage:
+    !insertmacro FailWithMessage "" "Kurisu could not verify the existing staging folder. Choose a different installation folder."
+FunctionEnd
+
+; WordFunc treats leading zeros as significant. Normalize numeric components first.
+Function NormalizeVersion
+  StrCpy $1 ""
+  StrCpy $2 0
+  StrCpy $3 0
+  StrCpy $4 $0 1
+  StrCmp $4 "v" 0 +2
+  StrCpy $0 $0 "" 1
+  next_digit:
+    StrCpy $4 $0 1
+    StrCpy $0 $0 "" 1
+    ${If} $4 == "."
+    ${OrIf} $4 == ""
+      StrCmp $3 0 invalid
+      StrCpy $1 "$1$2"
+      StrCmp $4 "" done
+      StrCpy $1 "$1."
+      StrCpy $2 0
+      StrCpy $3 0
+    ${Else}
+      IntOp $5 $4 + 0
+      StrCmp $5 $4 0 invalid
+      IntOp $2 $2 * 10
+      IntOp $2 $2 + $5
+      IntCmp $2 65535 +1 +1 invalid
+      StrCpy $3 1
+    ${EndIf}
+    Goto next_digit
+  invalid:
+    StrCpy $1 ""
+  done:
+FunctionEnd
+
+Function CheckInstalledVersion
+  ReadRegStr $0 HKCU "${UNINSTKEY}" "DisplayVersion"
+  Call NormalizeVersion
+  ${If} $1 != ""
+    StrCpy $6 $1
+    StrCpy $0 "${VERSION}"
+    Call NormalizeVersion
+    ${VersionCompare} "$6" "$1" $0
+    ${If} $0 == 1
+      !insertmacro FailWithMessage "" "A newer version of Kurisu is already installed. Use the installed version or download a newer installer."
+    ${EndIf}
+  ${EndIf}
+FunctionEnd
+
+!macro CheckCandidateKey Path
+  System::Call 'advapi32::RegOpenKeyExW(p 0x80000001, w "${Path}", i 0, i 0x10209, *p .r1) i .r0'
+  ${If} $0 == 0
+    System::Call 'advapi32::RegCloseKey(p r1)'
+  ${ElseIf} $0 != 2
+    Goto candidate_key_blocked
+  ${EndIf}
+!macroend
+
+!macro RemoveCandidateKey Path
+  System::Call 'advapi32::RegDeleteKeyExW(p 0x80000001, w "${Path}", i 0x200, i 0) i .r0'
+  ${If} $0 != 0
+  ${AndIf} $0 != 2
+    Goto candidate_key_blocked
+  ${EndIf}
+!macroend
+
 Section "Kurisu"
   Call EnsureStopped
   Call AcquireInstallerMutex
-  ReadRegStr $0 HKCU "${PRODUCTKEY}" ""
-  ${If} $0 != ""
-    StrCpy $INSTDIR $0
+  ReadRegStr $RegisteredDir HKCU "${PRODUCTKEY}" ""
+  ${If} $RegisteredDir != ""
+    StrCpy $INSTDIR $RegisteredDir
   ${EndIf}
   ClearErrors
   SetOutPath "$INSTDIR"
   ${If} ${Errors}
     !insertmacro FailWithMessage "" "Kurisu could not prepare its installation folder. Close programs using the installation folder and check its permissions, then run the installer again. The program and its registration have not been replaced."
   ${EndIf}
-  Call RecoverInterruptedSwap
+  Call CheckInstallDestination
+  Call CheckInstalledVersion
   !insertmacro CheckWritableTarget "$INSTDIR\uninstall.exe" "Kurisu could not create its uninstaller. Close programs using this installation and check the folder permissions, then retry. The program and its registration have not been replaced."
   !insertmacro CheckWritableTarget "$INSTDIR\kurisu.exe" "Kurisu could not install a required program file. Close programs using the installation folder and check its permissions, then run the installer again. The program and its registration have not been replaced."
   !insertmacro CheckWritableTarget "$INSTDIR\LICENSE" "Kurisu could not install a required program file. Close programs using the installation folder and check its permissions, then run the installer again. The program and its registration have not been replaced."
@@ -437,6 +570,9 @@ Section "Kurisu"
   ${If} ${Errors}
     !insertmacro FailWithMessage "" "Kurisu could not prepare its installation folder. Close programs using the installation folder and check its permissions, then run the installer again. The program and its registration have not been replaced."
   ${EndIf}
+  ClearErrors
+  WriteINIStr "$INSTDIR\.kurisu-install.tmp\.owner" "Kurisu" "stage" "1"
+  !insertmacro CheckStagedFile
   ClearErrors
   File /oname=kurisu.exe "${BINARY}"
   !insertmacro CheckStagedFile
@@ -504,6 +640,9 @@ Section "Kurisu"
     Call RollbackStagedSwap
   ${EndIf}
   !insertmacro CleanStagingDir ""
+  SetRegView 32
+  ReadRegStr $CandidateDir HKCU "Software\Kurisu Native" "InstallDir"
+  SetRegView 64
   ${If} $CandidateDir == "$LOCALAPPDATA\Programs\Kurisu Native"
     StrCpy $0 "$SMPROGRAMS\Kurisu Native.lnk"
     StrCpy $1 "$CandidateDir\kurisu-native.exe"
@@ -540,6 +679,10 @@ Section "Kurisu"
       !insertmacro CheckCandidateRemovableFile "$CandidateDir\LICENSE" "license"
       !insertmacro CheckCandidateRemovableFile "$CandidateDir\THIRD_PARTY_NOTICES.txt" "notices"
     ${EndIf}
+    !insertmacro CheckCandidateKey "Software\Kurisu Native"
+    !insertmacro CheckCandidateKey "${CANDIDATEKEY}"
+    ; Keep InstallDir until every cleanup step succeeds so upgrades can retry.
+    !insertmacro RemoveCandidateKey "${CANDIDATEKEY}"
     ${If} $7 == 1
       !insertmacro RemoveCandidateFile "$SMPROGRAMS\Kurisu Native.lnk" "shortcut"
     ${EndIf}
@@ -551,11 +694,11 @@ Section "Kurisu"
       !insertmacro RemoveCandidateFile "$CandidateDir\uninstall.exe" "uninstaller"
       RMDir "$CandidateDir"
     ${EndIf}
-    SetRegView 32
-    DeleteRegKey HKCU "Software\Kurisu Native"
-    DeleteRegKey HKCU "${CANDIDATEKEY}"
-    SetRegView 64
+    !insertmacro RemoveCandidateKey "Software\Kurisu Native"
   ${EndIf}
+  Goto candidate_cleanup_done
+  candidate_key_blocked:
+  DetailPrint "Could not remove the previous Kurisu Native registration. A later install can retry cleanup."
   Goto candidate_cleanup_done
   candidate_identity_unavailable:
   DetailPrint "Could not verify the previous Kurisu Native installation. Its registration was kept."

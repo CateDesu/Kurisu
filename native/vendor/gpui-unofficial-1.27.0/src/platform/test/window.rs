@@ -34,6 +34,8 @@ pub(crate) struct TestWindowState {
     close_callback: Option<Box<dyn FnOnce()>>,
     hit_test_window_control_callback: Option<Box<dyn FnMut() -> Option<WindowControlArea>>>,
     input_callback: Option<Box<dyn FnMut(PlatformInput) -> DispatchEventResult>>,
+    before_ime: Option<Box<dyn FnMut()>>,
+    pub(crate) ime_position: Option<Bounds<Pixels>>,
     active_status_change_callback: Option<Box<dyn FnMut(bool)>>,
     visibility: WindowVisibility,
     visibility_callback: Option<Box<dyn FnMut(WindowVisibility)>>,
@@ -86,6 +88,21 @@ impl HasDisplayHandle for TestWindow {
 }
 
 impl TestWindow {
+    pub(crate) fn simulate_ime(&self, text: &str, preedit: bool) {
+        let mut refresh = self.0.lock().before_ime.take().unwrap();
+        refresh();
+        self.0.lock().before_ime = Some(refresh);
+        let handler = self.0.lock().input_handler.take();
+        if let Some(mut handler) = handler {
+            if preedit {
+                handler.replace_and_mark_text_in_range(None, text, None);
+            } else {
+                handler.replace_text_in_range(None, text);
+            }
+            self.0.lock().input_handler.get_or_insert(handler);
+        }
+    }
+
     pub(crate) fn new(
         handle: AnyWindowHandle,
         params: WindowParams,
@@ -111,6 +128,8 @@ impl TestWindow {
             close_callback: None,
             hit_test_window_control_callback: None,
             input_callback: None,
+            before_ime: None,
+            ime_position: None,
             active_status_change_callback: None,
             visibility: WindowVisibility::Visible,
             visibility_callback: None,
@@ -527,6 +546,10 @@ impl PlatformWindow for TestWindow {
         self.0.lock().input_callback = Some(callback)
     }
 
+    fn on_before_ime(&self, callback: Box<dyn FnMut()>) {
+        self.0.lock().before_ime = Some(callback);
+    }
+
     fn on_active_status_change(&self, callback: Box<dyn FnMut(bool)>) {
         self.0.lock().active_status_change_callback = Some(callback)
     }
@@ -626,7 +649,9 @@ impl PlatformWindow for TestWindow {
         state.start_external_drag_result
     }
 
-    fn update_ime_position(&self, _bounds: Bounds<Pixels>) {}
+    fn update_ime_position(&self, bounds: Bounds<Pixels>) {
+        self.0.lock().ime_position = Some(bounds);
+    }
 
     fn gpu_specs(&self) -> Option<GpuSpecs> {
         None

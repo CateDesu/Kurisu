@@ -2106,6 +2106,18 @@ impl Window {
                     .log_err();
             }
         }));
+        platform_window.on_before_ime({
+            let mut cx = cx.to_async();
+            Box::new(move || {
+                handle
+                    .update(&mut cx, |_, window, cx| {
+                        if window.invalidator.is_dirty() {
+                            window.draw(cx).clear(cx);
+                        }
+                    })
+                    .log_err();
+            })
+        });
         platform_window.on_input({
             let mut cx = cx.to_async();
             Box::new(move |event| {

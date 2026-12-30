@@ -267,6 +267,7 @@ impl Workspace {
             .as_ref()
             .and_then(|media| media.cover_medium.as_deref())
             .map(str::to_owned);
+        self.editor_action_revision = self.editor_action_revision.wrapping_add(1);
         self.editor = Some(EditorState::new(entry.clone()));
         self.editor.as_mut().unwrap().displayed_format =
             self.profile.as_ref().and_then(|u| u.score_format.clone());
@@ -347,6 +348,10 @@ impl Workspace {
                     TextInputEvent::Changed(_) => {
                         if this.edits_fenced() {
                             this.restore_fenced_editor_input(index, cx);
+                        } else if index == 1
+                            && let Some(editor) = &mut this.editor
+                        {
+                            editor.score_edited = true;
                         }
                     }
                     TextInputEvent::Submitted => this.submit_editor(window, cx),
@@ -369,6 +374,7 @@ impl Workspace {
             .editor_inputs
             .as_ref()
             .map(|inputs| inputs.progress.entity_id());
+        let account = self.profile.as_ref().map(|user| user.id);
         let generation = self.generation;
         let core = self.core.clone();
         let worker = core.clone();
@@ -377,23 +383,27 @@ impl Workspace {
         cx.spawn_in(window, async move |this, cx| {
             let result = joined(job.await);
             let _ = this.update_in(cx, |this, window, cx| {
-                if this.stopping
-                    || this.generation != generation
-                    || this.core.generation() != generation
-                    || this
-                        .editor_inputs
-                        .as_ref()
-                        .map(|inputs| inputs.progress.entity_id())
-                        != editor_input
+                if !this.read_scope_current(generation, account) {
+                    return;
+                }
+                if this
+                    .editor_inputs
+                    .as_ref()
+                    .map(|inputs| inputs.progress.entity_id())
+                    != editor_input
                     || this
                         .editor
                         .as_ref()
                         .is_none_or(|editor| editor.media_id != id)
                 {
+                    if let Ok(recs) = &result {
+                        this.refresh_cached_catalog(recs, window, cx);
+                    }
                     return;
                 }
                 match result {
                     Ok(recs) => {
+                        this.apply_catalog_totals(&recs, window, cx);
                         this.ensure_cover_scale(window.scale_factor());
                         for media in recs.iter().take(12) {
                             if let Some(url) = media.cover_medium.as_deref() {
@@ -420,6 +430,26 @@ impl Workspace {
         self.edits_fenced()
             || self.active_modal() != Some(ModalLayer::Editor)
             || self.editor.as_ref().is_none_or(|editor| editor.busy)
+    }
+
+    pub(super) fn leave_clean_editor(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.editor_controls_disabled() {
+            return false;
+        }
+        let invalid = self.read_editor_inputs(cx).is_err();
+        if invalid
+            || self.editor.as_ref().is_some_and(|editor| {
+                self.editor_is_dirty(editor)
+                    || !editor.error.is_empty()
+                    || editor.review_progress.is_some()
+            })
+        {
+            self.editor.as_mut().unwrap().show_discard_hint = true;
+            cx.notify();
+            return false;
+        }
+        self.close_editor(cx);
+        true
     }
 
     pub(super) fn dismiss_editor(&mut self, cx: &mut Context<Self>) {
@@ -673,7 +703,7 @@ impl Workspace {
                 Some(score)
             };
             let format = editor.displayed_format.clone();
-            editor.set_score(score, format.as_deref());
+            editor.read_score(score, format.as_deref());
         } else if inputs.score.read(cx).value() != optional_score(editor.score) {
             return Err(
                 "Reconnect to AniList to load your score format before editing a score.".into(),
@@ -705,8 +735,38 @@ impl Workspace {
         self.save_editor(window, cx);
     }
 
+    fn needs_score_correction(&self, id: i64) -> bool {
+        self.pending.iter().any(|change| {
+            change.media_id == id
+                && self
+                    .profile
+                    .as_ref()
+                    .is_some_and(|user| user.id == change.account_id)
+                && change.needs_score_correction
+        })
+    }
+
     pub(super) fn editor_basic_patch(&self, editor: &EditorState) -> EntryPatch {
         let mut basic_patch = editor.basic_patch(editor.score_available());
+        if basic_patch.progress.is_none()
+            && let Some(progress) = editor.entered_progress()
+            && self.pending.iter().any(|change| {
+                change.media_id == editor.media_id
+                    && self
+                        .profile
+                        .as_ref()
+                        .is_some_and(|user| user.id == change.account_id)
+                    && change.needs_progress_correction
+            })
+        {
+            basic_patch.progress = Some(progress);
+        }
+        if editor.score_edited
+            && editor.score_available()
+            && self.needs_score_correction(editor.media_id)
+        {
+            basic_patch.score = Some(editor.score.unwrap_or(0.0));
+        }
         if basic_patch.status.is_none()
             && let Some(status @ ("CURRENT" | "REPEATING" | "COMPLETED")) = editor.chosen_status()
             && self.pending.iter().any(|change| {
@@ -752,6 +812,7 @@ impl Workspace {
         editor.busy = true;
         self.editor_status_open = false;
         editor.error.clear();
+        editor.show_discard_hint = false;
         let id = editor.media_id;
         let expected_progress = editor.saved_progress();
         let displayed_format = editor.displayed_format.clone();
@@ -772,7 +833,7 @@ impl Workspace {
             .editor_inputs
             .as_ref()
             .map(|inputs| inputs.progress.entity_id());
-        let entry_revision = self.list.revision();
+        let previous = self.list.entry(id).cloned();
         self.set_editor_inputs_disabled(true, cx);
         self.active_writes += 1;
         cx.notify();
@@ -892,7 +953,7 @@ impl Workspace {
                         match basic {
                             Ok(entry) => {
                                 if let Some(entry) = entry {
-                                    if this.list.revision() == entry_revision {
+                                    if this.list.entry_matches(id, previous.as_ref()) {
                                         let change =
                                             this.list.apply_one(entry.clone(), now_seconds());
                                         this.progress.reconcile_entry(generation, &entry);
@@ -953,15 +1014,15 @@ impl Workspace {
         }
         if !editor.confirming_delete {
             editor.confirming_delete = true;
-            self.editor_delete_confirmation = self.editor_delete_confirmation.wrapping_add(1);
-            let confirmation = self.editor_delete_confirmation;
+            self.editor_action_revision = self.editor_action_revision.wrapping_add(1);
+            let confirmation = self.editor_action_revision;
             let id = editor.media_id;
             let generation = self.generation;
             cx.spawn_in(window, async move |this, cx| {
                 cx.background_executor().timer(Duration::from_secs(4)).await;
                 let _ = this.update_in(cx, |this, _window, cx| {
                     if this.generation == generation
-                        && this.editor_delete_confirmation == confirmation
+                        && this.editor_action_revision == confirmation
                         && this
                             .editor
                             .as_ref()
@@ -1085,11 +1146,15 @@ impl Workspace {
     }
 
     fn open_editor_detail(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
-        if self.editor_controls_disabled() {
-            return;
+        if self.route != Route::Anime(id)
+            && self
+                .editor
+                .as_ref()
+                .is_some_and(|editor| editor.media_id == id)
+            && self.leave_clean_editor(cx)
+        {
+            self.navigate(Route::Anime(id), window, cx);
         }
-        self.close_editor(cx);
-        self.navigate(Route::Anime(id), window, cx);
     }
 
     fn editor_next_file(&self, id: i64) -> Option<&LibraryFile> {
@@ -1236,6 +1301,7 @@ impl Workspace {
                 .flex_col()
                 .gap(px(3.))
                 .child({
+                    let disabled = disabled || self.route == Route::Anime(id);
                     let mut heading = div()
                         .id("editor-title")
                         .debug_selector(|| "editor-title".into())
@@ -1295,6 +1361,14 @@ impl Workspace {
                     .aria_label(editor.error.clone())
                     .text_color(rgb(ERROR))
                     .child(editor.error.clone()),
+            );
+        } else if editor.show_discard_hint {
+            form = form.child(
+                div()
+                    .id("editor-discard-hint")
+                    .role(gpui::Role::Alert)
+                    .text_color(rgb(ACCENT))
+                    .child("Save your changes or choose Discard changes before leaving."),
             );
         }
         form = form.child(div().text_size(px(14.)).child("Status"));
@@ -1461,6 +1535,7 @@ impl Workspace {
                         format!("{label} {rating}"),
                         disabled,
                     )
+                    .debug_selector(move || format!("score-choice-{rating}"))
                     .bg(rgb(if editor.score == Some(rating as f64) {
                         ACCENT
                     } else {
@@ -1470,9 +1545,13 @@ impl Workspace {
                         if this.editor_controls_disabled() {
                             return;
                         }
-                        if let Some(editor) = this.editor.as_mut() {
+                        let correcting = this.needs_score_correction(id);
+                        if let Some(editor) =
+                            this.editor.as_mut().filter(|editor| editor.media_id == id)
+                        {
                             let rating = rating as f64;
-                            let score = (editor.score != Some(rating)).then_some(rating);
+                            let score =
+                                (correcting || editor.score != Some(rating)).then_some(rating);
                             let format = this
                                 .profile
                                 .as_ref()
@@ -1610,6 +1689,8 @@ impl Workspace {
                 }
             }
         }
+        let confirming = editor.confirming_delete;
+        let revision = self.editor_action_revision;
         form = form.child(
             div()
                 .flex()
@@ -1618,8 +1699,15 @@ impl Workspace {
                 .mt(px(8.))
                 .child(
                     button(
-                        "delete-entry",
-                        if editor.confirming_delete {
+                        (
+                            if confirming {
+                                "confirm-delete-entry"
+                            } else {
+                                "delete-entry"
+                            },
+                            revision,
+                        ),
+                        if confirming {
                             "Confirm remove"
                         } else {
                             "Remove from list"
@@ -1631,21 +1719,37 @@ impl Workspace {
                     .text_color(rgb(ERROR))
                     .bg(rgb(PANEL))
                     .border_color(rgb(PANEL))
-                    .on_click(cx.listener(|this, _, window, cx| this.delete_editor(window, cx))),
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if this.editor_action_revision == revision
+                            && this.editor.as_ref().is_some_and(|editor| {
+                                editor.media_id == id && editor.confirming_delete == confirming
+                            })
+                        {
+                            this.delete_editor(window, cx);
+                        }
+                    })),
                 )
                 .child(
                     div()
                         .flex()
                         .gap(px(8.))
                         .child(
-                            button("cancel-editor", "Cancel", disabled)
-                                .bg(rgb(PANEL_2))
-                                .border_color(rgb(PANEL_2))
-                                .on_click(cx.listener(|this, _, _, cx| this.dismiss_editor(cx))),
+                            button(
+                                ("cancel-editor", revision),
+                                if editor.error.is_empty() && !editor.show_discard_hint {
+                                    "Cancel"
+                                } else {
+                                    "Discard changes"
+                                },
+                                disabled,
+                            )
+                            .bg(rgb(PANEL_2))
+                            .border_color(rgb(PANEL_2))
+                            .on_click(cx.listener(|this, _, _, cx| this.dismiss_editor(cx))),
                         )
                         .child(
                             button(
-                                "save-editor",
+                                ("save-editor", revision),
                                 if editor.busy { "Saving…" } else { "Save" },
                                 disabled,
                             )
@@ -1662,6 +1766,7 @@ impl Workspace {
             form = form.child(eyebrow("You might also like"));
             let mut recs = div()
                 .id("editor-recommendations")
+                .debug_selector(|| "editor-recommendations".into())
                 .w_full()
                 .min_w_0()
                 .flex()
@@ -1686,6 +1791,7 @@ impl Workspace {
                 };
                 let mut rec = div()
                     .id(format!("editor-rec-{rec_id}"))
+                    .debug_selector(move || format!("editor-rec-{rec_id}"))
                     .role(gpui::Role::Button)
                     .aria_label(format!("{title} — add to Plan to Watch"))
                     .tab_stop(!busy)
@@ -1726,7 +1832,24 @@ impl Workspace {
                         })
                         .capture_any_mouse_down(|_, _, cx| cx.stop_propagation());
                 } else {
+                    let weak = cx.weak_entity();
                     rec = rec
+                        .on_a11y_action(gpui::AccessibleAction::Click, move |_, window, app| {
+                            let _ = weak.update(app, |this, cx| {
+                                if this
+                                    .editor
+                                    .as_ref()
+                                    .is_some_and(|editor| editor.media_id == id)
+                                    && this
+                                        .editor_recs
+                                        .iter()
+                                        .take(12)
+                                        .any(|media| media.id == rec_id)
+                                {
+                                    this.add_media(rec_id, "PLANNING", origin, window, cx);
+                                }
+                            });
+                        })
                         .focusable()
                         .focus_visible(|style| style.border_1().border_color(rgb(ACCENT)))
                         .cursor_pointer();
@@ -1809,6 +1932,13 @@ fn optional_score(value: Option<f64>) -> String {
     value.map_or_else(String::new, |value| value.to_string())
 }
 
+#[cfg(all(test, feature = "fixture-runtime"))]
+pub(super) fn hold_editor_acknowledgement() -> tokio::sync::oneshot::Sender<()> {
+    let (release, gate) = tokio::sync::oneshot::channel();
+    *tests::SAVE_ACK_GATE.lock().unwrap() = Some(gate);
+    release
+}
+
 #[cfg(test)]
 mod tests {
     #[cfg(feature = "fixture-runtime")]
@@ -1838,6 +1968,775 @@ mod tests {
                 ..Default::default()
             }),
             ..Default::default()
+        }
+    }
+
+    #[cfg(feature = "fixture-runtime")]
+    #[gpui::test]
+    fn replacement_accepts_explicit_same_score_without_resending_other_fields(
+        tc: &mut gpui::TestAppContext,
+    ) {
+        use super::super::workspace_tests::settle;
+        use serde_json::json;
+        use std::time::{Duration, Instant};
+
+        let (dir, runtime, db) = database_fixture();
+        let user = kurisu_core::User {
+            id: 7,
+            score_format: Some("POINT_5".into()),
+            ..Default::default()
+        };
+        db.replace_account("fixture", &user).unwrap();
+        let mut entry = total_entry("CURRENT", 3);
+        entry.id = Some(33);
+        entry.repeat = 1;
+        entry.score = Some(4.0);
+        db.upsert_media(entry.media.as_ref().unwrap()).unwrap();
+        db.upsert_entry(&entry).unwrap();
+        let mut base = entry.clone();
+        base.id = Some(22);
+        base.score = Some(70.0);
+        db.0.lock().execute(
+            "INSERT INTO pending_change (account_id,media_id,payload) VALUES (7,71,?1)",
+            [json!({
+                "media_id":71, "base":base, "score_format":"POINT_100",
+                "patch":{"score":90.0, "progress":15, "repeat":2, "review_target":{"entry_id":33}},
+                "error":"AniList replaced this entry while a change was waiting. Choose which version to keep.",
+                "conflict":true, "revision":"score"
+            }).to_string()]
+        ).unwrap();
+        let core = dir.open_core(&runtime);
+        let (view, cx) = tc.add_window_view(|win, cx| {
+            Workspace::new_with_session_restore(core.clone(), win, cx, false)
+        });
+        view.update_in(cx, |w, win, cx| {
+            w.profile = Some(user);
+            w.offline = true;
+            w.pending = runtime.block_on(core.get_pending_changes()).unwrap();
+            assert!(w.pending[0].needs_score_correction);
+            w.list.replace(vec![entry], 0);
+            w.open_editor(71, win, cx);
+            w.escape_active_modal(win, cx);
+            assert!(w.editor.is_none() && w.active_writes == 0);
+            w.open_editor(71, win, cx);
+            w.read_editor_inputs(cx).unwrap();
+            assert!(w.editor_basic_patch(w.editor.as_ref().unwrap()).is_empty());
+            w.request_close(super::super::CloseIntent::Window, win, cx);
+            assert!(w.close_ready && w.barrier_error.is_empty());
+            w.resume_after_close(win, cx);
+            w.editor_inputs
+                .as_ref()
+                .unwrap()
+                .progress
+                .update(cx, |field, cx| field.set_value("6", cx));
+            w.read_editor_inputs(cx).unwrap();
+            let patch = w.editor_basic_patch(w.editor.as_ref().unwrap());
+            assert_eq!(
+                (patch.progress, patch.repeat, patch.score),
+                (Some(6), None, None)
+            );
+            w.dismiss_editor(cx);
+            w.open_editor(71, win, cx);
+            w.clear_editor_score(cx);
+            w.read_editor_inputs(cx).unwrap();
+            assert_eq!(
+                w.editor_basic_patch(w.editor.as_ref().unwrap()).score,
+                Some(0.0)
+            );
+            w.dismiss_editor(cx);
+            w.open_editor(71, win, cx);
+            w.cancel_reads("editor-recs");
+        });
+        cx.run_until_parked();
+        let fourth = cx.debug_bounds("score-choice-4").unwrap().center();
+        cx.simulate_click(fourth, gpui::Modifiers::default());
+        view.update_in(cx, |w, win, cx| {
+            let patch = w.editor_basic_patch(w.editor.as_ref().unwrap());
+            assert_eq!(
+                (patch.score, patch.repeat, patch.progress, patch.status),
+                (Some(4.0), None, None, None)
+            );
+            w.save_editor(win, cx);
+            assert_eq!(w.active_writes, 1);
+        });
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while view.read_with(cx, |w, _| w.active_writes > 0) {
+            assert!(Instant::now() < deadline);
+            settle(cx, &runtime);
+        }
+        view.read_with(cx, |w, _| {
+            assert!(
+                w.editor.is_none(),
+                "{:?}",
+                w.editor.as_ref().map(|editor| &editor.error)
+            )
+        });
+        let pending = runtime.block_on(core.get_pending_changes()).unwrap();
+        assert_eq!(pending.len(), 1);
+        assert!(!pending[0].needs_score_correction);
+        assert_eq!(
+            (pending[0].score, pending[0].repeat, pending[0].progress),
+            (Some(4.0), Some(2), Some(15))
+        );
+        assert!(pending[0].needs_progress_correction);
+        let revision = pending[0].revision.clone();
+        view.update_in(cx, |w, win, cx| {
+            w.pending = pending;
+            w.open_editor(71, win, cx);
+            w.cancel_reads("editor-recs");
+            assert!(w.editor_basic_patch(w.editor.as_ref().unwrap()).is_empty());
+        });
+        for value in ["4", "3"] {
+            view.update_in(cx, |w, win, cx| {
+                use gpui::{EntityInputHandler, Focusable};
+                w.editor_inputs
+                    .as_ref()
+                    .unwrap()
+                    .progress
+                    .update(cx, |input, cx| {
+                        win.focus(&input.focus_handle(cx), cx);
+                        input.replace_text_in_range(Some(0..1), value, win, cx);
+                    });
+            });
+        }
+        view.update_in(cx, |w, win, cx| {
+            let patch = w.editor_basic_patch(w.editor.as_ref().unwrap());
+            assert_eq!(
+                (patch.progress, patch.repeat, patch.score, patch.status),
+                (Some(3), None, None, None)
+            );
+            w.save_editor(win, cx);
+            assert_eq!(w.active_writes, 1);
+        });
+        while view.read_with(cx, |w, _| w.active_writes > 0) {
+            assert!(Instant::now() < deadline);
+            settle(cx, &runtime);
+        }
+        let corrected = runtime.block_on(core.get_pending_changes()).unwrap();
+        assert_eq!(corrected.len(), 1);
+        let change = &corrected[0];
+        assert!(change.conflict && !change.needs_progress_correction);
+        assert_ne!(change.revision, revision);
+        assert_eq!(
+            (change.progress, change.repeat, change.score),
+            (Some(3), Some(2), Some(4.0))
+        );
+    }
+
+    #[gpui::test]
+    fn search_totals_reach_completed_before_save(cx: &mut gpui::TestAppContext) {
+        let (core, _runtime, _dir) = editor_fixture();
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            Workspace::new_with_session_restore(core, window, cx, false)
+        });
+        view.update_in(cx, |w, window, cx| {
+            for (old, found) in [(None, 12), (Some(12), 13)] {
+                let mut entry = total_entry("CURRENT", 3);
+                entry.media.as_mut().unwrap().episodes = old;
+                w.list.replace(vec![entry], 0);
+                w.route = super::Route::Search;
+                let mut media = Media {
+                    id: 71,
+                    episodes: Some(found),
+                    ..Default::default()
+                };
+                w.apply_catalog_totals(std::slice::from_ref(&media), window, cx);
+                w.navigate(super::Route::MyList, window, cx);
+                w.open_editor(71, window, cx);
+                w.choose_editor_status("COMPLETED", cx);
+                let input = w.editor_inputs.as_ref().unwrap().progress.clone();
+                assert_eq!(input.read(cx).value(), found.to_string());
+                media.episodes = Some(found + 1);
+                w.apply_catalog_totals(std::slice::from_ref(&media), window, cx);
+                assert_eq!(input.read(cx).value(), (found + 1).to_string());
+                media.episodes = None;
+                w.apply_catalog_totals(&[media], window, cx);
+                assert_eq!(w.editor.as_ref().unwrap().total(), None);
+                assert_eq!(input.read(cx).value(), "3");
+                assert_eq!(w.active_writes, 0);
+                w.dismiss_editor(cx);
+            }
+        });
+    }
+
+    #[cfg(feature = "fixture-runtime")]
+    #[gpui::test]
+    fn seasonal_totals_reproject_queued_completion_and_refresh_open_editor(
+        tc: &mut gpui::TestAppContext,
+    ) {
+        catalog_total_case(tc, "season", "KURISU_SEASONAL_COMPLETION");
+    }
+
+    #[cfg(feature = "fixture-runtime")]
+    #[gpui::test]
+    fn recommendation_and_relation_totals_refresh_loaded_and_queued_entries(
+        tc: &mut gpui::TestAppContext,
+    ) {
+        fixture_cases(
+            &[
+                "editor",
+                "detail",
+                "relation",
+                "retry",
+                "editor-closed",
+                "detail-left",
+                "relation-left",
+            ],
+            |source, child| catalog_total_case(tc, source, child),
+        );
+    }
+
+    #[cfg(feature = "fixture-runtime")]
+    #[gpui::test]
+    fn leaving_catalog_after_cache_commit_refreshes_only_the_same_account(
+        tc: &mut gpui::TestAppContext,
+    ) {
+        fixture_cases(
+            &[
+                "search-left",
+                "season-left",
+                "primary-left",
+                "search-switched",
+                "season-replaced",
+            ],
+            |source, child| catalog_total_case(tc, source, child),
+        );
+    }
+
+    #[cfg(feature = "fixture-runtime")]
+    #[gpui::test]
+    fn calendar_totals_refresh_completed_even_after_navigation(tc: &mut gpui::TestAppContext) {
+        fixture_cases(
+            &["calendar", "calendar-left", "calendar-switched"],
+            |source, child| catalog_total_case(tc, source, child),
+        );
+    }
+
+    #[cfg(feature = "fixture-runtime")]
+    fn catalog_total_case(tc: &mut gpui::TestAppContext, source: &str, child: &str) {
+        use super::super::fixture_server::serve;
+        use super::super::search::catalog_fixture;
+        use super::super::workspace_tests::{accessible_button, click_button, settle};
+        use serde_json::json;
+        use std::time::{Duration, Instant};
+
+        if child_gate(child).is_none() {
+            let mut retried = false;
+            serve(
+                std::thread::current().name().unwrap(),
+                child,
+                "KURISU_FIXTURE_GRAPHQL",
+                |mut http, _| {
+                    let request = http.json();
+                    let query = request["query"].as_str().unwrap();
+                    let mut unknown = catalog_fixture(73, "Unannounced", 12);
+                    unknown["episodes"] = json!(null);
+                    let media = [
+                        catalog_fixture(71, "Series", 13),
+                        catalog_fixture(72, "Another", 14),
+                        unknown,
+                        catalog_fixture(74, "Announced", 13),
+                    ];
+                    let data = if query.contains("airingSchedules") {
+                        let at = request["variables"]["startExclusive"].as_i64().unwrap() + 1;
+                        let rows = media
+                            .into_iter()
+                            .map(|mut item| {
+                                item["isAdult"] = json!(false);
+                                json!({"media":item,"airingAt":at,"episode":4})
+                            })
+                            .collect::<Vec<_>>();
+                        json!({"Page":{"airingSchedules":rows,"pageInfo":{"currentPage":1,"hasNextPage":false}}})
+                    } else if !request["variables"]["season"].is_null()
+                        || !request["variables"]["search"].is_null()
+                    {
+                        json!({"Page":{"media":media,"pageInfo":{"currentPage":1,"hasNextPage":false}}})
+                    } else if query.contains("recommendations(") {
+                        let recs = if request["variables"]["mediaId"] != 70
+                            || source.starts_with("relation")
+                        {
+                            json!([])
+                        } else if source == "retry" && !std::mem::replace(&mut retried, true) {
+                            json!(null)
+                        } else {
+                            json!(
+                                media
+                                    .into_iter()
+                                    .map(|m| json!({"mediaRecommendation":m}))
+                                    .collect::<Vec<_>>()
+                            )
+                        };
+                        json!({"Page":{"recommendations":recs}})
+                    } else if query.contains("relations") {
+                        let mut detail = if source == "primary-left" {
+                            media[0].clone()
+                        } else {
+                            catalog_fixture(70, "Source", 12)
+                        };
+                        for key in ["bannerImage", "genres", "duration", "source", "studios"] {
+                            detail[key] = json!(null);
+                        }
+                        let edges = if source.starts_with("relation") || source == "primary-left" {
+                            media
+                                .into_iter()
+                                .filter(|m| m["id"] != detail["id"])
+                                .map(|mut m| {
+                                    m["type"] = json!("ANIME");
+                                    json!({"relationType":"SEQUEL","node":m})
+                                })
+                                .collect::<Vec<_>>()
+                        } else {
+                            vec![]
+                        };
+                        detail["relations"] = json!({"edges":edges});
+                        detail["characters"] = json!({"edges":[]});
+                        detail["staff"] = json!({"edges":[]});
+                        json!({"Media":detail})
+                    } else {
+                        return;
+                    };
+                    http.reply_json(200, json!({"data":data})).unwrap();
+                },
+            );
+            return;
+        }
+        let changed_session = matches!(
+            source,
+            "search-switched" | "season-replaced" | "calendar-switched"
+        );
+        let newer_total = matches!(source, "search-left" | "calendar-left");
+        let (dir, runtime, db) = database_fixture();
+        let user = kurisu_core::User {
+            id: 7,
+            offline: true,
+            score_format: Some("POINT_100".into()),
+            ..Default::default()
+        };
+        db.replace_account("fixture", &user).unwrap();
+        let make_entry = |id, episodes| {
+            let mut entry = total_entry("CURRENT", 3);
+            entry.id = Some(id + 100);
+            entry.media_id = id;
+            let media = entry.media.as_mut().unwrap();
+            media.id = id;
+            media.episodes = episodes;
+            entry
+        };
+        let entries = vec![
+            total_entry("COMPLETED", 12),
+            make_entry(72, Some(12)),
+            make_entry(73, Some(12)),
+            make_entry(74, None),
+            make_entry(70, Some(12)),
+        ];
+        for entry in &entries {
+            db.upsert_media(entry.media.as_ref().unwrap()).unwrap();
+            db.upsert_entry(entry).unwrap();
+        }
+        db.0.lock()
+            .execute(
+                "INSERT INTO pending_change (account_id,media_id,payload) VALUES (7,71,?1)",
+                [json!({
+                    "media_id":71, "base":total_entry("CURRENT", 3),
+                    "patch":{"status":"COMPLETED","progress":12,"explicit_completion":{}},
+                    "error":"offline", "conflict":false
+                })
+                .to_string()],
+            )
+            .unwrap();
+        let core = dir.open_core(&runtime);
+        let (view, cx) =
+            tc.add_window_view(|win, cx| Workspace::new_with_session_restore(core, win, cx, false));
+        view.update_in(cx, |w, win, cx| {
+            w.profile = Some(user);
+            w.offline = true;
+            w.list.replace(entries, 0);
+            match source {
+                "search-left" | "search-switched" => {
+                    w.route = super::Route::Search;
+                    w.search.resume = Some(("Series".into(), false));
+                    w.enter_search(win, cx);
+                }
+                "calendar" | "calendar-left" | "calendar-switched" => {
+                    w.route = super::Route::Calendar;
+                    w.enter_calendar(win, cx);
+                }
+                "season" | "season-left" | "season-replaced" => {
+                    w.route = super::Route::Seasons;
+                    w.enter_seasons(win, cx);
+                }
+                "editor" | "editor-closed" => {
+                    w.route = super::Route::MyList;
+                    w.open_editor(70, win, cx);
+                }
+                _ => {
+                    let id = if source == "primary-left" { 71 } else { 70 };
+                    w.route = super::Route::Anime(id);
+                    w.load_detail(id, win, cx);
+                }
+            }
+            if source.ends_with("-left") || source == "editor-closed" || changed_session {
+                let group = match source {
+                    "editor-closed" => "editor-recs",
+                    "search-left" | "search-switched" => "search",
+                    "season-left" | "season-replaced" => "seasons",
+                    "calendar-left" | "calendar-switched" => "calendar",
+                    _ => "detail",
+                };
+                let deadline = Instant::now() + Duration::from_secs(4);
+                while !w.read_aborts[group].iter().all(|job| job.is_finished()) {
+                    assert!(Instant::now() < deadline);
+                    runtime.block_on(async { tokio::time::sleep(Duration::from_millis(1)).await });
+                }
+                assert_eq!(db.get_media(71).unwrap().unwrap().episodes, Some(13));
+                if matches!(source, "search-switched" | "calendar-switched") {
+                    w.profile.as_mut().unwrap().id = 8;
+                } else if source == "season-replaced" {
+                    w.generation += 1;
+                }
+                if newer_total {
+                    let newer = make_entry(72, Some(16));
+                    db.upsert_media(newer.media.as_ref().unwrap()).unwrap();
+                    w.list.apply_one(newer, 0);
+                }
+                if w.editor.is_some() {
+                    w.dismiss_editor(cx);
+                } else {
+                    w.navigate(super::Route::MyList, win, cx);
+                }
+            }
+            if !changed_session && !matches!(source, "editor" | "retry") {
+                w.open_editor(71, win, cx);
+                w.cancel_reads("editor-recs");
+                assert_eq!(
+                    w.editor_inputs.as_ref().unwrap().progress.read(cx).value(),
+                    "12"
+                );
+            }
+        });
+        let wait = |cx: &mut gpui::VisualTestContext| {
+            let deadline = Instant::now() + Duration::from_secs(4);
+            while view.read_with(cx, |w, _| {
+                w.seasons.loading
+                    || w.calendar.loading
+                    || w.list_read.is_some()
+                    || w.route == super::Route::Anime(70)
+                        && (w.detail.loading || w.detail.recommendations_loading)
+                    || source == "editor" && w.editor_recs.is_empty()
+            }) {
+                assert!(Instant::now() < deadline);
+                settle(cx, &runtime);
+            }
+        };
+        cx.run_until_parked();
+        if newer_total {
+            view.read_with(cx, |w, _| {
+                assert_eq!(
+                    w.list.entry(72).unwrap().media.as_ref().unwrap().episodes,
+                    Some(16)
+                );
+                if source == "search-left" {
+                    assert!(w.search.results.is_empty() && w.search.resume.is_some());
+                } else {
+                    assert!(w.calendar.items.is_empty());
+                }
+            });
+        }
+        settle(cx, &runtime);
+        wait(cx);
+        if changed_session {
+            view.read_with(cx, |w, _| {
+                assert_eq!(
+                    w.list.entry(71).unwrap().media.as_ref().unwrap().episodes,
+                    Some(12)
+                );
+                assert_eq!(w.list_request, 0);
+                assert!(w.list.error.is_empty());
+            });
+            return;
+        }
+        if source == "retry" {
+            cx.simulate_accessibility_activation();
+            let retry = accessible_button(cx, "Retry recommendations");
+            click_button(cx, retry);
+            wait(cx);
+        }
+        view.update_in(cx, |w, win, cx| {
+            assert!(w.seasons.error.is_empty(), "{}", w.seasons.error);
+            assert!(w.calendar.error.is_empty(), "{}", w.calendar.error);
+            if source.starts_with("calendar") {
+                assert_eq!(w.calendar.loaded_once, source == "calendar");
+            }
+            assert!(w.list.error.is_empty(), "{}", w.list.error);
+            let entry = w.list.entry(71).unwrap();
+            assert_eq!(entry.status, "COMPLETED");
+            assert_eq!(entry.media.as_ref().unwrap().episodes, Some(13));
+            assert_eq!(entry.progress, 13);
+            assert_eq!(db.get_entry(71).unwrap().unwrap().progress, 13);
+            if !matches!(source, "editor" | "retry") {
+                assert_eq!(
+                    w.editor_inputs.as_ref().unwrap().progress.read(cx).value(),
+                    "13"
+                );
+            }
+            if w.editor.is_some() {
+                w.dismiss_editor(cx);
+            }
+            w.route = super::Route::MyList;
+            let another = if newer_total {
+                (72, Some(16), "16")
+            } else {
+                (72, Some(14), "14")
+            };
+            for (id, total, expected) in [another, (73, None, "3"), (74, Some(13), "13")] {
+                w.open_editor(id, win, cx);
+                w.cancel_reads("editor-recs");
+                assert_eq!(w.editor.as_ref().unwrap().total(), total);
+                w.choose_editor_status("COMPLETED", cx);
+                assert_eq!(
+                    w.editor_inputs.as_ref().unwrap().progress.read(cx).value(),
+                    expected
+                );
+                w.dismiss_editor(cx);
+            }
+        });
+    }
+
+    #[gpui::test]
+    fn editor_title_preserves_dirty_invalid_and_recovered_drafts(cx: &mut gpui::TestAppContext) {
+        let (core, _runtime, _dir) = editor_fixture();
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            Workspace::new_with_session_restore(core, window, cx, false)
+        });
+        view.update_in(cx, |w, window, cx| {
+            let user = kurisu_core::User {
+                id: 7,
+                offline: true,
+                ..Default::default()
+            };
+            w.set_profile(Some(user.clone()), window, cx);
+            for route in [super::Route::Anime(71), super::Route::MyList] {
+                w.route = route.clone();
+                w.list.replace(vec![total_entry("CURRENT", 3)], 0);
+                w.open_editor(71, window, cx);
+                let input = w.editor_inputs.as_ref().unwrap().progress.clone();
+                for raw in ["5", "oops"] {
+                    input.update(cx, |field, cx| field.set_value(raw, cx));
+                    w.open_editor_detail(71, window, cx);
+                    assert_eq!(w.route, route);
+                    assert_eq!(
+                        w.editor_inputs.as_ref().unwrap().progress.read(cx).value(),
+                        raw
+                    );
+                }
+                w.set_profile(None, window, cx);
+                w.set_profile(Some(user.clone()), window, cx);
+                w.open_editor_detail(71, window, cx);
+                assert_eq!(
+                    w.editor_inputs.as_ref().unwrap().progress.read(cx).value(),
+                    "oops"
+                );
+                assert_eq!(w.route, route);
+                w.dismiss_editor(cx);
+            }
+            for action in ["title", "escape", "close"] {
+                w.route = super::Route::MyList;
+                w.list.replace(vec![total_entry("CURRENT", 3)], 0);
+                w.open_editor(71, window, cx);
+                let input = w.editor_inputs.as_ref().unwrap().progress.clone();
+                input.update(cx, |field, cx| field.set_value("5", cx));
+                w.open_editor_detail(71, window, cx);
+                let editor = w.editor.as_ref().unwrap();
+                assert!(editor.show_discard_hint && editor.error.is_empty());
+                input.update(cx, |field, cx| field.set_value("3", cx));
+                match action {
+                    "title" => {
+                        w.open_editor_detail(71, window, cx);
+                        assert!(w.editor.is_none());
+                        assert_eq!(w.route, super::Route::Anime(71));
+                    }
+                    "escape" => {
+                        w.escape_active_modal(window, cx);
+                        assert!(w.editor.is_none());
+                    }
+                    _ => {
+                        w.request_close(super::super::CloseIntent::Window, window, cx);
+                        assert!(w.close_ready && w.barrier_error.is_empty());
+                    }
+                }
+                assert_eq!(w.active_writes, 0);
+            }
+        });
+    }
+
+    fn click(target_node: gpui::accesskit::NodeId) -> gpui::accesskit::ActionRequest {
+        gpui::accesskit::ActionRequest {
+            action: gpui::AccessibleAction::Click,
+            target_tree: gpui::accesskit::TreeId::ROOT,
+            target_node,
+            data: None,
+        }
+    }
+
+    #[gpui::test]
+    fn queued_editor_actions_cannot_save_or_discard_a_reopened_draft(
+        tc: &mut gpui::TestAppContext,
+    ) {
+        let (core, _runtime, _dir) = editor_fixture();
+        let (view, cx) =
+            tc.add_window_view(|win, cx| Workspace::new_with_session_restore(core, win, cx, false));
+        view.update_in(cx, |w, win, cx| {
+            w.profile = Some(kurisu_core::User {
+                id: 7,
+                ..Default::default()
+            });
+            w.list.replace(vec![total_entry("CURRENT", 3)], 0);
+            w.open_editor(71, win, cx);
+        });
+        cx.simulate_accessibility_activation();
+        let actions = |cx: &mut gpui::VisualTestContext| {
+            cx.run_until_parked();
+            let tree = cx.take_accessibility_tree_update().unwrap();
+            ["Save", "Cancel"].map(|label| {
+                tree.nodes
+                    .iter()
+                    .find(|(_, node)| node.label() == Some(label))
+                    .unwrap()
+                    .0
+            })
+        };
+        let mut previous = actions(cx);
+        for (index, stale) in [(0, true), (1, true), (1, false), (0, false)] {
+            view.update_in(cx, |w, win, cx| {
+                w.dismiss_editor(cx);
+                w.open_editor(71, win, cx);
+                w.editor_inputs
+                    .as_ref()
+                    .unwrap()
+                    .progress
+                    .update(cx, |field, cx| field.set_value("4", cx));
+            });
+            let current = actions(cx);
+            cx.simulate_accessibility_action(click(if stale {
+                previous[index]
+            } else {
+                current[index]
+            }));
+            view.read_with(cx, |w, cx| {
+                assert_eq!(w.active_writes, usize::from(!stale && index == 0));
+                assert_eq!(w.editor.is_some(), stale || index == 0);
+                if stale {
+                    assert_eq!(
+                        w.editor_inputs.as_ref().unwrap().progress.read(cx).value(),
+                        "4"
+                    );
+                }
+            });
+            previous = current;
+        }
+    }
+
+    #[gpui::test]
+    fn queued_remove_clicks_require_a_fresh_confirmation(cx: &mut gpui::TestAppContext) {
+        let (core, _runtime, _dir) = editor_fixture();
+        let (view, cx) =
+            cx.add_window_view(|win, cx| Workspace::new_with_session_restore(core, win, cx, false));
+        view.update_in(cx, |w, win, cx| {
+            w.profile = Some(kurisu_core::User {
+                id: 7,
+                ..Default::default()
+            });
+            w.list.replace(vec![total_entry("CURRENT", 3)], 0);
+            w.open_editor(71, win, cx);
+        });
+        cx.simulate_accessibility_activation();
+        cx.run_until_parked();
+        let node = |cx: &mut gpui::VisualTestContext, label: &str| {
+            cx.take_accessibility_tree_update()
+                .unwrap()
+                .nodes
+                .into_iter()
+                .find(|(_, n)| n.label() == Some(label))
+                .unwrap()
+                .0
+        };
+        let remove = node(cx, "Remove from list");
+        cx.queue_accessibility_action(click(remove));
+        cx.queue_accessibility_action(click(remove));
+        cx.run_until_parked();
+        view.read_with(cx, |w, _| {
+            assert!(w.editor.as_ref().unwrap().confirming_delete);
+            assert_eq!(w.active_writes, 0);
+        });
+        let confirm = node(cx, "Confirm remove");
+        assert_ne!(remove, confirm);
+        cx.simulate_accessibility_action(click(confirm));
+        view.read_with(cx, |w, _| {
+            assert_eq!(w.active_writes, 1);
+            assert!(w.progress.deleting(w.generation, 71));
+        });
+    }
+
+    #[gpui::test]
+    fn accessibility_adds_recommendations_clipped_on_either_edge(cx: &mut gpui::TestAppContext) {
+        use gpui::{point, px, size};
+        let (core, _runtime, _dir) = editor_fixture();
+        let (view, cx) =
+            cx.add_window_view(|win, cx| Workspace::new_with_session_restore(core, win, cx, false));
+        cx.simulate_resize(size(px(1100.), px(1200.)));
+        view.update_in(cx, |w, win, cx| {
+            w.profile = Some(kurisu_core::User {
+                id: 7,
+                ..Default::default()
+            });
+            w.list.replace(vec![total_entry("CURRENT", 3)], 0);
+            w.open_editor(71, win, cx);
+            w.editor_recs = (1..=8)
+                .map(|id| Media {
+                    id,
+                    title_english: Some(format!("Rec {id}")),
+                    ..Default::default()
+                })
+                .collect();
+            cx.notify();
+        });
+        cx.simulate_accessibility_activation();
+        cx.run_until_parked();
+        let strip = cx.debug_bounds("editor-recommendations").unwrap();
+        for id in [5, 1] {
+            if id == 1 {
+                cx.simulate_event(gpui::ScrollEvent {
+                    position: strip.center(),
+                    delta: gpui::ScrollDelta::Pixels(point(px(-70.), px(0.))),
+                    ..Default::default()
+                });
+                cx.run_until_parked();
+            }
+            let card = cx
+                .debug_bounds(if id == 1 {
+                    "editor-rec-1"
+                } else {
+                    "editor-rec-5"
+                })
+                .unwrap();
+            assert!(card.left() < strip.right() && card.right() > strip.left());
+            assert!(
+                card.center().x < strip.left() || card.center().x > strip.right(),
+                "{card:?} / {strip:?}"
+            );
+            let tree = cx.take_accessibility_tree_update().unwrap();
+            let target = tree
+                .nodes
+                .iter()
+                .find(|(_, n)| {
+                    n.label()
+                        .is_some_and(|label| label.starts_with(&format!("Rec {id} ")))
+                        && !n.is_disabled()
+                })
+                .unwrap()
+                .0;
+            cx.simulate_accessibility_action(click(target));
+            view.read_with(cx, |w, _| assert!(w.editor_adding.contains(&id)));
         }
     }
 
@@ -1886,6 +2785,7 @@ mod tests {
             w.open_editor(71, window, cx);
             let progress = w.editor_inputs.as_ref().unwrap().progress.clone();
             progress.update(cx, |input, cx| {
+                window.focus(&gpui::Focusable::focus_handle(input, cx), cx);
                 input.replace_text_in_range(Some(0..2), "-", window, cx)
             });
             w.choose_editor_status("PAUSED", cx);

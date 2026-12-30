@@ -13,7 +13,7 @@ use std::{
 };
 
 use gpui::{AssetSource, SharedString};
-use kurisu_core::Platform;
+use kurisu_core::{Platform, ProfileWait};
 use reqwest::Url;
 
 mod profile_init;
@@ -288,6 +288,14 @@ fn permitted_open_url(raw: &str) -> bool {
 }
 
 pub fn data_dir(argument: Option<PathBuf>) -> Result<PathBuf, String> {
+    prepare_data_dir(argument, &ProfileWait::new(Arc::default()))
+}
+
+pub(crate) fn prepare_data_dir(
+    argument: Option<PathBuf>,
+    wait: &ProfileWait,
+) -> Result<PathBuf, String> {
+    wait.check()?;
     let path = match argument {
         Some(path) => path,
         None => directories::ProjectDirs::from("", "CateDesu", "kurisu-native")
@@ -302,7 +310,7 @@ pub fn data_dir(argument: Option<PathBuf>) -> Result<PathBuf, String> {
     }
     let path = path.canonicalize().map_err(|error| error.to_string())?;
     reject_forbidden(&path)?;
-    let _initialization = profile_init::lock_destination(&path)?;
+    let _initialization = profile_init::lock_destination(&path, wait)?;
     profile_init::recover(&path)?;
     if !has_native_profile_unlocked(&path)? {
         sync_parent(&path)?;
@@ -361,24 +369,29 @@ fn sync_parent(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-pub(crate) fn has_native_profile(path: &Path) -> Result<bool, String> {
+pub(crate) fn has_native_profile(path: &Path, wait: &ProfileWait) -> Result<bool, String> {
     validate_profile_path(path)?;
     if !path_present(path)? {
         return Ok(false);
     }
-    let _initialization = profile_init::lock_destination(path)?;
+    let _initialization = profile_init::lock_destination(path, wait)?;
     profile_init::recover(path)?;
     has_native_profile_unlocked(path)
+}
+
+const MARKER_CONTENT: &[u8] = b"kurisu-native-v1\n";
+
+fn profile_record_matches(path: &Path, expected: &[u8]) -> Result<bool, String> {
+    let metadata = std::fs::metadata(path).map_err(|error| error.to_string())?;
+    Ok(metadata.is_file()
+        && metadata.len() == expected.len() as u64
+        && std::fs::read(path).map_err(|error| error.to_string())? == expected)
 }
 
 fn has_native_profile_unlocked(path: &Path) -> Result<bool, String> {
     let marker = path.join(".kurisu-native-profile");
     if path_present(&marker)? {
-        let metadata = std::fs::metadata(&marker).map_err(|error| error.to_string())?;
-        if !metadata.is_file()
-            || metadata.len() != b"kurisu-native-v1\n".len() as u64
-            || std::fs::read(&marker).map_err(|error| error.to_string())? != b"kurisu-native-v1\n"
-        {
+        if !profile_record_matches(&marker, MARKER_CONTENT)? {
             return Err(format!(
                 "The native profile marker is damaged. Keep this profile for recovery: {}",
                 path.display()
@@ -522,7 +535,6 @@ const INSTANCE_LOCK: &str = ".kurisu-native.lock";
 const INSTANCE_ENDPOINT: &str = ".kurisu-native.endpoint";
 #[cfg(not(windows))]
 const INSTANCE_ENDPOINT: &str = INSTANCE_LOCK;
-const ACTIVATION_WAIT: Duration = Duration::from_secs(1);
 const MAX_PENDING_ACTIVATIONS: usize = 32;
 const ACTIVATION_DECLINED: &[u8; 16] = b"request declined";
 
@@ -582,13 +594,21 @@ fn read_activation_endpoint(path: &Path) -> Option<(u16, String)> {
 
 impl InstanceGuard {
     pub fn acquire(path: &Path) -> Result<Self, InstanceError> {
+        Self::acquire_with_wait(path, &ProfileWait::new(Arc::default()))
+    }
+
+    pub(crate) fn acquire_with_wait(
+        path: &Path,
+        wait: &ProfileWait,
+    ) -> Result<Self, InstanceError> {
         let mut hash = std::collections::hash_map::DefaultHasher::new();
         path.hash(&mut hash);
         let profile_id = format!("{:016x}", hash.finish());
         let profile_lock =
             open_instance_file(&path.join(INSTANCE_LOCK), true).map_err(InstanceError::Open)?;
-        let deadline = Instant::now() + ACTIVATION_WAIT;
+        let deadline = wait.deadline();
         loop {
+            wait.check().map_err(InstanceError::Open)?;
             match profile_lock.try_lock() {
                 Ok(()) => break,
                 Err(TryLockError::Error(error)) => {
@@ -600,7 +620,7 @@ impl InstanceGuard {
                 return Err(InstanceError::Occupied);
             }
             if let Some((port, secret)) = read_activation_endpoint(path)
-                && let Some(reply) = activate_instance_at(port, &profile_id, &secret, deadline)
+                && let Some(reply) = activate_instance_at(port, &profile_id, &secret, wait)
             {
                 return Err(reply);
             }
@@ -718,7 +738,7 @@ impl InstanceGuard {
 
     #[cfg(test)]
     pub(crate) fn wait_for_pending_activations(&self, count: usize) {
-        let deadline = Instant::now() + ACTIVATION_WAIT;
+        let deadline = Instant::now() + ProfileWait::TIMEOUT;
         loop {
             let pending = self.activation.lock().unwrap().pending.len();
             if pending >= count {
@@ -744,8 +764,9 @@ fn activate_instance_at(
     port: u16,
     profile_id: &str,
     secret: &str,
-    deadline: Instant,
+    wait: &ProfileWait,
 ) -> Option<InstanceError> {
+    let deadline = wait.deadline();
     let timeout = || {
         let remaining = deadline.saturating_duration_since(Instant::now());
         (!remaining.is_zero()).then_some(remaining.min(Duration::from_millis(250)))
@@ -757,18 +778,29 @@ fn activate_instance_at(
     let mut reply = [0u8; 16];
     let mut remaining = &mut reply[..];
     while !remaining.is_empty() {
+        wait.check().ok()?;
         let remaining_time = deadline.saturating_duration_since(Instant::now());
         if remaining_time.is_zero() {
             return None;
         }
         stream
-            .set_read_timeout(Some(remaining_time.min(Duration::from_millis(400))))
+            .set_read_timeout(Some(remaining_time.min(Duration::from_millis(50))))
             .ok()?;
-        let count = stream.read(remaining).ok()?;
-        if count == 0 {
-            return None;
+        match stream.read(remaining) {
+            Ok(0) => return None,
+            Ok(count) => remaining = &mut remaining[count..],
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock
+                        | std::io::ErrorKind::TimedOut
+                        | std::io::ErrorKind::Interrupted
+                ) =>
+            {
+                continue;
+            }
+            Err(_) => return None,
         }
-        remaining = &mut remaining[count..];
     }
     if reply == profile_id.as_bytes() {
         Some(InstanceError::Activated)
@@ -907,6 +939,49 @@ mod tests {
         assert!(!permitted_open_url(
             "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567\n"
         ));
+    }
+
+    #[test]
+    fn delayed_decline_uses_one_connection_and_preserves_partial_reply() {
+        let profile = TestProfile::new("delayed-decline");
+        let _owner = InstanceGuard::acquire(&profile.0).unwrap();
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let secret = activation_secret();
+        let mut endpoint = open_instance_file(&profile.0.join(INSTANCE_ENDPOINT), true).unwrap();
+        writeln!(endpoint, "{port}:{secret}").unwrap();
+        drop(endpoint);
+        thread::scope(|scope| {
+            let contender = scope.spawn(|| InstanceGuard::acquire(&profile.0));
+            let deadline = Instant::now() + ProfileWait::TIMEOUT;
+            let mut stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        assert!(Instant::now() < deadline);
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                    Err(error) => panic!("{error}"),
+                }
+            };
+            stream.set_nonblocking(false).unwrap();
+            stream.set_read_timeout(Some(ProfileWait::TIMEOUT)).unwrap();
+            let mut token = [0; 32];
+            stream.read_exact(&mut token).unwrap();
+            assert_eq!(token, secret.as_bytes());
+            stream.write_all(&ACTIVATION_DECLINED[..4]).unwrap();
+            thread::sleep(Duration::from_millis(460));
+            stream.write_all(&ACTIVATION_DECLINED[4..]).unwrap();
+            assert!(matches!(
+                contender.join().unwrap(),
+                Err(InstanceError::Declined)
+            ));
+            assert_eq!(
+                listener.accept().unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+        });
     }
 
     #[test]

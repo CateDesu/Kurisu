@@ -51,6 +51,7 @@ use gpui_wgpu::{CompositorGpuHint, WgpuRenderer, WgpuSurfaceConfig, wgpu};
 pub(crate) struct Callbacks {
     request_frame: Option<Box<dyn FnMut(RequestFrameOptions)>>,
     input: Option<Box<dyn FnMut(gpui::PlatformInput) -> gpui::DispatchEventResult>>,
+    before_ime: Option<Box<dyn FnMut()>>,
     active_status_change: Option<Box<dyn FnMut(bool)>>,
     visibility_change: Option<Box<dyn FnMut(WindowVisibility)>>,
     hover_status_change: Option<Box<dyn FnMut(bool)>>,
@@ -1497,6 +1498,11 @@ impl WaylandWindowStatePtr {
         if self.is_blocked() {
             return;
         }
+        let callback = self.callbacks.borrow_mut().before_ime.take();
+        if let Some(mut refresh) = callback {
+            refresh();
+            self.callbacks.borrow_mut().before_ime = Some(refresh);
+        }
         let mut state = self.state.borrow_mut();
         if let Some(mut input_handler) = state.input_handler.take() {
             drop(state);
@@ -1516,7 +1522,10 @@ impl WaylandWindowStatePtr {
                     }
                 }
             }
-            self.state.borrow_mut().input_handler = Some(input_handler);
+            self.state
+                .borrow_mut()
+                .input_handler
+                .get_or_insert(input_handler);
         }
     }
 
@@ -2058,6 +2067,10 @@ impl PlatformWindow for WaylandWindow {
 
     fn on_input(&self, callback: Box<dyn FnMut(PlatformInput) -> gpui::DispatchEventResult>) {
         self.0.callbacks.borrow_mut().input = Some(callback);
+    }
+
+    fn on_before_ime(&self, callback: Box<dyn FnMut()>) {
+        self.0.callbacks.borrow_mut().before_ime = Some(callback);
     }
 
     fn on_active_status_change(&self, callback: Box<dyn FnMut(bool)>) {

@@ -31,6 +31,8 @@ class NotificationTests(unittest.TestCase):
         self.image_failures = 0
         self.image = PNG
         self.post_status = 200
+        self.post_count = 0
+        self.post_body = b'{"id":"123456789012345678"}'
         self.metadata = '<meta content="/image.png?a=1&amp;b=2" property="og:image">'
         test = self
 
@@ -51,6 +53,7 @@ class NotificationTests(unittest.TestCase):
                 self.wfile.write(body)
 
             def do_POST(self):
+                test.post_count += 1
                 test.post_path = self.path
                 test.post = BytesParser(policy=default).parsebytes(
                     f"Content-Type: {self.headers['Content-Type']}\r\n\r\n".encode()
@@ -58,7 +61,7 @@ class NotificationTests(unittest.TestCase):
                 )
                 self.send_response(test.post_status)
                 self.end_headers()
-                self.wfile.write(b'{"id":"test-message"}')
+                self.wfile.write(test.post_body)
 
             def log_message(self, *_args):
                 pass
@@ -116,6 +119,21 @@ class NotificationTests(unittest.TestCase):
         with self.assertRaises(subprocess.CalledProcessError):
             self.run_workflow_post(webhook=self.url + "/webhook")
         self.assertEqual(self.post_path, "/webhook?wait=true")
+
+    def test_uncertain_acknowledgement_fails_without_resubmission(self):
+        for status, body in [(302, self.post_body), (204, b""), (200, b""), (200, b"{"),
+                             (200, b"{}"), (200, b'{"id":"invalid"}'), (200, b'{"id":null}')]:
+            with self.subTest(status=status, body=body):
+                self.post_status, self.post_body = status, body
+                before = self.post_count
+                with self.assertRaises(subprocess.CalledProcessError) as failed:
+                    self.run_workflow_post()
+                self.assertIn(b"Check the channel", failed.exception.stderr)
+                self.assertEqual(self.post_count, before + 1)
+
+    def test_confirmed_message_is_sent_once(self):
+        self.run_workflow_post()
+        self.assertEqual(self.post_count, 1)
 
     def test_preview_generation_can_recover_before_posting(self):
         self.image_failures = 1

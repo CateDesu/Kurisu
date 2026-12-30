@@ -227,6 +227,8 @@ fn score_in_format(score: Option<f64>, score_format: Option<&str>) -> Option<f64
 struct RateBudget {
     remaining: Option<u64>,
     reset_at: Option<i64>,
+    exhausted_until: Option<tokio::time::Instant>,
+    retry_at: Option<tokio::time::Instant>,
 }
 
 /// Clone before awaiting so no mutex guard crosses an await.
@@ -358,33 +360,52 @@ impl AniList {
             return;
         }
         let mut b = self.rate.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(r) = remaining {
-            b.remaining = Some(r);
+        let now = chrono::Utc::now().timestamp();
+        if reset_at.is_some_and(|reset| !(0..65).contains(&reset.saturating_sub(now))) {
+            return;
         }
-        if let Some(t) = reset_at {
-            b.reset_at = Some(t);
+        let exhausted = b.reset_at.filter(|_| b.remaining == Some(0));
+        match (b.reset_at.filter(|reset| *reset >= now), reset_at) {
+            (Some(current), Some(reset)) if reset < current => {}
+            (Some(current), reset) if reset.is_none_or(|reset| reset == current) => {
+                if let Some(count) = remaining {
+                    b.remaining = Some(b.remaining.map_or(count, |old| old.min(count)));
+                }
+            }
+            _ => {
+                b.reset_at = reset_at;
+                b.remaining = remaining;
+            }
+        }
+        if let Some(reset) = b
+            .reset_at
+            .filter(|_| b.remaining == Some(0) && b.reset_at != exhausted)
+        {
+            let wait = reset.saturating_sub(now).saturating_add(1).clamp(1, 65);
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(wait as u64);
+            b.exhausted_until = b.exhausted_until.max(Some(deadline));
         }
     }
 
+    fn note_retry_after(&self, seconds: u64) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(seconds.min(65));
+        let mut budget = self.rate.lock().unwrap_or_else(|e| e.into_inner());
+        budget.retry_at = budget.retry_at.max(Some(deadline));
+    }
+
     async fn wait_for_budget(&self) {
-        let (remaining, reset_at) = {
-            let b = self.rate.lock().unwrap_or_else(|e| e.into_inner());
-            (b.remaining, b.reset_at)
-        };
-        if remaining != Some(0) {
-            return;
+        loop {
+            let deadline = {
+                let budget = self.rate.lock().unwrap_or_else(|e| e.into_inner());
+                budget.retry_at.max(budget.exhausted_until)
+            };
+            let Some(deadline) =
+                deadline.filter(|deadline| *deadline > tokio::time::Instant::now())
+            else {
+                return;
+            };
+            tokio::time::sleep_until(deadline).await;
         }
-        let Some(reset) = reset_at else { return };
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0);
-        let wait = reset.saturating_sub(now).saturating_add(1);
-        if wait <= 0 || wait > 65 {
-            return;
-        }
-        log::info!("AniList rate window exhausted, waiting {wait}s for the reset");
-        tokio::time::sleep(Duration::from_secs(wait as u64)).await;
     }
 
     pub(crate) fn for_intent(
@@ -488,10 +509,9 @@ impl AniList {
                         Some(reset.saturating_sub(now).saturating_add(1).max(1) as u64)
                     })
                     .unwrap_or(1);
+                self.note_retry_after(wait);
                 if retries < 2 && wait <= 65 {
                     retries += 1;
-                    self.until_replaced(tokio::time::sleep(Duration::from_secs(wait)))
-                        .await?;
                     continue;
                 }
                 return Err(ApiError::new(
@@ -667,7 +687,13 @@ impl AniList {
         })
     }
 
-    pub async fn search_page(&self, query: &str, page: i64, per_page: i64) -> Result<SearchPage> {
+    pub async fn search_page(
+        &self,
+        query: &str,
+        page: i64,
+        per_page: i64,
+        accepted_ids: &[i64],
+    ) -> Result<SearchPage> {
         #[derive(Deserialize)]
         struct R {
             #[serde(rename = "Page")]
@@ -682,11 +708,12 @@ impl AniList {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
         struct PageInfo {
+            current_page: Option<i64>,
             has_next_page: bool,
         }
         let q = "query ($search: String!, $page: Int!, $perPage: Int!) {
             Page(page: $page, perPage: $perPage) {
-                pageInfo { hasNextPage }
+                pageInfo { currentPage hasNextPage }
                 media(search: $search, type: ANIME, sort: SEARCH_MATCH) {
                     id idMal title { romaji english native }
                     coverImage { medium large }
@@ -701,8 +728,12 @@ impl AniList {
                 serde_json::json!({ "search": query, "page": page, "perPage": per_page }),
             )
             .await?;
+        anyhow::ensure!(
+            r.page.page_info.current_page == Some(page),
+            "AniList returned the wrong search page. Try again later."
+        );
         let has_next_page = r.page.page_info.has_next_page;
-        let expected_items = has_next_page || !r.page.media.is_empty();
+        let expected_items = page > 1 || has_next_page || !r.page.media.is_empty();
         let items: Vec<_> = r
             .page
             .media
@@ -714,6 +745,10 @@ impl AniList {
         anyhow::ensure!(
             !expected_items || !items.is_empty(),
             "AniList returned an incomplete search page. Try again later."
+        );
+        anyhow::ensure!(
+            page == 1 || items.iter().any(|item| !accepted_ids.contains(&item.id)),
+            "AniList repeated a search page. Try again later."
         );
         Ok(SearchPage {
             items,
@@ -737,11 +772,12 @@ impl AniList {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
         struct PageInfo {
+            current_page: Option<i64>,
             has_next_page: Option<bool>,
         }
         let q = "query ($season: MediaSeason!, $year: Int!, $page: Int!) {
             Page(page: $page, perPage: 50) {
-                pageInfo { hasNextPage }
+                pageInfo { currentPage hasNextPage }
                 media(season: $season, seasonYear: $year, type: ANIME, isAdult: false, sort: POPULARITY_DESC) {
                     id idMal title { romaji english native }
                     coverImage { medium large }
@@ -768,23 +804,30 @@ impl AniList {
                 .page
                 .media
                 .ok_or_else(|| anyhow!("AniList returned unavailable season media"))?;
-            has_next = r
+            let info = r
                 .page
                 .page_info
-                .and_then(|p| p.has_next_page)
+                .ok_or_else(|| anyhow!("AniList returned no season page information"))?;
+            anyhow::ensure!(
+                info.current_page == Some(page),
+                "AniList returned the wrong season page. Try again later."
+            );
+            has_next = info
+                .has_next_page
                 .ok_or_else(|| anyhow!("AniList returned a null pageInfo.hasNextPage"))?;
             let expected_items = !media.is_empty() || page > 1 || has_next;
-            let mut media = media.into_iter().flatten().filter(|m| m.id > 0).peekable();
-            if media.peek().is_none() && expected_items {
-                anyhow::bail!(
-                    "AniList stopped returning entries during this season. Try again later."
-                );
-            }
-            for m in media {
-                if seen.insert(m.id) {
-                    out.push(Media::from(m));
-                }
-            }
+            let before = out.len();
+            out.extend(
+                media
+                    .into_iter()
+                    .flatten()
+                    .filter(|m| m.id > 0 && seen.insert(m.id))
+                    .map(Media::from),
+            );
+            anyhow::ensure!(
+                !expected_items || out.len() > before,
+                "AniList stopped returning new entries during this season. Try again later."
+            );
             if !has_next {
                 break;
             }
@@ -825,15 +868,23 @@ impl AniList {
         let r: R = self
             .gql(q, serde_json::json!({ "mediaId": media_id }))
             .await?;
-        Ok(r.page
+        let rows = r
+            .page
             .recommendations
-            .ok_or_else(|| anyhow!("AniList returned unavailable recommendations"))?
+            .ok_or_else(|| anyhow!("AniList returned unavailable recommendations"))?;
+        let expected_items = !rows.is_empty();
+        let items: Vec<_> = rows
             .into_iter()
             .flatten()
             .filter_map(|rec| rec.media_recommendation)
             .filter(|media| media.id > 0)
             .map(Media::from)
-            .collect())
+            .collect();
+        anyhow::ensure!(
+            !expected_items || !items.is_empty(),
+            "AniList returned incomplete recommendations. Try again later."
+        );
+        Ok(items)
     }
 
     pub async fn media_by_id(&self, id: i64) -> Result<Media> {
@@ -2460,6 +2511,24 @@ fn percent_decode(s: &str) -> String {
 
 pub type OAuthReceiver = oneshot::Receiver<Result<String, String>>;
 
+const MAX_CODE_BYTES: usize = 8192;
+const MAX_EXCHANGE_BODY_BYTES: usize = 16_384;
+// Allow every code byte to be escaped as %XX, plus state and HTTP framing.
+const MAX_CALLBACK_LINE: u64 = (MAX_CODE_BYTES * 3 + 512) as u64;
+
+async fn callback_path(sock: &mut tokio::net::TcpStream) -> Option<String> {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+    let mut line = String::new();
+    let mut reader = BufReader::new(sock.take(MAX_CALLBACK_LINE));
+    tokio::time::timeout(Duration::from_secs(10), reader.read_line(&mut line))
+        .await
+        .ok()?
+        .ok()?;
+    let request = line.strip_suffix("\r\n")?.strip_prefix("GET ")?;
+    let (path, version) = request.split_once(' ')?;
+    matches!(version, "HTTP/1.0" | "HTTP/1.1").then(|| path.to_owned())
+}
+
 /// Pass zero to bind an available callback port.
 pub fn start_callback_server_on(port: u16) -> Result<(String, u16, OAuthReceiver)> {
     let state = random_state()?;
@@ -2519,35 +2588,10 @@ pub fn start_callback_server_on(port: u16) -> Result<(String, u16, OAuthReceiver
                         let outcome_tx = outcome_tx.clone();
                         tokio::spawn(async move {
                             let _permit = permit;
-                            use tokio::io::{AsyncReadExt, AsyncWriteExt};
-                            // Bound each connection so browser preconnects cannot stall login.
-                            let mut buf = [0u8; 8192];
-                            let mut n = 0;
-                            let read_headers = async {
-                                loop {
-                                    match sock.read(&mut buf[n..]).await {
-                                        Ok(0) | Err(_) => break,
-                                        Ok(r) => {
-                                            n += r;
-                                            if n == buf.len()
-                                                || buf[..n].windows(4).any(|w| w == b"\r\n\r\n")
-                                            {
-                                                break;
-                                            }
-                                        }
-                                    }
-                                }
-                            };
-                            let _ = tokio::time::timeout(Duration::from_secs(10), read_headers).await;
-                            if n == 0 {
+                            use tokio::io::AsyncWriteExt;
+                            let Some(path) = callback_path(&mut sock).await else {
                                 return;
-                            }
-                            let req = String::from_utf8_lossy(&buf[..n]);
-                            let path = req
-                                .lines()
-                                .next()
-                                .and_then(|l| l.split_whitespace().nth(1))
-                                .unwrap_or("");
+                            };
                             let query = path.split_once('?').map(|(_, q)| q).unwrap_or("");
                             let param = |k: &str| -> Option<String> {
                                 query.split('&').find_map(|kv| {
@@ -2565,8 +2609,14 @@ pub fn start_callback_server_on(port: u16) -> Result<(String, u16, OAuthReceiver
                                     log::warn!("OAuth callback: AniList denied access: {}", clip_for_log(&msg));
                                     (Some(Err(format!("AniList authorization failed: {}", clip_for_log(&msg)))), ERR_HTML)
                                 } else if let Some(code) = param("code") {
-                                    if code.trim().is_empty() {
+                                    if code.is_empty() {
                                         (Some(Err("AniList returned an empty authorization code.".into())), ERR_HTML)
+                                    } else if code.len() > MAX_CODE_BYTES
+                                        || serde_json::json!({"code": code}).to_string().len() > MAX_EXCHANGE_BODY_BYTES
+                                    {
+                                        (Some(Err("AniList returned an authorization code that is too long.".into())), ERR_HTML)
+                                    } else if !code.bytes().all(|byte| byte.is_ascii_graphic()) {
+                                        (Some(Err("AniList returned an invalid authorization code.".into())), ERR_HTML)
                                     } else {
                                         (Some(Ok(code)), OK_HTML)
                                     }
@@ -2837,6 +2887,119 @@ mod feature_tests {
     use serde_json::json;
 
     #[tokio::test]
+    async fn delayed_rate_headers_cannot_reopen_an_exhausted_window() {
+        let (api, mut requests) = mock_api(vec![(
+            200,
+            json!({"data":{"Viewer":{"id":7,"name":"Tester"}}}),
+        )])
+        .await;
+        let delayed = api.clone();
+        let reset = chrono::Utc::now().timestamp() + 10;
+        let headers = |remaining: u64, reset: i64| {
+            let mut headers = reqwest::header::HeaderMap::new();
+            headers.insert(
+                "x-ratelimit-remaining",
+                remaining.to_string().parse().unwrap(),
+            );
+            headers.insert("x-ratelimit-reset", reset.to_string().parse().unwrap());
+            headers
+        };
+        api.note_rate_headers(&headers(0, reset));
+        delayed.note_rate_headers(&headers(1, reset));
+        delayed.note_rate_headers(&headers(9, reset - 1));
+        let third = api.clone();
+        let mut next = Box::pin(third.viewer());
+        assert!(tokio::time::timeout(Duration::from_millis(50), &mut next)
+            .await
+            .is_err());
+        assert!(requests.try_recv().is_err());
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(11)).await;
+        tokio::time::resume();
+        assert_eq!(next.await.unwrap().id, 7);
+        assert!(requests.try_recv().is_ok());
+        api.note_retry_after(10);
+        delayed.note_rate_headers(&headers(8, reset + 1));
+        let budget = api.rate.lock().unwrap();
+        assert_eq!(
+            (budget.remaining, budget.reset_at),
+            (Some(8), Some(reset + 1))
+        );
+        assert!(budget.retry_at.is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn waking_clone_rechecks_exhaustion_received_during_retry_after() {
+        use tokio::time::{advance, Instant};
+        let api = AniList::new();
+        api.note_retry_after(5);
+        let clone = api.clone();
+        let waiter = tokio::spawn(async move { clone.wait_for_budget().await });
+        tokio::task::yield_now().await;
+        advance(Duration::from_secs(2)).await;
+        let mut headers = reqwest::header::HeaderMap::new();
+        let reset = chrono::Utc::now().timestamp() + 10;
+        headers.insert("x-ratelimit-reset", reset.to_string().parse().unwrap());
+        headers.insert("x-ratelimit-remaining", "0".parse().unwrap());
+        api.note_rate_headers(&headers);
+        let deadline = api.rate.lock().unwrap().exhausted_until.unwrap();
+        advance(Duration::from_secs(4)).await;
+        tokio::task::yield_now().await;
+        assert!(!waiter.is_finished());
+        api.note_rate_headers(&headers);
+        assert_eq!(api.rate.lock().unwrap().exhausted_until, Some(deadline));
+        waiter.await.unwrap();
+        assert!(Instant::now() >= deadline);
+    }
+
+    #[tokio::test]
+    async fn retry_after_survives_cancellation_and_throttles_a_clone() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::time::{advance, pause, Instant};
+
+        let (api, mut requests) = mock_api(vec![(
+            200,
+            json!({"data":{"Viewer":{"id":7,"name":"Tester"}}}),
+        )])
+        .await;
+        let (intent, _) = tokio::sync::watch::channel(0);
+        let mut limited = api.for_intent(&intent, 0);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        limited.endpoint = Some(format!("http://{}", listener.local_addr().unwrap()));
+        let start = Instant::now();
+        let task = tokio::spawn(async move { limited.viewer().await });
+        let (mut socket, _) = listener.accept().await.unwrap();
+        assert!(socket.read(&mut [0; 4096]).await.unwrap() > 0);
+        socket.write_all(b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 10\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+        let deadline = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Some(deadline) = api.rate.lock().unwrap().retry_at {
+                    break deadline;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(deadline >= start + Duration::from_secs(10));
+        intent.send_replace(1);
+        assert!(task.await.unwrap().unwrap_err().is::<UnsentRequest>());
+        api.note_retry_after(1);
+        assert_eq!(api.rate.lock().unwrap().retry_at, Some(deadline));
+        let clone = api.clone();
+        let mut next = Box::pin(clone.viewer());
+        assert!(tokio::time::timeout(Duration::from_millis(50), &mut next)
+            .await
+            .is_err());
+        assert!(requests.try_recv().is_err());
+        pause();
+        advance(Duration::from_secs(10)).await;
+        tokio::time::resume();
+        assert_eq!(next.await.unwrap().id, 7);
+        assert!(requests.try_recv().is_ok());
+    }
+
+    #[tokio::test]
     async fn reflected_credentials_are_redacted_without_changing_error_classification() {
         const TOKEN: &str = "synthetic-secret-canary";
         for (status, body, from_json, auth, retry) in [
@@ -2891,7 +3054,7 @@ mod feature_tests {
     async fn unavailable_discovery_results_are_not_empty_results() {
         for field in ["media", "recommendations"] {
             for available in [None, Some(json!(null))] {
-                let mut page = json!({"pageInfo":{"hasNextPage":false}});
+                let mut page = json!({"pageInfo":{"currentPage":1,"hasNextPage":false}});
                 if let Some(value) = available {
                     page[field] = value;
                 }
@@ -2906,13 +3069,183 @@ mod feature_tests {
         let (api, _) = mock_api(vec![(
             200,
             json!({"data":{"Page":{
-                "pageInfo":{"hasNextPage":false},"media":[]
+                "pageInfo":{"currentPage":1,"hasNextPage":false},"media":[]
             }}}),
         )])
         .await;
         assert!(api.season_all("FALL", 2026).await.unwrap().is_empty());
         let (api, _) = mock_api(vec![(200, json!({"data":{"Page":{"recommendations":[]}}}))]).await;
         assert!(api.recommendations(1).await.unwrap().is_empty());
+        for rows in [
+            json!([null, null]),
+            json!([{}, {"mediaRecommendation":null}]),
+            json!([{"mediaRecommendation":mock_media(0)}, {"mediaRecommendation":mock_media(-1)}]),
+        ] {
+            let (api, _) = mock_api(vec![(
+                200,
+                json!({"data":{"Page":{"recommendations":rows}}}),
+            )])
+            .await;
+            assert!(api.recommendations(1).await.is_err());
+        }
+        let mixed = json!([null, {}, {"mediaRecommendation":mock_media(-1)}, {"mediaRecommendation":mock_media(11)}]);
+        let (api, _) = mock_api(vec![(
+            200,
+            json!({"data":{"Page":{"recommendations":mixed}}}),
+        )])
+        .await;
+        let items = api.recommendations(1).await.unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].id, 11);
+    }
+
+    #[tokio::test]
+    async fn discovery_rejects_wrong_and_duplicate_terminal_pages_without_losing_retry() {
+        let page = |number, id, more| {
+            (
+                200,
+                json!({"data":{"Page":{
+                    "pageInfo":{"currentPage":number,"hasNextPage":more},"media":[mock_media(id)]
+                }}}),
+            )
+        };
+        let first = page(1, 11, true);
+        let wrong = page(1, 12, false);
+        let duplicate = page(2, 11, false);
+        let valid = page(2, 12, false);
+        let (api, mut requests) = mock_api(vec![
+            first.clone(),
+            wrong.clone(),
+            duplicate.clone(),
+            valid.clone(),
+            first.clone(),
+            wrong,
+            first.clone(),
+            duplicate,
+            first,
+            valid,
+        ])
+        .await;
+        assert!(
+            api.search_page("test", 1, 25, &[])
+                .await
+                .unwrap()
+                .has_next_page
+        );
+        for _ in 0..2 {
+            assert!(api.clone().search_page("test", 2, 25, &[11]).await.is_err());
+        }
+        assert_eq!(
+            api.search_page("test", 2, 25, &[11]).await.unwrap().items[0].id,
+            12
+        );
+        for _ in 0..2 {
+            assert!(api.season_all("FALL", 2026).await.is_err());
+        }
+        let season = api.season_all("FALL", 2026).await.unwrap();
+        assert_eq!(
+            season.iter().map(|item| item.id).collect::<Vec<_>>(),
+            [11, 12]
+        );
+        for expected in [1, 2, 2, 2, 1, 2, 1, 2, 1, 2] {
+            let request = requests.try_recv().unwrap();
+            assert_eq!(request["variables"]["page"], expected);
+            assert!(request["query"].as_str().unwrap().contains("currentPage"));
+        }
+    }
+
+    #[tokio::test]
+    async fn resumed_search_uses_only_accepted_pages_after_cancellation() {
+        let pages = [(1, 9), (1, 10), (2, 10), (2, 11), (3, 9), (3, 10)];
+        let (api, _) = mock_api(pages.iter().map(|&(page, id)| {
+            (200, json!({"data":{"Page":{
+                "pageInfo":{"currentPage":page,"hasNextPage":page < 3},"media":[mock_media(id)]
+            }}}))
+        }).collect()).await;
+        let first = api.search_page("test", 1, 25, &[]).await.unwrap();
+        let mut accepted = vec![first.items[0].id];
+        // The replacement page 1 and first page 2 never reached the screen.
+        api.clone().search_page("test", 1, 25, &[]).await.unwrap();
+        api.clone()
+            .search_page("test", 2, 25, &accepted)
+            .await
+            .unwrap();
+        let second = api.search_page("test", 2, 25, &accepted).await.unwrap();
+        accepted.push(second.items[0].id);
+        assert_eq!(accepted, [9, 11]);
+        let repeated = api.search_page("test", 3, 25, &accepted).await.unwrap_err();
+        assert!(repeated.to_string().contains("repeated"));
+        let third = api.search_page("test", 3, 25, &accepted).await.unwrap();
+        assert_eq!(third.items[0].id, 10);
+    }
+
+    #[tokio::test]
+    async fn callback_requires_a_complete_request_line_and_accepts_full_length_codes() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        async fn request(port: u16, line: &str) {
+            let mut socket = tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .unwrap();
+            socket.write_all(line.as_bytes()).await.unwrap();
+            socket.shutdown().await.unwrap();
+            socket.read_to_end(&mut Vec::new()).await.unwrap();
+        }
+
+        for state_first in [true, false] {
+            let (state, port, mut received) = start_callback_server_on(0).unwrap();
+            let prefix = format!("GET /?state={state}&code=partial");
+            for suffix in ["", " HTTP/1.1", " HTTP/1.1\r", "\r\n"] {
+                request(port, &format!("{prefix}{suffix}")).await;
+                assert_eq!(
+                    received.try_recv(),
+                    Err(oneshot::error::TryRecvError::Empty)
+                );
+            }
+            let value = "!~+&".repeat(MAX_CODE_BYTES / 4);
+            let code = "%21%7E%2B%26".repeat(MAX_CODE_BYTES / 4);
+            let query = if state_first {
+                format!("state={state}&code={code}")
+            } else {
+                format!("code={code}&state={state}")
+            };
+            request(port, &format!("GET /?{query} HTTP/1.1\r\n\r\n")).await;
+            assert_eq!(received.await.unwrap().unwrap(), value);
+        }
+        for (escaped, decoded) in [("%22", '"'), ("%5C", '\\')] {
+            for count in [8186, 8187] {
+                let (state, port, received) = start_callback_server_on(0).unwrap();
+                let code = escaped.repeat(count);
+                request(
+                    port,
+                    &format!("GET /?code={code}&state={state} HTTP/1.1\r\n\r\n"),
+                )
+                .await;
+                let result = received.await.unwrap();
+                if count == 8186 {
+                    assert_eq!(result.unwrap(), decoded.to_string().repeat(count));
+                } else {
+                    assert!(result.unwrap_err().contains("too long"));
+                }
+            }
+        }
+        for code in ["", "%E3%81%82", "a%20b", "a+b", "a%09b", "%00", "%7F"] {
+            let (state, port, received) = start_callback_server_on(0).unwrap();
+            request(
+                port,
+                &format!("GET /?code={code}&state={state} HTTP/1.1\r\n\r\n"),
+            )
+            .await;
+            assert!(received.await.unwrap().is_err(), "{code}");
+        }
+        let (state, port, received) = start_callback_server_on(0).unwrap();
+        let code = "%41".repeat(MAX_CODE_BYTES + 1);
+        request(
+            port,
+            &format!("GET /?code={code}&state={state} HTTP/1.1\r\n\r\n"),
+        )
+        .await;
+        assert!(received.await.unwrap().unwrap_err().contains("too long"));
     }
 
     #[tokio::test]

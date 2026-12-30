@@ -72,6 +72,7 @@ struct BindSubmission {
     media_id: i64,
     offset: i64,
     scope: BindScope,
+    expected_owner: Option<i64>,
 }
 struct BindDialog {
     id: u64,
@@ -112,6 +113,14 @@ struct BindingCandidates {
 }
 
 impl BindDialog {
+    fn link_owner(&self) -> Option<i64> {
+        self.current.map(|binding| binding.media_id).or_else(|| {
+            (self.scope == BindScope::File)
+                .then_some(self.media_id)
+                .flatten()
+        })
+    }
+
     fn folder_allowed(&self, roots: &[String]) -> bool {
         library_binding_folder(&self.path, roots).is_some()
     }
@@ -566,7 +575,7 @@ impl Workspace {
     }
 
     fn prefetch_library_covers(&mut self, range: std::ops::Range<usize>, scale: f32) {
-        self.ensure_cover_scale(scale);
+        self.update_cover_scale(scale, Some(Route::Library));
         let start = range.start.saturating_sub(6);
         let end = range
             .end
@@ -852,9 +861,22 @@ impl Workspace {
         .detach();
     }
 
-    fn remove_library_folder(&mut self, path: String, window: &Window, cx: &mut Context<Self>) {
+    fn ask_remove_library_folder(&mut self, path: String, cx: &mut Context<Self>) {
+        self.removal_revision = self.removal_revision.wrapping_add(1);
+        self.library_screen.remove_folder = Some(path);
+        cx.notify();
+    }
+
+    fn remove_library_folder(
+        &mut self,
+        path: String,
+        revision: u64,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.library_screen.busy
             || self.library_controls_disabled(Some(ModalLayer::LibraryRemove))
+            || self.removal_revision != revision
             || self.library_screen.remove_folder.as_deref() != Some(path.as_str())
         {
             return;
@@ -929,7 +951,7 @@ impl Workspace {
         let allowed = self.library_screen.folders_loaded
             && dialog.folder_allowed(&self.library_screen.folders);
         let mut dialog = dialog;
-        if mode == BindMode::Link && allowed {
+        if mode == BindMode::Link && dialog.media_id.is_none() && allowed {
             dialog.scope = BindScope::Folder;
         }
         self.library_screen.bind_request += 1;
@@ -1013,6 +1035,7 @@ impl Workspace {
         let request = bind.request;
         let dialog_id = self.library_screen.bind_request;
         let mode = bind.mode;
+        let media_id = bind.media_id;
         if target_changed {
             self.library_screen
                 .set_binding_input(OFFSET_INPUT, "0".into(), cx);
@@ -1028,14 +1051,14 @@ impl Workspace {
         let core = self.core.clone();
         let worker = core.clone();
         let job = core.spawn(async move {
+            let owner = worker.library_binding_for(target.clone()).await?;
             if mode == BindMode::Link {
-                Ok(worker
-                    .library_binding_for(target)
-                    .await?
-                    .map(LibraryBinding::from))
-            } else {
-                worker.library_binding_details(target).await
+                return Ok(owner.map(LibraryBinding::from));
             }
+            if let Some(owner) = owner && Some(owner) != media_id {
+                return Err(format!("This location is linked to show #{owner}. Use Link to review it before changing the numbering."));
+            }
+            worker.library_binding_details(target).await
         });
         self.replace_reads("library-binding", vec![job.abort_handle()]);
         cx.spawn_in(window, async move |this, cx| {
@@ -1160,17 +1183,11 @@ impl Workspace {
             cx.notify();
             return;
         }
-        if bind.mode == BindMode::Link
-            && bind
-                .current
-                .is_some_and(|current| current.media_id == media_id)
-        {
+        if bind.mode == BindMode::Link && bind.link_owner() == Some(media_id) {
             return;
         }
         if bind.mode == BindMode::Link
-            && bind
-                .current
-                .is_some_and(|current| current.media_id != media_id)
+            && bind.link_owner().is_some()
             && bind.relink != Some(media_id)
         {
             bind.relink = Some(media_id);
@@ -1202,6 +1219,10 @@ impl Workspace {
             media_id,
             offset,
             scope: bind.scope,
+            expected_owner: bind
+                .current
+                .filter(|_| bind.mode == BindMode::Link && bind.relink == Some(media_id))
+                .map(|binding| binding.media_id),
         };
         self.submit_library_bind(submission, window, cx);
     }
@@ -1210,7 +1231,8 @@ impl Workspace {
         if !matches!(
             self.barrier,
             Some(super::BarrierAction::Close(_) | super::BarrierAction::Install)
-        ) {
+        ) && self.library_binding_inputs_disabled()
+        {
             return;
         }
         let submission = self
@@ -1256,14 +1278,26 @@ impl Workspace {
             let worker = core.clone();
             let result = joined(
                 core.spawn(async move {
-                    worker
-                        .bind_library_path(
-                            submission.target,
-                            submission.media_id,
-                            Some(submission.offset),
-                            submission.scope,
-                        )
-                        .await
+                    if let Some(owner) = submission.expected_owner {
+                        worker
+                            .relink_library_path(
+                                submission.target,
+                                submission.media_id,
+                                Some(submission.offset),
+                                submission.scope,
+                                owner,
+                            )
+                            .await
+                    } else {
+                        worker
+                            .bind_library_path(
+                                submission.target,
+                                submission.media_id,
+                                Some(submission.offset),
+                                submission.scope,
+                            )
+                            .await
+                    }
                 })
                 .await,
             );
@@ -1324,9 +1358,22 @@ impl Workspace {
         .detach();
     }
 
-    fn unlink_library_media(&mut self, id: i64, window: &Window, cx: &mut Context<Self>) {
+    fn ask_unlink_library_media(&mut self, id: i64, cx: &mut Context<Self>) {
+        self.removal_revision = self.removal_revision.wrapping_add(1);
+        self.library_screen.unlink_media = Some(id);
+        cx.notify();
+    }
+
+    fn unlink_library_media(
+        &mut self,
+        id: i64,
+        revision: u64,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.library_screen.busy
             || self.library_controls_disabled(Some(ModalLayer::LibraryUnlink))
+            || self.removal_revision != revision
             || self.library_screen.unlink_media != Some(id)
         {
             return;
@@ -1644,8 +1691,7 @@ impl Workspace {
                                     {
                                         return;
                                     }
-                                    this.library_screen.remove_folder = Some(path.clone());
-                                    cx.notify();
+                                    this.ask_remove_library_folder(path.clone(), cx);
                                 },
                             )),
                         ),
@@ -2008,78 +2054,92 @@ impl Workspace {
         }
         let generation = self.generation;
         let account = self.profile.as_ref().map(|user| user.id);
+        let revision = self.removal_revision;
         if let Some(path) = self.library_screen.remove_folder.clone() {
             let disabled = self.library_screen.busy
                 || self.library_controls_disabled(Some(ModalLayer::LibraryRemove));
-            return dialog("library-remove-confirm", "Remove library folder?")
-                .child(div().child(format!(
-                    "{path} will no longer be scanned. The files stay on disk."
-                )))
-                .child(
-                    div()
-                        .flex()
-                        .gap(px(8.))
-                        .mt(px(12.))
-                        .child(
-                            button(
-                                "library-remove-cancel",
-                                "Cancel",
-                                dismiss_disabled || self.library_screen.busy,
-                            )
-                            .on_click(cx.listener(
-                                move |this, _, _, cx| {
-                                    if scope_matches(this, generation, account) {
-                                        this.dismiss_library_dialog(cx);
-                                    }
-                                },
-                            )),
+            return dialog(
+                format!("library-remove-confirm-{revision}"),
+                "Remove library folder?",
+            )
+            .child(div().child(format!(
+                "{path} will no longer be scanned. The files stay on disk."
+            )))
+            .child(
+                div()
+                    .flex()
+                    .gap(px(8.))
+                    .mt(px(12.))
+                    .child(
+                        button(
+                            "library-remove-cancel",
+                            "Cancel",
+                            dismiss_disabled || self.library_screen.busy,
                         )
-                        .child(
-                            button("library-remove-confirm-button", "Remove", disabled).on_click(
-                                cx.listener(move |this, _, window, cx| {
-                                    if scope_matches(this, generation, account) {
-                                        this.remove_library_folder(path.clone(), window, cx);
-                                    }
-                                }),
-                            ),
-                        ),
-                )
-                .into_any();
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if scope_matches(this, generation, account) {
+                                this.dismiss_library_dialog(cx);
+                            }
+                        })),
+                    )
+                    .child(
+                        button(
+                            format!("library-remove-confirm-button-{revision}"),
+                            "Remove",
+                            disabled,
+                        )
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                if scope_matches(this, generation, account) {
+                                    this.remove_library_folder(path.clone(), revision, window, cx);
+                                }
+                            },
+                        )),
+                    ),
+            )
+            .into_any();
         }
         if let Some(id) = self.library_screen.unlink_media {
             let disabled = self.library_screen.busy
                 || self.library_controls_disabled(Some(ModalLayer::LibraryUnlink));
-            return dialog("library-unlink-confirm", "Remove manual links?")
-                .child("The recognizer will guess these files again on the next scan.")
-                .child(
-                    div()
-                        .flex()
-                        .gap(px(8.))
-                        .mt(px(12.))
-                        .child(
-                            button(
-                                "library-unlink-cancel",
-                                "Cancel",
-                                dismiss_disabled || self.library_screen.busy,
-                            )
-                            .on_click(cx.listener(
-                                move |this, _, _, cx| {
-                                    if scope_matches(this, generation, account) {
-                                        this.dismiss_library_dialog(cx);
-                                    }
-                                },
-                            )),
+            return dialog(
+                format!("library-unlink-confirm-{revision}"),
+                "Remove manual links?",
+            )
+            .child("The recognizer will guess these files again on the next scan.")
+            .child(
+                div()
+                    .flex()
+                    .gap(px(8.))
+                    .mt(px(12.))
+                    .child(
+                        button(
+                            "library-unlink-cancel",
+                            "Cancel",
+                            dismiss_disabled || self.library_screen.busy,
                         )
-                        .child(
-                            button("library-unlink-confirm-button", "Remove links", disabled)
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    if scope_matches(this, generation, account) {
-                                        this.unlink_library_media(id, window, cx);
-                                    }
-                                })),
-                        ),
-                )
-                .into_any();
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if scope_matches(this, generation, account) {
+                                this.dismiss_library_dialog(cx);
+                            }
+                        })),
+                    )
+                    .child(
+                        button(
+                            format!("library-unlink-confirm-button-{revision}"),
+                            "Remove links",
+                            disabled,
+                        )
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                if scope_matches(this, generation, account) {
+                                    this.unlink_library_media(id, revision, window, cx);
+                                }
+                            },
+                        )),
+                    ),
+            )
+            .into_any();
         }
         let Some(bind) = self.library_screen.bind.as_ref() else {
             return div().into_any();
@@ -2192,6 +2252,12 @@ impl Workspace {
                     .text_color(rgb(DIM))
                     .child(format!("Currently linked to {title}")),
             );
+        } else if mode == BindMode::Link && scope == BindScope::File && bind.media_id.is_some() {
+            body = body.child(
+                div()
+                    .text_color(rgb(DIM))
+                    .child(format!("Matched to {}", bind.title)),
+            );
         }
         if bind.restored && (mode == BindMode::Link || bind.offset_edited) {
             body = body.child(
@@ -2208,25 +2274,35 @@ impl Workspace {
                     .child(format!("Click show #{id} again to confirm relinking.")),
             );
         }
+        let dialog_id = bind.id;
+        let revision = bind.revision;
         if !bind.error.is_empty() {
-            body = body
-                .child(div().text_color(rgb(ERROR)).child(bind.error.clone()))
-                .child(
-                    button("library-bind-retry", "Retry", bind.loading || disabled).on_click(
-                        cx.listener(move |this, _, window, cx| {
-                            if scope_matches(this, generation, account)
-                                && !this.library_binding_inputs_disabled()
-                                && this
-                                    .library_screen
-                                    .bind
-                                    .as_ref()
-                                    .is_some_and(|bind| !bind.loading && !bind.busy)
-                            {
+            body = body.child(div().text_color(rgb(ERROR)).child(bind.error.clone()));
+            if bind.submitted.is_some() || !bind.checked {
+                let retry_save = bind.submitted.is_some();
+                body = body.child(
+                    button(
+                        ("library-bind-retry", revision),
+                        "Retry",
+                        bind.loading || disabled,
+                    )
+                    .debug_selector(|| "library-bind-retry".into())
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if scope_matches(this, generation, account)
+                            && !this.library_binding_inputs_disabled()
+                            && this.library_screen.bind.as_ref().is_some_and(|bind| {
+                                bind.id == dialog_id && bind.revision == revision && !bind.loading
+                            })
+                        {
+                            if retry_save {
+                                this.retry_library_bind(window, cx);
+                            } else {
                                 this.load_library_binding(window, cx);
                             }
-                        }),
-                    ),
+                        }
+                    })),
                 );
+            }
         }
         if let Some(offset) = &self.library_screen.offset {
             body = body.child(eyebrow("Episode offset")).child(div().w(px(125.)).border_1().border_color(rgb(EDGE)).p(px(4.)).child(offset.clone()))
@@ -2272,30 +2348,35 @@ impl Workspace {
                 } else {
                     div().w(px(32.)).h(px(44.)).bg(rgb(PANEL_2)).into_any()
                 };
+                let (label, text) = if bind.relink == Some(id) {
+                    let confirm: gpui::SharedString =
+                        format!("Confirm relink to {}", candidate.text).into();
+                    (confirm.clone(), confirm)
+                } else {
+                    (candidate.label.clone(), candidate.text.clone())
+                };
                 list = list.child(
                     button(
-                        format!("library-link-{id}"),
+                        format!("library-link-{dialog_id}-{revision}-{id}"),
                         "",
                         disabled
                             || !bind.checked
                             || target_unavailable
-                            || bind.current.is_some_and(|current| current.media_id == id),
+                            || bind.link_owner() == Some(id),
                     )
-                    .aria_label(candidate.label.clone())
+                    .aria_label(label)
                     .w_full()
                     .flex()
                     .items_center()
                     .gap(px(8.))
                     .child(cover)
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .whitespace_normal()
-                            .child(candidate.text.clone()),
-                    )
+                    .child(div().flex_1().min_w_0().whitespace_normal().child(text))
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        if scope_matches(this, generation, account) {
+                        if scope_matches(this, generation, account)
+                            && this.library_screen.bind.as_ref().is_some_and(|bind| {
+                                bind.id == dialog_id && bind.revision == revision
+                            })
+                        {
                             this.save_library_bind(id, window, cx);
                         }
                     })),
@@ -2633,8 +2714,7 @@ fn render_library_row(
                             {
                                 return;
                             }
-                            this.library_screen.unlink_media = Some(id);
-                            cx.notify();
+                            this.ask_unlink_library_media(id, cx);
                         });
                     }),
                 );
@@ -2754,6 +2834,29 @@ fn render_library_row(
                     }),
                 );
             }
+            let link_path = file.path.clone();
+            let matched_title = title.clone();
+            line = line.child(
+                button(
+                    format!("library-file-link-{}", file.path),
+                    "Link",
+                    folder_actions_disabled,
+                )
+                .aria_label(format!("Link {}", basename(&file.path)))
+                .on_click(move |_, window, app| {
+                    let _ = weak.update(app, |this, cx| {
+                        if scope_matches(this, generation, account) {
+                            this.open_library_bind(
+                                link_path.clone(),
+                                Some((id, matched_title.clone())),
+                                BindMode::Link,
+                                window,
+                                cx,
+                            );
+                        }
+                    });
+                }),
+            );
             let path = file.path.clone();
             line.child(
                 button(
@@ -2861,6 +2964,48 @@ fn library_group_progress_label(progress: Option<i64>, total: Option<i64>) -> St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui::test]
+    fn library_scroll_uses_new_scale_before_next_frame(cx: &mut gpui::TestAppContext) {
+        let (core, _runtime, _dir) = super::super::workspace_tests::fixture();
+        let (view, cx) =
+            cx.add_window_view(|win, cx| Workspace::new_with_session_restore(core, win, cx, false));
+        view.update_in(cx, |w, win, cx| {
+            w.profile = Some(kurisu_core::User {
+                id: 7,
+                ..Default::default()
+            });
+            w.route = Route::Library;
+            w.enter_library(win, cx);
+            w.cancel_reads("library-data");
+            w.library_screen.folders = vec!["/fixture".into()];
+            w.library_screen.scan_loaded = true;
+            w.library_screen.files = (1..80)
+                .map(|id| LibraryFile {
+                    path: format!("/fixture/episode-{id}.mkv"),
+                    media_id: Some(id),
+                    episode: Some(1),
+                    ..Default::default()
+                })
+                .collect();
+            w.rebuild_library_rows();
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let position = view.read_with(cx, |w, _| {
+            w.library_screen.list_widget.viewport_bounds().center()
+        });
+        cx.simulate_scale_factor_change(1.25);
+        cx.simulate_event(gpui::ScrollEvent {
+            position,
+            delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(-140.))),
+            ..Default::default()
+        });
+        view.read_with(cx, |w, _| {
+            assert_eq!(w.cover_scale, 1.25);
+            assert!(w.library_screen.list_widget.logical_scroll_top().item_ix > 0);
+        });
+    }
 
     #[gpui::test]
     fn library_next_file_handles_max_progress(cx: &mut gpui::TestAppContext) {
@@ -3056,6 +3201,18 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
+        db.upsert_media(&kurisu_core::models::Media {
+            id: 10,
+            title_english: Some("Other show".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        db.upsert_entry(&ListEntry {
+            media_id: 10,
+            status: "CURRENT".into(),
+            ..Default::default()
+        })
+        .unwrap();
         drop(first);
         let core = kurisu_core::Core::open(
             dir.0.clone(),
@@ -3069,6 +3226,18 @@ mod tests {
         std::fs::write(&file, b"").unwrap();
         let path = file.to_string_lossy().into_owned();
         let folder = folder.to_string_lossy().into_owned();
+        let other = dir.0.join("other");
+        std::fs::create_dir(&other).unwrap();
+        let other_file = other.join("Other - 01.mkv");
+        std::fs::write(&other_file, []).unwrap();
+        let other_file = other_file.to_string_lossy().into_owned();
+        let other = other.to_string_lossy().into_owned();
+        runtime
+            .block_on(core.add_library_folder(other.clone()))
+            .unwrap();
+        runtime
+            .block_on(core.bind_library_path(other_file.clone(), 10, None, BindScope::File))
+            .unwrap();
         let folders = runtime
             .block_on(core.add_library_folder(folder.clone()))
             .unwrap();
@@ -3122,14 +3291,28 @@ mod tests {
                             cx,
                         );
                     }
-                    ModalLayer::LibraryUnlink => w.library_screen.unlink_media = Some(9),
+                    ModalLayer::LibraryUnlink => w.ask_unlink_library_media(9, cx),
                     ModalLayer::LibraryRemove => {
-                        w.library_screen.remove_folder = Some(folder.clone());
+                        w.ask_remove_library_folder(folder.clone(), cx);
                     }
                     _ => unreachable!(),
                 }
                 cx.notify();
             };
+            let stale = (library != ModalLayer::LibraryBind).then(|| {
+                workspace.update(cx, |w, cx| {
+                    if library == ModalLayer::LibraryUnlink {
+                        w.ask_unlink_library_media(10, cx);
+                    } else {
+                        w.ask_remove_library_folder(other.clone(), cx);
+                    }
+                });
+                cx.run_until_parked();
+                let tree = cx.take_accessibility_tree_update().unwrap();
+                let stale = button_id(&tree, label, false);
+                click(cx, button_id(&tree, "Cancel", false));
+                stale
+            });
             workspace.update_in(cx, open);
             let deadline = Instant::now() + Duration::from_secs(5);
             while workspace.read_with(cx, |w, _| {
@@ -3143,10 +3326,18 @@ mod tests {
             }
             cx.run_until_parked();
             let tree = cx.take_accessibility_tree_update().unwrap();
-            let covered = [
+            let mut covered = [
                 button_id(&tree, label, false),
                 button_id(&tree, "Cancel", false),
             ];
+            if let Some(stale) = stale {
+                assert_ne!(stale, covered[0]);
+                click(cx, stale);
+                workspace.read_with(cx, |w, _| {
+                    assert_eq!(w.active_writes, 0);
+                    assert_eq!(w.active_modal(), Some(library));
+                });
+            }
             for (top, dismiss) in [
                 (ModalLayer::Prompt, "Skip"),
                 (ModalLayer::Update, "Later"),
@@ -3190,6 +3381,12 @@ mod tests {
                 assert_eq!(workspace.read_with(cx, |w, _| w.active_modal()), None);
                 workspace.update_in(cx, open);
                 cx.run_until_parked();
+                let tree = cx.take_accessibility_tree_update().unwrap();
+                let current = button_id(&tree, label, false);
+                assert_ne!(covered[0], current);
+                click(cx, covered[0]);
+                assert_eq!(workspace.read_with(cx, |w, _| w.active_writes), 0);
+                covered[0] = current;
             }
             click(cx, covered[0]);
             while workspace.read_with(cx, |w, _| w.active_writes != 0) {
@@ -3213,11 +3410,15 @@ mod tests {
                     (library == ModalLayer::LibraryBind).then_some(9),
                 ),
                 ModalLayer::LibraryRemove => {
-                    assert!(
+                    assert_eq!(
+                        runtime.block_on(core.get_library_folders()).unwrap(),
+                        std::slice::from_ref(&other)
+                    );
+                    assert_eq!(
                         runtime
-                            .block_on(core.get_library_folders())
-                            .unwrap()
-                            .is_empty()
+                            .block_on(core.library_binding_for(other_file.clone()))
+                            .unwrap(),
+                        Some(10)
                     );
                 }
                 _ => unreachable!(),
@@ -3330,6 +3531,7 @@ mod tests {
             this.open_library_bind(path, None, BindMode::Link, window, cx);
             let input = this.library_screen.link_query.clone().unwrap();
             input.update(cx, |input, cx| {
+                window.focus(&gpui::Focusable::focus_handle(input, cx), cx);
                 input.replace_text_in_range(None, "  MATCH  ", window, cx)
             });
         });
@@ -3400,6 +3602,211 @@ mod modal_regressions {
     use super::*;
 
     use kurisu_core::User;
+
+    #[gpui::test]
+    fn matched_file_relink_requires_confirmation_and_preserves_siblings(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::accesskit::{Action, ActionRequest, TreeId};
+
+        let (dir, runtime, db) = database_fixture();
+        let user = User {
+            id: 7,
+            offline: true,
+            ..Default::default()
+        };
+        db.replace_account("synthetic-token", &user).unwrap();
+        for (id, title) in [(9, "Series A"), (10, "Series B")] {
+            db.upsert_media(&kurisu_core::models::Media {
+                id,
+                title_english: Some(title.into()),
+                ..Default::default()
+            })
+            .unwrap();
+            db.upsert_entry(&ListEntry {
+                media_id: id,
+                status: "CURRENT".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        }
+        let core = dir.open_core(&runtime);
+        let root = dir.0.join("shows");
+        let folder = root.join("Series A");
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = |name| {
+            let path = folder.join(name);
+            std::fs::write(&path, []).unwrap();
+            path.to_string_lossy().into_owned()
+        };
+        let target = file("Series B - 13.mkv");
+        let sibling = file("Series A - 14.mkv");
+        let inherited = file("Series A - 15.mkv");
+        runtime.block_on(async {
+            core.add_library_folder(root.to_string_lossy().into_owned())
+                .await
+                .unwrap();
+            core.bind_library_path(
+                folder.to_string_lossy().into_owned(),
+                9,
+                Some(-12),
+                BindScope::Folder,
+            )
+            .await
+            .unwrap();
+            core.bind_library_path(target.clone(), 9, Some(-11), BindScope::File)
+                .await
+                .unwrap();
+            core.bind_library_path(sibling.clone(), 9, Some(-10), BindScope::File)
+                .await
+                .unwrap();
+        });
+        let (view, cx) = cx.add_window_view(|win, cx| {
+            Workspace::new_with_session_restore(core.clone(), win, cx, false)
+        });
+        cx.simulate_resize(gpui::size(px(1100.), px(1050.)));
+        view.update_in(cx, |w, win, cx| {
+            w.profile = Some(user);
+            w.route = Route::Library;
+            w.library_screen.expanded.insert(9);
+            w.enter_library(win, cx);
+        });
+        let wait = |cx: &mut gpui::VisualTestContext| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while view.read_with(cx, |w, _| {
+                w.library_screen.scanning
+                    || w.active_writes > 0
+                    || w.library_screen.bind.as_ref().is_some_and(|b| b.loading)
+            }) {
+                assert!(Instant::now() < deadline);
+                settle(cx, &runtime);
+            }
+            cx.run_until_parked();
+        };
+        let action = |cx: &mut gpui::VisualTestContext, label: &str| {
+            let tree = cx.take_accessibility_tree_update().unwrap();
+            let target_node = tree
+                .nodes
+                .iter()
+                .find(|(_, node)| node.label() == Some(label) && !node.is_disabled())
+                .unwrap_or_else(|| panic!("missing {label}"))
+                .0;
+            ActionRequest {
+                action: Action::Click,
+                target_tree: TreeId::ROOT,
+                target_node,
+                data: None,
+            }
+        };
+        cx.simulate_accessibility_activation();
+        wait(cx);
+        let link = action(cx, "Link Series B - 13.mkv");
+        cx.simulate_accessibility_action(link);
+        wait(cx);
+        view.update_in(cx, |w, _, cx| {
+            let bind = w.library_screen.bind.as_ref().unwrap();
+            assert!(bind.mode == BindMode::Link && bind.scope == BindScope::File);
+            assert_eq!(bind.link_owner(), Some(9));
+            w.library_screen
+                .set_binding_input(OFFSET_INPUT, "-12".into(), cx);
+        });
+        let choose = action(cx, "Link Series B");
+        cx.queue_accessibility_action(choose.clone());
+        cx.queue_accessibility_action(choose);
+        cx.run_until_parked();
+        view.read_with(cx, |w, _| {
+            assert_eq!(w.library_screen.bind.as_ref().unwrap().relink, Some(10));
+            assert_eq!(w.active_writes, 0);
+        });
+        assert_eq!(
+            runtime
+                .block_on(core.library_binding_for(target.clone()))
+                .unwrap(),
+            Some(9)
+        );
+        let confirm = action(cx, "Confirm relink to Series B · Watching");
+        cx.simulate_accessibility_action(confirm);
+        wait(cx);
+        view.read_with(cx, |w, _| assert!(w.library_screen.bind.is_none()));
+        for (path, owner, offset) in [(&target, 10, -12), (&sibling, 9, -10), (&inherited, 9, -12)]
+        {
+            let binding = runtime
+                .block_on(core.library_binding_details(path.clone()))
+                .unwrap()
+                .unwrap();
+            assert_eq!((binding.media_id, binding.episode_offset), (owner, offset));
+        }
+        view.update_in(cx, |w, win, cx| {
+            w.open_library_bind(
+                target.clone(),
+                Some((9, "Series A".into())),
+                BindMode::Numbering,
+                win,
+                cx,
+            );
+        });
+        wait(cx);
+        view.update_in(cx, |w, win, cx| {
+            let bind = w.library_screen.bind.as_ref().unwrap();
+            assert!(!bind.checked && bind.error.contains("show #10"));
+            w.save_library_bind(9, win, cx);
+            assert_eq!(w.active_writes, 0);
+        });
+        assert_eq!(
+            runtime
+                .block_on(core.library_binding_for(target.clone()))
+                .unwrap(),
+            Some(10)
+        );
+
+        db.delete_entry(9).unwrap();
+        let folder = folder.to_string_lossy().into_owned();
+        assert!(
+            runtime
+                .block_on(core.library_binding_details(folder.clone()))
+                .unwrap()
+                .is_none()
+        );
+        for mode in [BindMode::Numbering, BindMode::Link] {
+            view.update_in(cx, |w, win, cx| {
+                w.dismiss_library_dialog(cx);
+                w.open_library_bind(target.clone(), Some((10, "Series B".into())), mode, win, cx);
+                w.change_bind_scope(BindScope::Folder, win, cx);
+            });
+            wait(cx);
+            view.update_in(cx, |w, win, cx| {
+                let bind = w.library_screen.bind.as_ref().unwrap();
+                assert!(bind.scope == BindScope::Folder);
+                if mode == BindMode::Numbering {
+                    assert!(!bind.checked && bind.error.contains("show #9"));
+                } else {
+                    assert_eq!(bind.link_owner(), Some(9));
+                }
+                w.save_library_bind(10, win, cx);
+                assert_eq!(w.active_writes, 0);
+            });
+            assert_eq!(
+                runtime
+                    .block_on(core.library_binding_for(folder.clone()))
+                    .unwrap(),
+                Some(9)
+            );
+        }
+        view.update_in(cx, |w, win, cx| {
+            assert_eq!(w.library_screen.bind.as_ref().unwrap().relink, Some(10));
+            w.save_library_bind(10, win, cx);
+            assert_eq!(w.active_writes, 1);
+        });
+        wait(cx);
+        assert_eq!(
+            runtime.block_on(core.library_binding_for(folder)).unwrap(),
+            Some(10)
+        );
+        assert_eq!(
+            runtime.block_on(core.library_binding_for(sibling)).unwrap(),
+            Some(9)
+        );
+    }
 
     #[gpui::test]
     fn numbering_load_replays_after_close_and_auth_with_the_existing_offset(
@@ -3541,6 +3948,7 @@ mod modal_regressions {
                     .as_ref()
                     .unwrap()
                     .update(cx, |input, cx| {
+                        win.focus(&gpui::Focusable::focus_handle(input, cx), cx);
                         input.replace_text_in_range(Some(0..1), "-2", win, cx);
                     });
             });
@@ -3688,6 +4096,7 @@ mod modal_regressions {
                 .as_ref()
                 .unwrap()
                 .update(cx, |input, cx| {
+                    win.focus(&gpui::Focusable::focus_handle(input, cx), cx);
                     input.replace_text_in_range(Some(0..input.value().len()), "4", win, cx);
                     assert_eq!(input.value(), "4");
                 });
@@ -3811,6 +4220,24 @@ mod modal_regressions {
                         .as_ref()
                         .is_some_and(|b| !b.error.is_empty())
                 );
+            });
+            cx.update(|win, app| win.draw(app).clear(app));
+            let retry = cx.debug_bounds("library-bind-retry").unwrap().center();
+            cx.simulate_click(retry, gpui::Modifiers::default());
+            workspace.read_with(cx, |w, _| {
+                assert_eq!(w.active_writes, 1);
+                let bind = w.library_screen.bind.as_ref().unwrap();
+                assert!(bind.busy && !bind.loading);
+                let saved = bind.submitted.as_ref().unwrap();
+                assert_eq!((saved.media_id, saved.offset), (99, 0));
+            });
+            while workspace.read_with(cx, |w, _| w.active_writes > 0) {
+                assert!(Instant::now() < deadline, "ordinary retry did not settle");
+                settle(cx, &runtime);
+            }
+            workspace.update_in(cx, |w, win, cx| {
+                let bind = w.library_screen.bind.as_ref().unwrap();
+                assert!(bind.submitted.is_some() && !bind.error.is_empty());
                 w.start_barrier(action, win, cx);
                 assert_eq!(w.barrier, Some(action));
                 assert!(!w.barrier_error.is_empty());

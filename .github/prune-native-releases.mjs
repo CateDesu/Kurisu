@@ -9,10 +9,11 @@ import { compare, isNativeReleaseTag, nativeAssets, plan, requiredNativeAssets }
 const stable = release => !release.draft && !release.prerelease;
 const assetNames = release => release.assets.map(asset => asset.name);
 const nativeNames = release => nativeAssets(assetNames(release), release.tag_name);
-const hasRequiredNativeAssets = release => {
-  const names = assetNames(release);
-  return requiredNativeAssets(release.tag_name).every(name => names.includes(name));
-};
+const hasRequiredNativeAssets = release => requiredNativeAssets(release.tag_name).every(name => {
+  const matches = release.assets.filter(asset => asset.name === name);
+  return matches.length === 1 && matches[0].state === "uploaded"
+    && Number.isSafeInteger(matches[0].size) && matches[0].size > 0;
+});
 
 export function retentionPlan(releases, tag) {
   plan(tag);
@@ -50,7 +51,22 @@ function identity(release) {
     release.assets.map(({ id, name, size, state, digest, updated_at }) => [id, name, size, state, digest, updated_at])]);
 }
 
-export function pruneNativeReleases(tag, directory, execute = gh) {
+function verifyRemoteTag(repo, tag, plannedCommit, execute) {
+  const git = `repos/${repo}/git`;
+  let { object } = JSON.parse(execute(["api", `${git}/ref/tags/${encodeURIComponent(tag)}`]));
+  const seen = new Set();
+  while (object?.type === "tag") {
+    if (!/^[0-9a-f]{40}$/i.test(object.sha) || seen.has(object.sha)) throw new Error("Invalid annotated tag");
+    seen.add(object.sha);
+    ({ object } = JSON.parse(execute(["api", `${git}/tags/${object.sha}`])));
+  }
+  if (object?.type !== "commit" || object.sha.toLowerCase() !== plannedCommit.toLowerCase()) {
+    throw new Error("Remote release tag no longer points to the planned commit");
+  }
+}
+
+export function pruneNativeReleases(tag, directory, execute = gh, plannedCommit = process.env.RELEASE_COMMIT) {
+  if (!/^[0-9a-f]{40}$/i.test(plannedCommit)) throw new Error("A full planned release commit is required");
   const repo = process.env.GITHUB_REPOSITORY || "CateDesu/Kurisu";
   const list = () => parseReleaseLines(execute([
     "api", "--paginate", "--jq", RELEASE_PROJECTION, `repos/${repo}/releases?per_page=100`,
@@ -80,6 +96,7 @@ export function pruneNativeReleases(tag, directory, execute = gh) {
       if (identity(current.keep) !== identity(initial.keep) || !target || identity(target) !== identity(candidate)) {
         throw new Error("Release assets changed during cleanup; nothing further was deleted");
       }
+      verifyRemoteTag(repo, tag, plannedCommit, execute);
       execute(["api", "--method", "DELETE", `repos/${repo}/releases/${target.id}`]);
       if (list().some(release => release.id === target.id)) throw new Error(`Release deletion did not land: ${target.tag_name}`);
       removed.push(target.tag_name);

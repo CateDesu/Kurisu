@@ -328,6 +328,10 @@ impl Workspace {
     }
 
     pub(super) fn ensure_cover_scale(&mut self, scale: f32) -> bool {
+        self.update_cover_scale(scale, None)
+    }
+
+    pub(super) fn update_cover_scale(&mut self, scale: f32, scrolling: Option<Route>) -> bool {
         if self.cover_scale == scale {
             return false;
         }
@@ -345,6 +349,8 @@ impl Workspace {
         match self.route {
             Route::Anime(_) => self.requeue_detail_covers(),
             Route::MyList => self.mark_list_cover_refresh(),
+            // A scroll handler already has the visible range and holds the list borrow.
+            _ if scrolling.as_ref() == Some(&self.route) => {}
             _ => self.refresh_route_covers(),
         }
         if self.cover_owner_active(&CoverOwner::LibraryDialog) {

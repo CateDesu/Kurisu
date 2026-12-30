@@ -18,6 +18,7 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tokio::sync::broadcast;
 
 pub use anilist::valid_account_id;
@@ -26,24 +27,80 @@ pub use db::Db;
 pub use library::{library_binding_folder, LibraryBinding, LibraryBindingScope};
 pub use models::*;
 pub use playback::{NowPlaying, TrackingPrompt};
-pub use sync_queue::{PendingChange, WatchHistoryItem};
+pub use sync_queue::{AbsentCorrection, PendingChange, WatchHistoryItem};
+
+pub struct ProfileWait {
+    deadline: Instant,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl ProfileWait {
+    pub const TIMEOUT: Duration = Duration::from_secs(1);
+
+    pub fn new(cancelled: Arc<AtomicBool>) -> Self {
+        Self {
+            deadline: Instant::now() + Self::TIMEOUT,
+            cancelled,
+        }
+    }
+
+    pub fn check(&self) -> Result<(), String> {
+        if self.cancelled.load(Ordering::Acquire) {
+            return Err("Profile opening cancelled.".into());
+        }
+        Ok(())
+    }
+
+    pub fn deadline(&self) -> Instant {
+        self.deadline
+    }
+
+    pub fn lock(&self, file: &std::fs::File) -> Result<(), String> {
+        use std::fs::TryLockError;
+
+        loop {
+            self.check()?;
+            match file.try_lock() {
+                Ok(()) => return Ok(()),
+                Err(TryLockError::WouldBlock) => {}
+                Err(TryLockError::Error(error))
+                    if error.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(error.to_string()),
+            }
+            let left = self.deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err("Profile initialization is busy. Retry in a moment.".into());
+            }
+            std::thread::sleep(left.min(Duration::from_millis(20)));
+        }
+    }
+
+    #[cfg(unix)]
+    pub fn secure_profile_dir(&self, path: &Path, allow_empty_shared: bool) -> Result<(), String> {
+        secure_profile_dir_with_hook(
+            self,
+            path,
+            allow_empty_shared,
+            can_restore_profile_mode,
+            || {},
+        )
+    }
+}
 
 #[cfg(unix)]
 pub fn secure_profile_dir(path: &Path, allow_empty_shared: bool) -> Result<(), String> {
-    secure_profile_dir_with_hook(path, allow_empty_shared, can_restore_profile_mode, || {})
+    ProfileWait::new(Arc::default()).secure_profile_dir(path, allow_empty_shared)
 }
 
 #[cfg(unix)]
 fn secure_profile_dir_with_hook(
+    wait: &ProfileWait,
     path: &Path,
     allow_empty_shared: bool,
     can_restore_mode: impl FnOnce(u32, u32) -> bool,
     after_tighten: impl FnOnce(),
 ) -> Result<(), String> {
     use std::fs::{File, Permissions};
-    use std::io;
-    #[cfg(not(any(target_os = "solaris", target_os = "vxworks")))]
-    use std::os::fd::AsRawFd;
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 
     let directory = File::options()
@@ -56,28 +113,12 @@ fn secure_profile_dir_with_hook(
                 path.display()
             )
         })?;
-    #[cfg(not(any(target_os = "solaris", target_os = "vxworks")))]
-    let lock = || {
-        if unsafe { libc::flock(directory.as_raw_fd(), libc::LOCK_EX) } == 0 {
-            Ok(())
-        } else {
-            Err(io::Error::last_os_error())
-        }
-    };
-    #[cfg(any(target_os = "solaris", target_os = "vxworks"))]
-    let lock = || directory.lock();
-    loop {
-        match lock() {
-            Ok(()) => break,
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            Err(error) => {
-                return Err(format!(
-                    "Could not lock profile directory {}: {error}",
-                    path.display()
-                ));
-            }
-        }
-    }
+    wait.lock(&directory).map_err(|error| {
+        format!(
+            "Could not lock profile directory {}: {error}",
+            path.display()
+        )
+    })?;
     let metadata = directory.metadata().map_err(|error| error.to_string())?;
     let euid = unsafe { libc::geteuid() };
     if i64::from(metadata.uid()) != i64::from(euid) {
@@ -345,6 +386,8 @@ pub struct Core {
     latest_update: Arc<Mutex<Option<UpdateInfo>>>,
     failed_update: Arc<Mutex<Option<String>>>,
     services_started: Arc<AtomicBool>,
+    quitting: tokio::sync::watch::Sender<bool>,
+    detected_watch: Arc<Mutex<Option<playback::DetectedWatch>>>,
     discord_updates: tokio::sync::watch::Sender<Option<discord::PresenceInfo>>,
 }
 
@@ -354,6 +397,21 @@ impl Core {
         runtime: tokio::runtime::Handle,
         platform: Arc<dyn Platform>,
     ) -> Result<Self, String> {
+        Self::open_with_wait(
+            data_dir,
+            runtime,
+            platform,
+            &ProfileWait::new(Arc::default()),
+        )
+    }
+
+    pub fn open_with_wait(
+        data_dir: PathBuf,
+        runtime: tokio::runtime::Handle,
+        platform: Arc<dyn Platform>,
+        wait: &ProfileWait,
+    ) -> Result<Self, String> {
+        wait.check()?;
         let mut builder = std::fs::DirBuilder::new();
         #[cfg(unix)]
         {
@@ -365,7 +423,8 @@ impl Core {
             .create(&data_dir)
             .map_err(|e| e.to_string())?;
         #[cfg(unix)]
-        secure_profile_dir(&data_dir, true)?;
+        wait.secure_profile_dir(&data_dir, true)?;
+        wait.check()?;
         let db = db::Db::open(&data_dir.join("kurisu.db")).map_err(|e| e.to_string())?;
         Ok(Self::from_db(db, data_dir, runtime, platform))
     }
@@ -400,6 +459,7 @@ impl Core {
                 last_auth_expired: Mutex::new(None),
                 last_now_playing: Mutex::new(None),
                 last_tracking_prompt: Mutex::new(None),
+                staged_progress: Mutex::new(None),
             }),
             runtime,
             platform,
@@ -407,6 +467,8 @@ impl Core {
             latest_update: Arc::new(Mutex::new(None)),
             failed_update: Arc::new(Mutex::new(None)),
             services_started: Arc::new(AtomicBool::new(false)),
+            quitting: tokio::sync::watch::channel(false).0,
+            detected_watch: Default::default(),
             discord_updates: tokio::sync::watch::channel(None).0,
         }
     }
@@ -779,6 +841,9 @@ impl Core {
     }
 
     pub fn begin_login_intent(&self) -> u64 {
+        if *self.quitting.borrow() {
+            return self.generation();
+        }
         self.state.begin_auth_intent()
     }
 
@@ -788,16 +853,24 @@ impl Core {
         token: Option<String>,
         last_account: Option<i64>,
     ) -> Result<User, String> {
-        match token {
-            Some(token) => {
-                commands::login_with_token_inner(token, &self.state, intent, last_account).await
-            }
-            None => {
-                commands::login_oauth(self.platform.as_ref(), &self.state, intent, last_account)
-                    .await
-            }
+        let mut quitting = self.quitting.subscribe();
+        tokio::select! {
+            biased;
+            _ = quitting.wait_for(|quit| *quit) => Err("Sign-in cancelled during shutdown.".into()),
+            result = async {
+                match token {
+                    Some(token) => commands::login_with_token_inner(token, &self.state, intent, last_account).await,
+                    None => commands::login_oauth(self.platform.as_ref(), &self.state, intent, last_account).await,
+                }
+            } => result,
         }
     }
+
+    /// Cancel sign-in without invalidating playback writes draining in Services::shutdown.
+    pub fn begin_quit(&self) {
+        self.quitting.send_replace(true);
+    }
+
     pub fn cancel_login(&self) {
         self.state.cancel_login();
     }
@@ -814,7 +887,15 @@ impl Core {
         commands::current_user_mode(&self.state, true).await
     }
     pub async fn search_anime_page(&self, query: String, page: i64) -> Result<SearchPage, String> {
-        commands::search_anime_page(query, page, &self.state).await
+        self.search_anime_page_after(query, page, &[]).await
+    }
+    pub async fn search_anime_page_after(
+        &self,
+        query: String,
+        page: i64,
+        accepted_ids: &[i64],
+    ) -> Result<SearchPage, String> {
+        commands::search_anime_page(query, page, accepted_ids, &self.state).await
     }
     pub async fn get_season(&self, season: String, year: i64) -> Result<Vec<Media>, String> {
         commands::get_season(season, year, &self.state).await
@@ -890,6 +971,43 @@ impl Core {
     ) -> Result<(), String> {
         commands::bind_library_path(path, media_id, episode_offset, scope, &self.state).await
     }
+    pub async fn relink_library_file(
+        &self,
+        path: String,
+        media_id: i64,
+        episode_offset: Option<i64>,
+        expected_owner: i64,
+    ) -> Result<(), String> {
+        self.relink_library_path(
+            path,
+            media_id,
+            episode_offset,
+            LibraryBindingScope::File,
+            expected_owner,
+        )
+        .await
+    }
+
+    pub async fn relink_library_path(
+        &self,
+        path: String,
+        media_id: i64,
+        episode_offset: Option<i64>,
+        scope: LibraryBindingScope,
+        expected_owner: i64,
+    ) -> Result<(), String> {
+        commands::bind_library_path_checked(
+            path,
+            media_id,
+            episode_offset,
+            scope,
+            Some(expected_owner),
+            &self.state,
+        )
+        .await
+    }
+
+    /// Return the exact owner even when a different folder binding is active.
     pub async fn library_binding_for(&self, path: String) -> Result<Option<i64>, String> {
         commands::library_binding_for(path, &self.state).await
     }
@@ -953,7 +1071,10 @@ impl Core {
         commands::check_update().await
     }
     pub async fn install_update(&self) -> Result<String, String> {
-        commands::install_update(self.data_dir.clone()).await
+        commands::install_update(self.data_dir.clone(), None).await
+    }
+    pub async fn install_confirmed_update(&self, tag: String) -> Result<String, String> {
+        commands::install_update(self.data_dir.clone(), Some(&tag)).await
     }
     pub async fn get_pending_changes(&self) -> Result<Vec<PendingChange>, String> {
         sync_queue::get_pending_changes(&self.state).await
@@ -975,6 +1096,15 @@ impl Core {
     }
     pub async fn sync_pending_changes(&self) -> Result<Vec<PendingChange>, String> {
         sync_queue::sync_pending_changes(&self.state).await
+    }
+    /// Correct a removed entry's saved edit locally. Sending requires a new review.
+    pub async fn correct_absent_pending_change(
+        &self,
+        displayed: &PendingChange,
+        progress: Option<i64>,
+        score: Option<f64>,
+    ) -> Result<(), String> {
+        sync_queue::correct_absent_pending_change(displayed, progress, score, &self.state).await
     }
     pub async fn resolve_pending_change(
         &self,
@@ -1052,10 +1182,16 @@ mod core_tests {
             assert_eq!(current_mode(), mode);
 
             let injected = path.join("injected");
-            let error = secure_profile_dir_with_hook(&path, true, can_restore_profile_mode, || {
-                assert_eq!(current_mode(), 0o700);
-                fs::write(&injected, b"fixture").unwrap();
-            })
+            let error = secure_profile_dir_with_hook(
+                &ProfileWait::new(Arc::default()),
+                &path,
+                true,
+                can_restore_profile_mode,
+                || {
+                    assert_eq!(current_mode(), 0o700);
+                    fs::write(&injected, b"fixture").unwrap();
+                },
+            )
             .expect_err("reject a profile populated after tightening permissions");
             assert_eq!(
                 error,
@@ -1674,6 +1810,11 @@ mod core_tests {
             .unwrap();
         assert!(!save.is_finished());
         assert_eq!(core.local_entries().await.unwrap()[0].progress, 3);
+        let file = dir.join("episode03.mkv");
+        std::fs::write(&file, []).unwrap();
+        core.state.db.set_setting("tracking_auto_ask", "0").unwrap();
+        playback::tests::qualified_tick(&core, &file, 11, 3).await;
+        assert!(core.state.db.watch_history(7, 10, None).unwrap().is_empty());
         assert!(core.event_is_current(&offered));
         assert_eq!(
             core.recovery_events()
@@ -1692,6 +1833,7 @@ mod core_tests {
             assert_eq!(core.get_entry(11).await.unwrap().unwrap().progress, 2);
             assert!(core.get_pending_changes().await.unwrap().is_empty());
             assert!(core.event_is_current(&offered));
+            assert!(core.state.db.watch_history(7, 10, None).unwrap().is_empty());
             let (mut api, _) = anilist::mock_api(vec![(
                 200,
                 serde_json::json!({
@@ -1714,6 +1856,8 @@ mod core_tests {
                 usize::from(status == 503)
             );
         }
+        playback::tests::qualified_tick(&core, &file, 11, 3).await;
+        assert_eq!(core.state.db.watch_history(7, 10, None).unwrap().len(), 1);
         assert!(!core.event_is_current(&offered));
         assert!(!core
             .recovery_events()
@@ -1725,7 +1869,9 @@ mod core_tests {
 
     #[tokio::test]
     async fn rejected_progress_after_pending_read_keeps_prompt_for_retry() {
-        prompt_during_pending_read(400).await;
+        for status in [400, 200, 503] {
+            prompt_during_pending_read(status).await;
+        }
     }
 
     #[tokio::test]

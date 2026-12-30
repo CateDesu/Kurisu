@@ -353,12 +353,7 @@ pub async fn fetch_all(feeds: &[String]) -> Result<FeedFetch> {
                 for mut item in items {
                     // Keep entries distinct when different feeds reuse a raw GUID.
                     item.guid = format!("{feed}\u{1}{}", item.guid);
-                    let hash = item
-                        .info_hash
-                        .as_deref()
-                        .and_then(info_hash_aliases)
-                        .map(|[hex, _]| hex);
-                    if seen_guids.insert((item.guid.clone(), hash)) {
+                    if seen_guids.insert(release_key(&item)) {
                         out.push(item);
                     }
                 }
@@ -683,6 +678,19 @@ fn parse_date(s: &str) -> Option<i64> {
     None
 }
 
+pub(crate) fn normalized_link(link: &str) -> String {
+    let link = link.trim();
+    reqwest::Url::parse(link).map_or_else(|_| link.to_owned(), |url| url.into())
+}
+
+fn release_key(item: &RawItem) -> (String, String) {
+    let release = match item.info_hash.as_deref().and_then(info_hash_aliases) {
+        Some([hex, _]) => hex,
+        None => normalized_link(&item.link),
+    };
+    (item.guid.clone(), release)
+}
+
 fn finish_item(mut it: RawItem) -> RawItem {
     if it.guid.is_empty() {
         it.guid = it.link.clone();
@@ -789,6 +797,27 @@ pub fn magnet_for(info_hash: &str, title: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn reused_guid_uses_link_or_canonical_info_hash() {
+        let mut seen = std::collections::HashSet::new();
+        for (link, hash, unique) in [
+            ("https://example.org/a", None, true),
+            ("https://example.org/b", None, true),
+            ("https://example.org/a", None, false),
+            ("https://EXAMPLE.org:443/a", None, false),
+            ("https://example.org/a", Some("0".repeat(40)), true),
+            ("https://example.org/b", Some("A".repeat(32)), false),
+        ] {
+            let item = super::RawItem {
+                guid: "reused".into(),
+                link: link.into(),
+                info_hash: hash,
+                ..Default::default()
+            };
+            assert_eq!(seen.insert(super::release_key(&item)), unique);
+        }
+    }
+
     #[cfg(feature = "test-support")]
     #[test]
     fn fixture_origin_preserves_search_query_and_rejects_unsafe_settings() {

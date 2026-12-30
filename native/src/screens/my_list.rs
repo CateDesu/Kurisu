@@ -192,7 +192,7 @@ impl Workspace {
             .flex_col()
             .bg(rgb(BASE))
             .text_color(rgb(INK))
-            .child(self.render_pending_bar(cx))
+            .child(self.render_pending_bar(window, cx))
             .child(self.render_now_playing())
             .children(self.render_editor_refresh_error(cx))
             .child(content)
@@ -773,7 +773,7 @@ impl Workspace {
                     }),
             );
         }
-        if !self.list.step_error.is_empty() {
+        if let Some((message, review)) = self.progress.first_progress_error(self.generation) {
             let mut warning = div()
                 .border_1()
                 .border_color(rgb(0xab5d55).opacity(0.3))
@@ -782,13 +782,11 @@ impl Workspace {
                 .text_color(rgb(ERROR))
                 .p(px(8.))
                 .mb(px(16.))
-                .child(format!(
-                    "Episode update needs attention: {}",
-                    self.list.step_error
-                ));
-            if let Some(review) = self.progress.first_review(self.generation) {
+                .child(format!("Episode update needs attention: {message}"));
+            if let Some(review) = review {
                 let id = review.id;
                 let remote = review.progress;
+                let action_id = review.action_id();
                 let keep_latest = review.clone();
                 let disabled = self.edits_fenced()
                     || self.modal_open()
@@ -819,21 +817,20 @@ impl Workspace {
                             .flex_wrap()
                             .gap(px(6.))
                             .child(
-                                button(format!("keep-latest-{id}"), label, disabled).on_click(
-                                    cx.listener(move |this, _, window, cx| {
+                                button(format!("keep-latest-{action_id}"), label, disabled)
+                                    .on_click(cx.listener(move |this, _, window, cx| {
                                         this.resolve_progress_review(
                                             &keep_latest,
                                             false,
                                             window,
                                             cx,
                                         )
-                                    }),
-                                ),
+                                    })),
                             )
                             .when(remote.is_some(), |actions| {
                                 actions.child(
                                     button(
-                                        format!("use-my-progress-{id}"),
+                                        format!("use-my-progress-{action_id}"),
                                         "Use my edit",
                                         disabled,
                                     )

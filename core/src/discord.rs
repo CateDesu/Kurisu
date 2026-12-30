@@ -20,6 +20,7 @@ pub struct PresenceInfo {
     pub playing: bool,
     pub length_us: i64,
     pub position_us: i64,
+    pub rate: f64,
     pub cover_url: Option<String>,
     pub total_episodes: Option<i64>,
 }
@@ -28,6 +29,7 @@ struct Shown {
     title: String,
     episode: Option<i64>,
     playing: bool,
+    rate: f64,
     /// Unix milliseconds. Seeks change this while steady playback leaves it nearly constant.
     end_ms: i64,
     cover_url: Option<String>,
@@ -39,9 +41,11 @@ const SEEK_DRIFT_MS: i64 = 30_000;
 #[derive(Default)]
 struct Presence {
     client: Option<transport::Client>,
+    endpoint: usize,
     shown: Option<Shown>,
     fail_count: u32,
     retry_at: Option<Instant>,
+    ack_deadline: Option<Instant>,
 }
 
 const IPC_DEADLINE: Duration = Duration::from_secs(3);
@@ -76,31 +80,41 @@ async fn run_worker(
         let desired = updates.borrow_and_update().clone();
         let enabled = desired.is_some();
         tokio::select! {
-            changed = updates.changed() => {
-                presence.clear();
-                if changed.is_err() { break; }
-                continue;
-            }
-            result = tokio::time::timeout(deadline, presence.apply(desired, &paths)) => {
+            biased;
+            result = tokio::time::timeout(deadline, presence.apply(desired, &paths, deadline)) => {
                 if !matches!(result, Ok(Ok(()))) {
                     presence.failed(retry_delay);
                     log::debug!("Discord presence failed or timed out");
                 }
             }
+            changed = updates.changed() => {
+                presence.clear();
+                if changed.is_err() { break; }
+                continue;
+            }
         }
         loop {
-            let retry_at = presence.retry_at.filter(|_| enabled);
+            let wake_at = presence
+                .ack_deadline
+                .or(presence.retry_at.filter(|_| enabled));
             tokio::select! {
+                biased;
+                _ = async {
+                    match wake_at {
+                        Some(at) => tokio::time::sleep_until(at).await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    if presence.ack_deadline.is_some() {
+                        presence.failed(retry_delay);
+                        continue;
+                    }
+                    break;
+                }
                 changed = updates.changed() => {
                     if changed.is_err() { return; }
                     break;
                 }
-                _ = async {
-                    match retry_at {
-                        Some(at) => tokio::time::sleep_until(at).await,
-                        None => std::future::pending().await,
-                    }
-                } => break,
                 received = async {
                     match presence.client.as_mut() {
                         Some(client) => client.receive().await,
@@ -110,11 +124,13 @@ async fn run_worker(
                     let result = match received {
                         Ok(transport::Received::Ping(payload)) => {
                             let client = presence.client.as_mut().unwrap();
-                            tokio::time::timeout(deadline, client.pong(&payload)).await
+                            let until = presence.ack_deadline.unwrap_or_else(|| Instant::now() + deadline);
+                            tokio::time::timeout_at(until, client.pong(&payload)).await
                         }
                         Ok(transport::Received::ActivityAccepted) => {
+                            presence.ack_deadline = None;
                             presence.fail_count = 0;
-                            continue;
+                            break;
                         }
                         Ok(transport::Received::Other) => continue,
                         Err(error) => Ok(Err(error)),
@@ -130,6 +146,9 @@ async fn run_worker(
 
 impl Presence {
     fn failed(&mut self, retry_delay: fn(u32) -> Duration) {
+        if self.client.is_some() {
+            self.endpoint += 1;
+        }
         self.clear();
         self.fail_count = self.fail_count.saturating_add(1);
         self.retry_at = Some(Instant::now() + retry_delay(self.fail_count));
@@ -138,15 +157,19 @@ impl Presence {
     fn clear(&mut self) {
         self.shown = None;
         self.client = None;
+        self.ack_deadline = None;
     }
 
     async fn apply(
         &mut self,
         desired: Option<PresenceInfo>,
         paths: &[PathBuf],
+        deadline: Duration,
     ) -> std::io::Result<()> {
         match desired {
-            Some(d) => self.set(&d, paths).await,
+            // Keep one outstanding nonce and send the latest state after its acknowledgement.
+            Some(_) if self.ack_deadline.is_some() => Ok(()),
+            Some(d) => self.set(&d, paths, deadline).await,
             None => {
                 self.clear();
                 Ok(())
@@ -154,7 +177,12 @@ impl Presence {
         }
     }
 
-    async fn set(&mut self, d: &PresenceInfo, paths: &[PathBuf]) -> std::io::Result<()> {
+    async fn set(
+        &mut self,
+        d: &PresenceInfo,
+        paths: &[PathBuf],
+        deadline: Duration,
+    ) -> std::io::Result<()> {
         let end_ms = end_timestamp_ms(d);
         if self.client.is_some() && !changed(self.shown.as_ref(), d, end_ms) {
             return Ok(());
@@ -166,7 +194,9 @@ impl Presence {
         }
         if self.client.is_none() {
             let id = client_id();
-            self.client = Some(transport::Client::connect(paths, &id).await?);
+            let (client, index) = transport::Client::connect(paths, &id, self.endpoint).await?;
+            self.endpoint = index;
+            self.client = Some(client);
         }
         let activity = build_activity(d, end_ms);
         let Some(client) = self.client.as_mut() else {
@@ -174,10 +204,12 @@ impl Presence {
         };
         match client.set_activity(activity).await {
             Ok(()) => {
+                self.ack_deadline = Some(Instant::now() + deadline);
                 self.shown = Some(Shown {
                     title: d.title.clone(),
                     episode: d.episode,
                     playing: d.playing,
+                    rate: d.rate,
                     end_ms,
                     cover_url: d.cover_url.clone(),
                     total_episodes: d.total_episodes,
@@ -197,21 +229,27 @@ fn changed(shown: Option<&Shown>, d: &PresenceInfo, end_ms: i64) -> bool {
     s.title != d.title
         || s.episode != d.episode
         || s.playing != d.playing
+        || s.rate != d.rate
         || (s.end_ms - end_ms).abs() > SEEK_DRIFT_MS
         || s.cover_url != d.cover_url
         || s.total_episodes != d.total_episodes
+}
+
+pub(crate) fn playback_rate(rate: Option<f64>) -> f64 {
+    rate.filter(|rate| rate.is_finite() && *rate > 0.0)
+        .unwrap_or(1.0)
 }
 
 fn end_timestamp_ms(d: &PresenceInfo) -> i64 {
     if !d.playing || d.length_us <= 0 || d.position_us >= d.length_us {
         return 0;
     }
-    let remaining_ms = (d.length_us - d.position_us) / 1_000;
+    let remaining_ms = (d.length_us.saturating_sub(d.position_us) as f64 / 1_000.0 / d.rate) as i64;
     let now_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|t| t.as_millis() as i64)
         .unwrap_or(0);
-    now_ms + remaining_ms
+    now_ms.saturating_add(remaining_ms)
 }
 
 fn state_line(episode: Option<i64>, total: Option<i64>, playing: bool) -> String {
@@ -266,9 +304,48 @@ mod tests {
             playing: true,
             length_us: 24 * 60 * 1_000_000,
             position_us: 10 * 60 * 1_000_000,
+            rate: 1.0,
             cover_url: Some("https://s4.anilist.co/cover.jpg".into()),
             total_episodes: Some(28),
         }
+    }
+
+    #[test]
+    fn end_time_uses_playback_rate_even_for_small_changes() {
+        let mut d = playing();
+        for (rate, seconds) in [
+            (0.5, 1680),
+            (1.0, 840),
+            (2.0, 420),
+            (0.0, 840),
+            (-1.0, 840),
+            (f64::NAN, 840),
+            (f64::INFINITY, 840),
+        ] {
+            d.rate = playback_rate(Some(rate));
+            let now = || {
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap()
+                    .as_millis() as i64
+            };
+            let before = now();
+            let end = end_timestamp_ms(&d);
+            assert!((before..=now()).contains(&(end - seconds * 1000)));
+        }
+        d.playing = false;
+        assert_eq!(end_timestamp_ms(&d), 0);
+        assert_eq!(playback_rate(None), 1.0);
+        let shown = Shown {
+            title: d.title.clone(),
+            episode: d.episode,
+            playing: false,
+            rate: 1.01,
+            end_ms: 0,
+            cover_url: d.cover_url.clone(),
+            total_episodes: d.total_episodes,
+        };
+        assert!(changed(Some(&shown), &d, 0));
     }
 
     #[test]
@@ -357,6 +434,133 @@ mod tests {
     #[cfg(unix)]
     async fn ready(socket: &mut tokio::net::UnixStream) {
         write_frame(socket, 1, json!({"evt":"READY"})).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn missing_partial_and_wrong_acknowledgements_reconnect() {
+        use tokio::io::AsyncWriteExt;
+        let path = std::env::temp_dir().join(format!("kurisu-discord-ack-{}", std::process::id()));
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let (tx, rx) = watch::channel(Some(playing()));
+        let worker = tokio::spawn(run_worker(
+            rx,
+            vec![path.clone()],
+            Duration::from_millis(150),
+            |_| Duration::from_millis(10),
+        ));
+        let result = tokio::time::timeout(Duration::from_secs(4), async {
+            let mut sockets = Vec::new();
+            for index in 0..4 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                read_frame(&mut socket, 0).await;
+                ready(&mut socket).await;
+                let activity = read_frame(&mut socket, 1).await;
+                match index {
+                    0 => {}
+                    1 => socket
+                        .write_all(&[1, 0, 0, 0, 16, 0, 0, 0, b'{'])
+                        .await
+                        .unwrap(),
+                    2 => {
+                        write_frame(
+                            &mut socket,
+                            1,
+                            json!({"cmd":"SET_ACTIVITY","nonce":"wrong"}),
+                        )
+                        .await
+                    }
+                    _ => {
+                        write_frame(
+                            &mut socket,
+                            1,
+                            json!({"cmd":"SET_ACTIVITY","nonce":activity["nonce"]}),
+                        )
+                        .await;
+                        tokio::time::sleep(Duration::from_millis(220)).await;
+                        write_frame(&mut socket, 3, json!("alive")).await;
+                        assert_eq!(read_frame(&mut socket, 4).await, "alive");
+                    }
+                }
+                sockets.push(socket);
+            }
+        });
+        let updates = async {
+            loop {
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                tx.send_replace(Some(playing()));
+            }
+        };
+        let result = tokio::select! { result = result => result, _ = updates => unreachable!() };
+        drop(tx);
+        worker.await.unwrap();
+        std::fs::remove_file(path).unwrap();
+        result.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn failed_activity_yields_to_the_next_discord_socket() {
+        for failure in ["eof", "error", "timeout"] {
+            check_activity_failover(failure).await;
+        }
+    }
+
+    #[cfg(unix)]
+    async fn check_activity_failover(failure: &str) {
+        let path = |name| {
+            std::env::temp_dir().join(format!("kurisu-discord-{name}-{}", std::process::id()))
+        };
+        let silent = tokio::net::UnixListener::bind(path("silent")).unwrap();
+        let healthy = tokio::net::UnixListener::bind(path("healthy")).unwrap();
+        let (tx, rx) = watch::channel(Some(playing()));
+        let worker = tokio::spawn(run_worker(
+            rx,
+            vec![path("absent"), path("silent"), path("healthy")],
+            Duration::from_millis(150),
+            |_| Duration::from_millis(10),
+        ));
+        let result = tokio::time::timeout(Duration::from_secs(3), async {
+            let (mut first, _) = silent.accept().await.unwrap();
+            read_frame(&mut first, 0).await;
+            ready(&mut first).await;
+            let old = read_frame(&mut first, 1).await;
+            match failure {
+                "eof" => drop(first),
+                "error" => {
+                    write_frame(
+                        &mut first,
+                        1,
+                        json!({"cmd":"SET_ACTIVITY","evt":"ERROR","nonce":old["nonce"]}),
+                    )
+                    .await
+                }
+                _ => {}
+            }
+            let (mut second, _) = tokio::select! {
+                result = healthy.accept() => result.unwrap(),
+                _ = silent.accept() => return false,
+            };
+            read_frame(&mut second, 0).await;
+            ready(&mut second).await;
+            let activity = read_frame(&mut second, 1).await;
+            assert_ne!(old["nonce"], activity["nonce"]);
+            write_frame(
+                &mut second,
+                1,
+                json!({"cmd":"SET_ACTIVITY","nonce":activity["nonce"]}),
+            )
+            .await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            write_frame(&mut second, 3, json!("alive")).await;
+            read_frame(&mut second, 4).await == "alive"
+        })
+        .await;
+        drop(tx);
+        worker.await.unwrap();
+        std::fs::remove_file(path("silent")).unwrap();
+        std::fs::remove_file(path("healthy")).unwrap();
+        assert!(result.unwrap(), "{failure}");
     }
 
     #[cfg(unix)]

@@ -1,10 +1,59 @@
 use gpui::{AnyElement, Context, InteractiveElement, Window, deferred, div, prelude::*, px, rgb};
-use kurisu_core::Platform;
+use kurisu_core::{AbsentCorrection, Platform};
 
-use super::state::status_label;
-use super::{BarrierAction, ModalFocus, ModalLayer, Workspace};
+use super::state::{clamp_score, status_label};
+use super::{
+    BarrierAction, ModalFocus, ModalLayer, PendingAction, PendingChange, TextInput, Workspace,
+};
 use crate::components::{button, dialog, eyebrow, heading};
 use crate::theme::{ACCENT, BASE, DIM, EDGE, ERROR, PANEL, PANEL_2};
+
+fn correction_score_label(format: Option<&str>) -> Option<&'static str> {
+    match format {
+        Some("POINT_3") => Some("Score 0–3"),
+        Some("POINT_5") => Some("Score 0–5"),
+        Some("POINT_10") => Some("Score 0–10"),
+        Some("POINT_10_DECIMAL") => Some("Score 0–10 in tenths"),
+        Some("POINT_100") => Some("Score 0–100"),
+        _ => None,
+    }
+}
+
+fn correction_action(
+    bounds: &AbsentCorrection,
+    progress: Option<&str>,
+    score: Option<&str>,
+) -> Result<PendingAction, String> {
+    let progress = progress
+        .map(|value| {
+            let max = bounds
+                .episodes
+                .unwrap_or(i32::MAX.into())
+                .min(i32::MAX.into());
+            value
+                .trim()
+                .parse::<i64>()
+                .ok()
+                .filter(|n| (0..=max).contains(n))
+                .ok_or_else(|| format!("Enter an episode from 0 to {max}."))
+        })
+        .transpose()?;
+    let score = score
+        .map(|value| {
+            let format = bounds.score_format.as_deref();
+            value
+                .trim()
+                .parse::<f64>()
+                .ok()
+                .filter(|&n| {
+                    n == 0.0
+                        || correction_score_label(format).is_some() && n == clamp_score(n, format)
+                })
+                .ok_or("Enter a score in your current AniList format.")
+        })
+        .transpose()?;
+    Ok(PendingAction::Correct { progress, score })
+}
 
 impl Workspace {
     fn open_update_modal_release(
@@ -78,7 +127,9 @@ impl Workspace {
                 window.focus(&self.editor_status_focus, cx);
                 cx.notify();
             }
-            Some(ModalLayer::Editor) => self.dismiss_editor(cx),
+            Some(ModalLayer::Editor) => {
+                self.leave_clean_editor(cx);
+            }
             Some(
                 ModalLayer::LibraryRemove | ModalLayer::LibraryUnlink | ModalLayer::LibraryBind,
             ) => self.dismiss_library_dialog(cx),
@@ -256,7 +307,90 @@ impl Workspace {
             )
     }
 
-    pub(super) fn render_pending_bar(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    fn correction_controls(
+        &self,
+        item: &PendingChange,
+        bounds: &AbsentCorrection,
+        action_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let bounds = bounds.clone();
+        let disabled = self.pending_actions_disabled();
+        let mut fields = Vec::new();
+        let mut field = |name: &str, label: String| {
+            let input =
+                window.use_keyed_state(format!("pending-{name}-{action_id}"), cx, |win, cx| {
+                    let mut input = TextInput::new("", name, win, cx);
+                    input.set_accessible_label(format!("{label} for {}", item.title), cx);
+                    input
+                });
+            input.update(cx, |input, cx| input.set_disabled(disabled, cx));
+            fields.push(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(label)
+                    .child(div().w(px(92.)).child(input.clone())),
+            );
+            input
+        };
+        let progress = item.needs_progress_correction.then(|| {
+            field(
+                "Episode",
+                bounds
+                    .episodes
+                    .map_or_else(|| "Episode".into(), |n| format!("Episode 0–{n}")),
+            )
+        });
+        let score = item.needs_score_correction.then(|| {
+            let label = correction_score_label(bounds.score_format.as_deref())
+                .unwrap_or("Enter 0 to clear score");
+            field("Score", label.into())
+        });
+        let displayed = item.clone();
+        div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(8.))
+            .children(fields)
+            .child(
+                button(
+                    format!("pending-correct-{action_id}"),
+                    "Save correction",
+                    disabled,
+                )
+                .aria_label(format!("Save correction for {}", item.title))
+                .aria_description(
+                    "Updates the saved change on this device. Review it before sending to AniList.",
+                )
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    if this.pending_actions_disabled() {
+                        return;
+                    }
+                    match correction_action(
+                        &bounds,
+                        progress.as_ref().map(|field| field.read(cx).value()),
+                        score.as_ref().map(|field| field.read(cx).value()),
+                    ) {
+                        Ok(action) => this.resolve_pending(action, displayed.clone(), window, cx),
+                        Err(error) => {
+                            this.pending_error = error;
+                            this.pending_error_media = Some(displayed.media_id);
+                            cx.notify();
+                        }
+                    }
+                })),
+            )
+    }
+
+    pub(super) fn render_pending_bar(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         if self.profile.is_none() || self.pending.is_empty() && self.pending_error.is_empty() {
             return div().into_any();
         }
@@ -334,7 +468,12 @@ impl Workspace {
             for item in &self.pending {
                 let id = item.media_id;
                 let summary = format!(
-                    "{}{}",
+                    "{}{}{}",
+                    if item.deleting {
+                        "Pending removal · "
+                    } else {
+                        ""
+                    },
                     item.title,
                     item.progress
                         .map_or_else(String::new, |value| format!(" · Episode {value}"))
@@ -355,6 +494,7 @@ impl Workspace {
                 let action_description = format!("Saved change for {summary}. {description}");
                 let mut row = div()
                     .id(format!("pending-item-{id}"))
+                    .flex_shrink_0()
                     .role(gpui::Role::Group)
                     .aria_label(format!("Saved change for {summary}"))
                     .aria_description(description.clone())
@@ -373,14 +513,18 @@ impl Workspace {
                 }
                 if item.conflict {
                     let action_id = format!(
-                        "{}-{id}-{}-{:?}-{:?}-{:?}-{:?}-{}",
+                        "{}-{}-{id}-{:?}-{}-{:?}-{:?}-{:?}",
+                        self.generation,
                         item.account_id,
+                        item.target_entry_id,
                         item.revision,
-                        item.progress,
-                        item.status,
-                        item.score,
-                        item.repeat,
-                        item.missing_media,
+                        (item.progress, &item.status, item.score, item.repeat),
+                        (item.missing_media, item.deleting, item.damaged),
+                        (
+                            &item.absent_correction,
+                            item.needs_progress_correction,
+                            item.needs_score_correction
+                        ),
                     );
                     let displayed = item.clone();
                     let remote_action = if item.missing_media {
@@ -399,11 +543,19 @@ impl Workspace {
                         .aria_description(action_description.clone())
                         .on_click(cx.listener(
                             move |this, _, window, cx| {
-                                this.resolve_pending(false, displayed.clone(), window, cx)
+                                this.resolve_pending(
+                                    PendingAction::KeepRemote,
+                                    displayed.clone(),
+                                    window,
+                                    cx,
+                                )
                             },
                         )),
                     );
-                    if !item.missing_media {
+                    if let Some(bounds) = &item.absent_correction {
+                        row = row
+                            .child(self.correction_controls(item, bounds, &action_id, window, cx));
+                    } else if !item.missing_media && !item.damaged {
                         let displayed = item.clone();
                         actions = actions.child(
                             button(
@@ -416,7 +568,12 @@ impl Workspace {
                             .aria_description(action_description)
                             .on_click(cx.listener(
                                 move |this, _, window, cx| {
-                                    this.resolve_pending(true, displayed.clone(), window, cx)
+                                    this.resolve_pending(
+                                        PendingAction::Send,
+                                        displayed.clone(),
+                                        window,
+                                        cx,
+                                    )
                                 },
                             )),
                         );
@@ -644,6 +801,7 @@ impl Workspace {
             let version = update.version.clone();
             let current = update.current.clone();
             let tag = update.tag.clone();
+            let later_tag = tag.clone();
             let url = update.html_url.clone();
             let can_install = update.can_install;
             let restart_pending = self.restart_pending || update.restart_pending;
@@ -683,12 +841,19 @@ impl Workspace {
                     .gap(px(8.))
                     .child(
                         button(
-                            "update-later",
+                            format!("update-later-{tag}"),
                             if restart_pending { "Got it" } else { "Later" },
                             self.update_busy || active != Some(ModalLayer::Update),
                         )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            if this.update_busy || this.active_modal() != Some(ModalLayer::Update) {
+                        .debug_selector(|| "update-later".into())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if this.update_busy
+                                || this.active_modal() != Some(ModalLayer::Update)
+                                || this
+                                    .update
+                                    .as_ref()
+                                    .is_none_or(|update| update.tag != later_tag)
+                            {
                                 return;
                             }
                             if let Some(update) = this.update.take() {
@@ -699,7 +864,7 @@ impl Workspace {
                     )
                     .child(
                         button(
-                            "update-install",
+                            format!("update-install-{tag}"),
                             if restart_pending {
                                 "Installed"
                             } else if can_install {
@@ -716,10 +881,9 @@ impl Workspace {
                                 if this.edits_fenced()
                                     || this.active_modal() != Some(ModalLayer::Update)
                                     || this.restart_pending
-                                    || this
-                                        .update
-                                        .as_ref()
-                                        .is_none_or(|update| update.restart_pending)
+                                    || this.update.as_ref().is_none_or(|update| {
+                                        update.restart_pending || update.tag != tag
+                                    })
                                 {
                                     return;
                                 }
@@ -798,7 +962,7 @@ impl Workspace {
                 if self.barrier_blocked_by_inactive_drafts {
                     alert = alert.child(
                         button(
-                            "discard-other-account-drafts",
+                            ("discard-other-account-drafts", self.barrier_revision),
                             "Discard other account drafts and continue",
                             false,
                         )
@@ -816,28 +980,38 @@ impl Workspace {
                         "Continue without saving"
                     };
                     alert = alert.child(
-                        button("discard-barrier", discard_label, false)
-                            .debug_selector(|| "discard-barrier".into())
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.discard_barrier(window, cx)),
-                            ),
+                        button(
+                            ("discard-barrier", self.barrier_revision),
+                            discard_label,
+                            false,
+                        )
+                        .debug_selector(|| "discard-barrier".into())
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.discard_barrier(window, cx)),
+                        ),
                     );
                 }
                 if self.barrier_can_retry {
                     alert = alert.child(
-                        button("retry-barrier", "Retry saves", false)
-                            .debug_selector(|| "retry-barrier".into())
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.retry_barrier(window, cx)),
-                            ),
+                        button(
+                            ("retry-barrier", self.barrier_revision),
+                            "Retry saves",
+                            false,
+                        )
+                        .debug_selector(|| "retry-barrier".into())
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.retry_barrier(window, cx)),
+                        ),
                     );
                 }
                 alert = alert.child(
-                    button("cancel-failed-barrier", "Cancel", false)
-                        .debug_selector(|| "cancel-failed-barrier".into())
-                        .on_click(
-                            cx.listener(|this, _, window, cx| this.cancel_barrier(window, cx)),
-                        ),
+                    button(
+                        ("cancel-failed-barrier", self.barrier_revision),
+                        "Cancel",
+                        false,
+                    )
+                    .debug_selector(|| "cancel-failed-barrier".into())
+                    .on_click(cx.listener(|this, _, window, cx| this.cancel_barrier(window, cx))),
                 );
             } else {
                 alert = alert
@@ -937,6 +1111,312 @@ fn modal_container(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui::test]
+    fn releasing_later_on_a_new_release_keeps_it_open(cx: &mut gpui::TestAppContext) {
+        use super::super::workspace_tests::{fixture, update_fixture};
+        let (core, _runtime, _dir) = fixture();
+        let (view, cx) =
+            cx.add_window_view(|win, cx| Workspace::new_with_session_restore(core, win, cx, false));
+        view.update(cx, |w, cx| {
+            w.show_update(update_fixture());
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let bounds = cx.debug_bounds("update-later").unwrap();
+        cx.simulate_mouse_down(
+            bounds.center(),
+            gpui::MouseButton::Left,
+            gpui::Modifiers::default(),
+        );
+        view.update(cx, |w, cx| {
+            let mut next = update_fixture();
+            next.tag = "v3.0.0".into();
+            next.version = "3.0.0".into();
+            w.show_update(next);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert_eq!(cx.debug_bounds("update-later"), Some(bounds));
+        cx.simulate_mouse_up(
+            bounds.center(),
+            gpui::MouseButton::Left,
+            gpui::Modifiers::default(),
+        );
+        view.read_with(cx, |w, _| {
+            assert_eq!(w.update.as_ref().unwrap().tag, "v3.0.0")
+        });
+        cx.simulate_click(bounds.center(), gpui::Modifiers::default());
+        view.read_with(cx, |w, _| {
+            assert!(w.update.is_none());
+            assert_eq!(w.dismissed_update, "v3.0.0");
+        });
+    }
+
+    #[cfg(feature = "fixture-runtime")]
+    #[gpui::test]
+    fn absent_correction_requires_fresh_send_before_recreating_entry(
+        tc: &mut gpui::TestAppContext,
+    ) {
+        use super::super::fixture_server::{child_gate, serve};
+        use super::super::workspace_tests::{
+            accessible_button, click_button, database_fixture, settle,
+        };
+        use gpui::accesskit::{ActionData, ActionRequest, TreeId};
+        use kurisu_core::models::{Media, User};
+        use serde_json::json;
+        use std::time::{Duration, Instant};
+
+        const CHILD: &str = "KURISU_ABSENT_CORRECTION";
+        let Some(gate) = child_gate(CHILD) else {
+            let mut requests = Vec::new();
+            serve(
+                std::thread::current().name().unwrap(),
+                CHILD,
+                "KURISU_FIXTURE_GRAPHQL",
+                |mut http, child| {
+                    let request = http.json();
+                    let query = request["query"].as_str().unwrap();
+                    let data = if query.contains("Viewer") {
+                        json!({"Page":{"notifications":[]},"Viewer":{"id":7,"name":"Saved","unreadNotificationCount":0,"mediaListOptions":{"scoreFormat":"POINT_5"}}})
+                    } else {
+                        assert!(child.gate.exists(), "AniList request before Send: {query}");
+                        if query.contains("SaveMediaListEntry") {
+                            requests.push("save");
+                            let vars = &request["variables"];
+                            assert_eq!(vars["progress"], 12);
+                            assert_eq!(vars["status"], "COMPLETED");
+                            assert_eq!(vars["score"], 4.0);
+                            assert_eq!(vars["repeat"], 2);
+                            json!({"SaveMediaListEntry":{"id":55,"mediaId":9,"status":"COMPLETED","progress":12,"score":4.0,"repeat":2,"updatedAt":1}})
+                        } else {
+                            assert!(query.contains("mediaListEntry"));
+                            requests.push("lookup");
+                            json!({"Media":{"id":9,"episodes":12,"mediaListEntry":null}})
+                        }
+                    };
+                    http.reply_json(200, json!({"data":data})).unwrap();
+                },
+            );
+            assert_eq!(requests, ["lookup", "save"]);
+            return;
+        };
+        let (dir, runtime, db) = database_fixture();
+        db.replace_account(
+            "fixture",
+            &User {
+                id: 7,
+                score_format: Some("POINT_5".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        db.upsert_media(&Media {
+            id: 9,
+            title_english: Some("Series".into()),
+            episodes: Some(12),
+            ..Default::default()
+        })
+        .unwrap();
+        db.0.lock().execute(
+            "INSERT INTO pending_change (account_id,media_id,payload) VALUES (7,9,?1)",
+            [json!({
+                "media_id":9,"base":null,"score_format":"POINT_100",
+                "patch":{"score":90.0,"progress":15,"repeat":2,"review_target":{"entry_id":null}},
+                "error":"AniList replaced this entry while a change was waiting. Choose which version to keep.",
+                "conflict":true,"revision":"removed"
+            }).to_string()],
+        ).unwrap();
+        let core = dir.open_core(&runtime);
+        let user = runtime.block_on(core.current_user()).unwrap().unwrap();
+        let (view, cx) = tc.add_window_view(|win, cx| {
+            Workspace::new_with_session_restore(core.clone(), win, cx, false)
+        });
+        let pending = runtime.block_on(core.get_pending_changes()).unwrap();
+        assert!(pending[0].absent_correction.is_some(), "{pending:?}");
+        view.update(cx, |w, cx| {
+            w.profile = Some(user);
+            w.pending_expanded = true;
+            let mut progress_only = pending[0].clone();
+            progress_only.media_id = 10;
+            progress_only.title = "Progress only".into();
+            progress_only.needs_score_correction = false;
+            let mut score_only = pending[0].clone();
+            score_only.media_id = 11;
+            score_only.title = "Score only".into();
+            score_only.needs_progress_correction = false;
+            w.pending = pending;
+            w.pending.extend([progress_only, score_only]);
+            cx.notify();
+        });
+        cx.simulate_accessibility_activation();
+        cx.run_until_parked();
+        let tree = cx.take_accessibility_tree_update().unwrap();
+        let node = |label: &str| {
+            tree.nodes
+                .iter()
+                .find_map(|(id, node)| (node.label() == Some(label)).then_some(*id))
+        };
+        assert!(node("Episode 0–12 for Progress only").is_some());
+        assert!(node("Score 0–5 for Progress only").is_none());
+        assert!(node("Episode 0–12 for Score only").is_none());
+        assert!(node("Score 0–5 for Score only").is_some());
+        assert!(node("Send saved change for Series").is_none());
+        let save = node("Save correction for Series").unwrap();
+        let set = |name, value: &str| {
+            cx.simulate_accessibility_action(ActionRequest {
+                action: gpui::AccessibleAction::SetValue,
+                target_tree: TreeId::ROOT,
+                target_node: node(name).unwrap(),
+                data: Some(ActionData::Value(value.into())),
+            })
+        };
+        set("Episode 0–12 for Series", "15");
+        set("Score 0–5 for Series", "4.5");
+        for (label, value, error) in [
+            ("Episode 0–12 for Series", "12", "episode"),
+            ("Score 0–5 for Series", "4", "score"),
+        ] {
+            click_button(cx, save);
+            view.read_with(cx, |w, _| {
+                assert!(
+                    !w.pending_busy && w.pending_error.contains(error),
+                    "{}",
+                    w.pending_error
+                );
+            });
+            set(label, value);
+        }
+        click_button(cx, save);
+        let wait = |cx: &mut gpui::VisualTestContext| {
+            let deadline = Instant::now() + Duration::from_secs(4);
+            loop {
+                settle(cx, &runtime);
+                if view.read_with(cx, |w, _| {
+                    assert!(w.pending_error.is_empty(), "{}", w.pending_error);
+                    !w.pending_busy
+                        && w.pending
+                            .first()
+                            .is_none_or(|item| item.revision != "removed")
+                }) {
+                    break;
+                }
+                assert!(Instant::now() < deadline);
+            }
+        };
+        wait(cx);
+        view.read_with(cx, |w, _| {
+            let review = &w.pending[0];
+            assert!(review.conflict && review.absent_correction.is_none());
+            assert_eq!(
+                (review.progress, review.score, review.repeat),
+                (Some(12), Some(4.0), Some(2))
+            );
+            assert_eq!(review.status.as_deref(), Some("COMPLETED"));
+            assert!(w.list.entry(9).is_none());
+        });
+        assert!(db.get_entry(9).unwrap().is_none());
+        let send = accessible_button(cx, "Send saved change for Series");
+        click_button(cx, save);
+        view.read_with(cx, |w, _| assert_eq!(w.active_writes, 0));
+        std::fs::write(gate, "send").unwrap();
+        click_button(cx, send);
+        wait(cx);
+        assert_eq!(db.get_entry(9).unwrap().unwrap().id, Some(55));
+        assert!(
+            runtime
+                .block_on(core.get_pending_changes())
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[gpui::test]
+    fn pending_removal_and_damaged_changes_publish_distinct_actions(cx: &mut gpui::TestAppContext) {
+        let (core, _runtime, _dir) = super::super::workspace_tests::fixture();
+        let (view, cx) =
+            cx.add_window_view(|win, cx| Workspace::new_with_session_restore(core, win, cx, false));
+        view.update(cx, |w, cx| {
+            w.profile = Some(kurisu_core::User {
+                id: 7,
+                ..Default::default()
+            });
+            w.pending_expanded = true;
+            w.pending = vec![kurisu_core::PendingChange {
+                account_id: 7,
+                media_id: 9,
+                revision: "original".into(),
+                title: "Series".into(),
+                progress: None,
+                status: None,
+                score: None,
+                needs_score_correction: false,
+                needs_progress_correction: false,
+                target_entry_id: None,
+                absent_correction: None,
+                repeat: None,
+                conflict: true,
+                deleting: false,
+                damaged: false,
+                missing_media: false,
+                error: Some("Entry replaced".into()),
+            }];
+            cx.notify();
+        });
+        cx.simulate_accessibility_activation();
+        let mut previous = None;
+        for (deleting, damaged) in [(false, false), (true, false), (true, true), (false, true)] {
+            view.update(cx, |w, cx| {
+                w.pending[0].deleting = deleting;
+                w.pending[0].damaged = damaged;
+                cx.notify();
+            });
+            cx.run_until_parked();
+            let tree = cx.take_accessibility_tree_update().unwrap();
+            let (remote, node) = tree
+                .nodes
+                .iter()
+                .find(|(_, n)| n.label() == Some("Keep AniList version for Series"))
+                .unwrap();
+            assert_ne!(previous, Some(*remote));
+            previous = Some(*remote);
+            assert_eq!(
+                node.description().unwrap().contains("Pending removal"),
+                deleting
+            );
+            assert_eq!(cx.debug_bounds("pending-local-9").is_some(), !damaged);
+        }
+        use super::super::workspace_tests::{accessible_button, click_button};
+        let displayed = view.update(cx, |w, cx| {
+            w.pending[0].damaged = false;
+            w.pending[0].target_entry_id = Some(41);
+            cx.notify();
+            w.pending[0].clone()
+        });
+        let label = "Send saved change for Series";
+        let mut stale = accessible_button(cx, label);
+        for target_changed in [true, false] {
+            view.update(cx, |w, cx| {
+                if target_changed {
+                    w.pending[0].target_entry_id = Some(42);
+                } else {
+                    w.pending[0].revision = "rotated".into();
+                }
+                cx.notify();
+            });
+            let current = accessible_button(cx, label);
+            assert_ne!(current, stale);
+            click_button(cx, stale);
+            view.read_with(cx, |w, _| assert!(!w.pending_busy && w.active_writes == 0));
+            stale = current;
+        }
+        view.update_in(cx, |w, win, cx| {
+            let request = w.pending_request;
+            w.resolve_pending(PendingAction::KeepRemote, displayed, win, cx);
+            assert!(!w.pending_busy && w.active_writes == 0);
+            assert!(w.pending_request > request);
+        });
+    }
 
     #[gpui::test]
     fn view_release_stale_failure_does_not_open_update_failed_after_dismiss_or_stop(

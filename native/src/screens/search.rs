@@ -287,18 +287,45 @@ impl Workspace {
         let core = self.core.clone();
         let worker = core.clone();
         let searched_term = term.clone();
-        let job = core.spawn(async move { worker.search_anime_page(searched_term, page).await });
+        let accepted_ids: Vec<_> = if more {
+            self.search.results.iter().map(|media| media.id).collect()
+        } else {
+            Vec::new()
+        };
+        let job = core.spawn(async move {
+            worker
+                .search_anime_page_after(searched_term, page, &accepted_ids)
+                .await
+        });
         self.replace_reads("search", vec![job.abort_handle()]);
         cx.spawn_in(window, async move |this, cx| {
             let result = joined(job.await);
-            let _ = this.update_in(cx, |this, _window, cx| {
-                if !this.read_scope_current(generation, account) || this.search.request != request {
+            let _ = this.update_in(cx, |this, window, cx| {
+                if !this.read_scope_current(generation, account) {
+                    return;
+                }
+                if this.search.request != request {
+                    if let Ok(found) = &result {
+                        this.refresh_cached_catalog(&found.items, window, cx);
+                    }
                     return;
                 }
                 this.search.searching = false;
                 this.search.resume = None;
                 match result {
+                    // A concurrent removal can filter the last new title after page validation.
+                    Ok(found)
+                        if more
+                            && found.items.iter().all(|item| {
+                                this.search.results.iter().any(|old| old.id == item.id)
+                            }) =>
+                    {
+                        this.refresh_cached_catalog(&found.items, window, cx);
+                        this.search.error =
+                            "No new titles remain on this page. Try loading it again.".into();
+                    }
                     Ok(found) => {
+                        this.apply_catalog_totals(&found.items, window, cx);
                         let (results, page, has_more) =
                             merge_search_page(&this.search.results, found, more);
                         this.search.results = results;
@@ -319,6 +346,62 @@ impl Workspace {
         })
         .detach();
         cx.notify();
+    }
+
+    // A late response can identify affected entries but its totals may be stale.
+    pub(super) fn refresh_cached_catalog<'a>(
+        &mut self,
+        items: impl IntoIterator<Item = &'a Media>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(account) = self.profile.as_ref().map(|user| user.id) else {
+            return;
+        };
+        let mut ids: Vec<_> = items
+            .into_iter()
+            .map(|media| media.id)
+            .filter(|&id| self.list_or_detail_entry(id).is_some())
+            .collect();
+        if !ids.is_empty() {
+            ids.sort_unstable();
+            ids.dedup();
+            self.refresh_scoped(ids, account, window, cx);
+        }
+    }
+
+    pub(super) fn apply_catalog_totals<'a>(
+        &mut self,
+        items: impl IntoIterator<Item = &'a Media>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut ids = Vec::new();
+        let mut entries = Vec::new();
+        for media in items {
+            let total = media.known_episodes();
+            let Some(entry) = self.list_or_detail_entry(media.id) else {
+                continue;
+            };
+            if entry.media.as_ref().and_then(Media::known_episodes) == total {
+                continue;
+            }
+            let mut entry = entry.clone();
+            entry.media.get_or_insert_with(|| media.clone()).episodes = total;
+            ids.push(media.id);
+            entries.push(Some(entry));
+        }
+        if !ids.is_empty() {
+            let change = self.list.apply_scoped(&ids, entries, now_seconds());
+            self.apply_list_change(change);
+            self.progress
+                .reconcile_scoped_entries(self.generation, &self.list, &ids);
+            self.reconcile_open_entries(Some(&ids), cx);
+            if let Some(user) = &self.profile {
+                self.refresh_scoped(ids, user.id, window, cx);
+            }
+            cx.notify();
+        }
     }
 
     fn prefetch_search_covers(&mut self, range: std::ops::Range<usize>) {
@@ -537,6 +620,24 @@ impl Workspace {
         self.media_write_blocked(media_id) || self.modal_open()
     }
 
+    pub(super) fn accept_discovery_entry(
+        &mut self,
+        previous: Option<&ListEntry>,
+        entry: ListEntry,
+        cx: &mut Context<Self>,
+    ) {
+        let id = entry.media_id;
+        if !self.list.entry_matches(id, previous) {
+            return;
+        }
+        self.progress.reconcile_entry(self.generation, &entry);
+        self.update_step_error();
+        let change = self.list.apply_one(entry, now_seconds());
+        self.apply_list_change(change);
+        self.discovery_list_changed();
+        self.reconcile_open_entries(Some(&[id]), cx);
+    }
+
     pub(super) fn change_discovery_status(
         &mut self,
         media: Media,
@@ -559,7 +660,7 @@ impl Workspace {
         }
         let generation = self.generation;
         let account = self.profile.as_ref().map(|user| user.id);
-        let revision = self.list.revision();
+        let previous = self.list.entry(id).cloned();
         let core = self.core.clone();
         cx.spawn_in(window, async move |this, cx| {
             let worker = core.clone();
@@ -588,12 +689,7 @@ impl Workspace {
                         if entry.media.is_none() {
                             entry.media = Some(media);
                         }
-                        if this.list.revision() == revision {
-                            let change = this.list.apply_one(entry, now_seconds());
-                            this.apply_list_change(change);
-                            this.discovery_list_changed();
-                            this.reconcile_open_entries(Some(&[id]), cx);
-                        }
+                        this.accept_discovery_entry(previous.as_ref(), entry, cx);
                         this.queue_list_refresh(Some(vec![id]), window, cx);
                     }
                     Err(error) => {
@@ -849,9 +945,291 @@ pub(super) fn media_card(
 }
 
 #[cfg(all(test, feature = "fixture-runtime"))]
+pub(super) fn catalog_fixture(id: i64, title: &str, episodes: i64) -> serde_json::Value {
+    serde_json::json!({
+        "id": id, "idMal": null,
+        "title": {"romaji": title, "english": null, "native": null},
+        "coverImage": null, "episodes": episodes, "format": null,
+        "status": null, "averageScore": null, "season": null, "seasonYear": null,
+        "description": null, "nextAiringEpisode": null
+    })
+}
+
+#[cfg(all(test, feature = "fixture-runtime"))]
 mod tests {
     use super::*;
     use gpui::TestAppContext;
+
+    #[gpui::test]
+    fn cancelled_search_resumes_without_accepting_a_duplicate_terminal_page(
+        tc: &mut TestAppContext,
+    ) {
+        use super::super::fixture_server::{child_gate, serve};
+        use super::super::workspace_tests::{prompt_restore_tests::signed_in_fixture, settle};
+        use serde_json::json;
+        use std::time::{Duration, Instant};
+
+        const CHILD: &str = "KURISU_RESUME_SEARCH_CHILD";
+        if child_gate(CHILD).is_none() {
+            let mut pages = [
+                (1, 9, true),
+                (2, 10, false),
+                (2, 9, false),
+                (2, 11, false),
+                (1, 9, true),
+                (2, 10, true),
+                (2, 11, true),
+                (3, 10, false),
+                (1, 9, true),
+                (1, 10, true),
+                (1, 0, true),
+                (2, 10, false),
+            ]
+            .into_iter();
+            serve(
+                std::thread::current().name().unwrap(),
+                CHILD,
+                "KURISU_FIXTURE_GRAPHQL",
+                |mut http, _| {
+                    let (page, id, more) = pages.next().unwrap();
+                    assert_eq!(http.json()["variables"]["page"], page);
+                    http.reply_json(
+                        200,
+                        json!({"data":{"Page":{
+                            "media":[catalog_fixture(id, "Series", if page == 2 && id == 9 { 20 } else { 12 })],
+                            "pageInfo":{"currentPage":page,"hasNextPage":more}
+                        }}}),
+                    )
+                    .unwrap();
+                },
+            );
+            assert!(pages.next().is_none());
+            return;
+        }
+        let (core, runtime, user) = signed_in_fixture(None);
+        let (view, cx) =
+            tc.add_window_view(|win, cx| Workspace::new_with_session_restore(core, win, cx, false));
+        let wait = |cx: &mut gpui::VisualTestContext| {
+            let deadline = Instant::now() + Duration::from_secs(4);
+            while view.read_with(cx, |w, _| w.search.searching) {
+                assert!(Instant::now() < deadline);
+                settle(cx, &runtime);
+            }
+        };
+        view.update_in(cx, |w, win, cx| {
+            w.profile = Some(user);
+            w.route = Route::Search;
+            w.enter_search(win, cx);
+            w.search.query = "Series".into();
+        });
+        let wait_for_core = |w: &Workspace| {
+            let page = &w.read_aborts["search"][0];
+            // Cancel after core accepted the page, before the UI receives it.
+            runtime.block_on(async {
+                tokio::time::timeout(Duration::from_secs(4), async {
+                    while !page.is_finished() {
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                })
+                .await
+                .unwrap();
+            });
+        };
+        for terminal in [true, false] {
+            view.update_in(cx, |w, win, cx| w.run_search(false, win, cx));
+            wait(cx);
+            view.update_in(cx, |w, win, cx| {
+                assert!(w.search.error.is_empty(), "{}", w.search.error);
+                w.run_search(true, win, cx);
+                wait_for_core(w);
+                w.leave_search();
+                w.enter_search(win, cx);
+            });
+            wait(cx);
+            view.update_in(cx, |w, win, cx| {
+                if terminal {
+                    assert!(w.search.error.contains("repeated"), "{}", w.search.error);
+                    assert_eq!(w.search.page, 1);
+                    assert_eq!(w.search.results.len(), 1);
+                    assert_eq!(
+                        runtime.block_on(w.core.get_media(9)).unwrap().episodes,
+                        Some(12)
+                    );
+                } else {
+                    assert!(w.search.error.is_empty(), "{}", w.search.error);
+                    assert_eq!(w.search.page, 2);
+                    assert_eq!(w.search.results[1].id, 11);
+                }
+                assert!(w.search.has_more);
+                w.run_search(true, win, cx);
+            });
+            wait(cx);
+            view.read_with(cx, |w, _| {
+                assert_eq!(w.search.page, if terminal { 2 } else { 3 });
+                assert!(
+                    !w.search.has_more && w.search.error.is_empty(),
+                    "{}",
+                    w.search.error
+                );
+                assert_eq!(
+                    w.search
+                        .results
+                        .iter()
+                        .map(|media| media.id)
+                        .collect::<Vec<_>>(),
+                    if terminal {
+                        vec![9, 11]
+                    } else {
+                        vec![9, 11, 10]
+                    }
+                );
+            });
+        }
+        view.update_in(cx, |w, win, cx| w.run_search(false, win, cx));
+        wait(cx);
+        view.update_in(cx, |w, win, cx| {
+            w.run_search(false, win, cx);
+            wait_for_core(w);
+            w.leave_search();
+            w.enter_search(win, cx);
+        });
+        wait(cx);
+        view.update_in(cx, |w, win, cx| {
+            assert!(!w.search.error.is_empty());
+            assert_eq!(w.search.results[0].id, 9);
+            w.run_search(true, win, cx);
+        });
+        wait(cx);
+        view.read_with(cx, |w, _| {
+            assert!(w.search.error.is_empty(), "{}", w.search.error);
+            assert_eq!(w.search.page, 2);
+            assert_eq!(
+                w.search.results.iter().map(|m| m.id).collect::<Vec<_>>(),
+                [9, 10]
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn filtered_search_pages_keep_results_and_retry_the_same_page(tc: &mut TestAppContext) {
+        use super::super::fixture_server::{child_gate, serve};
+        use super::super::workspace_tests::{prompt_restore_tests::signed_in_fixture, settle};
+        use serde_json::json;
+        use std::time::{Duration, Instant};
+
+        const CHILD: &str = "KURISU_FILTERED_SEARCH_CHILD";
+        let Some(gate) = child_gate(CHILD) else {
+            let mut held = None;
+            let mut attempts = 0;
+            serve(
+                std::thread::current().name().unwrap(),
+                CHILD,
+                "KURISU_FIXTURE_GRAPHQL",
+                |mut http, child| {
+                    let request = http.json();
+                    if request["variables"]["page"] == 2 {
+                        attempts += 1;
+                        if attempts < 3 {
+                            held = Some(http);
+                            std::fs::write(child.gate.with_extension("waiting"), []).unwrap();
+                            return;
+                        }
+                    } else {
+                        assert!(
+                            request["query"].as_str().unwrap().contains("relations"),
+                            "{request}"
+                        );
+                        http.reply_json(
+                            404,
+                            json!({"errors":[{"message":"Not Found","status":404}]}),
+                        )
+                        .unwrap();
+                        child.wait_for_gate();
+                        std::fs::remove_file(&child.gate).unwrap();
+                        http = held.take().unwrap();
+                    }
+                    let mut media = vec![catalog_fixture(
+                        if attempts < 3 { 10 } else { 11 },
+                        "New",
+                        12,
+                    )];
+                    if attempts == 2 {
+                        media.push(catalog_fixture(9, "Unaccepted", 12));
+                    } else if attempts == 3 {
+                        media.push(catalog_fixture(9, "Updated", 12));
+                    }
+                    http.reply_json(
+                        200,
+                        json!({"data":{"Page":{
+                            "media":media,
+                            "pageInfo":{"currentPage":2,"hasNextPage":attempts == 2}
+                        }}}),
+                    )
+                    .unwrap();
+                },
+            );
+            assert_eq!(attempts, 3);
+            return;
+        };
+        let (core, runtime, user) = signed_in_fixture(None);
+        let (view, cx) = tc.add_window_view(|win, cx| {
+            Workspace::new_with_session_restore(core.clone(), win, cx, false)
+        });
+        view.update_in(cx, |w, win, cx| {
+            w.stop_event_subscription();
+            w.profile = Some(user);
+            w.route = Route::Search;
+            w.search.submitted = "Series".into();
+            w.search.results.push(Media {
+                id: 9,
+                title_english: Some("Original".into()),
+                ..Default::default()
+            });
+            w.search.page = 1;
+            w.search.has_more = true;
+            w.search.searched = true;
+            w.enter_search(win, cx);
+        });
+        cx.run_until_parked();
+        for attempt in 1..=3 {
+            view.update_in(cx, |w, win, cx| w.run_search(true, win, cx));
+            let deadline = Instant::now() + Duration::from_secs(4);
+            if attempt < 3 {
+                let waiting = gate.with_extension("waiting");
+                while !waiting.exists() {
+                    assert!(Instant::now() < deadline);
+                    runtime.block_on(async { tokio::time::sleep(Duration::from_millis(1)).await });
+                }
+                std::fs::remove_file(waiting).unwrap();
+                let error = runtime.block_on(core.get_media_detail(10)).unwrap_err();
+                assert!(error.contains("no longer has this anime"), "{error}");
+                std::fs::write(&gate, []).unwrap();
+            }
+            while view.read_with(cx, |w, _| w.search.searching) {
+                assert!(Instant::now() < deadline);
+                settle(cx, &runtime);
+            }
+            view.read_with(cx, |w, _| {
+                assert_eq!(w.search.submitted, "Series");
+                assert_eq!(w.search.has_more, attempt < 3);
+                assert_eq!(w.search.page, if attempt < 3 { 1 } else { 2 });
+                assert_eq!(
+                    w.search.error.is_empty(),
+                    attempt == 3,
+                    "{}",
+                    w.search.error
+                );
+                if attempt < 3 {
+                    assert_eq!(w.search.results.len(), 1);
+                    assert_eq!(w.search.results[0].display_title(), "Original");
+                } else {
+                    assert_eq!(w.search.results.len(), 2);
+                    assert_eq!(w.search.results[0].display_title(), "Updated");
+                    assert_eq!(w.search.results[1].id, 11);
+                }
+            });
+        }
+    }
 
     #[gpui::test]
     fn malformed_search_pages_preserve_results_and_retry_position(tc: &mut TestAppContext) {
@@ -879,18 +1257,10 @@ mod tests {
                     let request = http.json();
                     assert_eq!(request["variables"]["search"], term);
                     assert_eq!(request["variables"]["page"], page);
-                    let media = id.map(|id| {
-                        json!({
-                            "id": id, "idMal": null,
-                            "title": {"romaji": term, "english": null, "native": null},
-                            "coverImage": null, "episodes": 12, "format": null,
-                            "status": null, "averageScore": null, "season": null, "seasonYear": null,
-                            "description": null, "nextAiringEpisode": null
-                        })
-                    });
+                    let media = id.map(|id| catalog_fixture(id, term, 12));
                     http.reply_json(
                         200,
-                        json!({"data":{"Page":{"media":[media],"pageInfo":{"hasNextPage":more}}}}),
+                        json!({"data":{"Page":{"media":[media],"pageInfo":{"currentPage":page,"hasNextPage":more}}}}),
                     )
                     .unwrap();
                 },

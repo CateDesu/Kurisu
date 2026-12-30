@@ -1005,6 +1005,29 @@ impl VisualTestContext {
         self.cx.test_window(self.window).0.lock().title.clone()
     }
 
+    /// Delivers composition without advancing the frame clock.
+    pub fn simulate_ime(&self, text: &str, preedit: bool) {
+        self.cx.test_window(self.window).simulate_ime(text, preedit);
+    }
+
+    /// Deliver composition between a focus change and the test runner's automatic redraw.
+    pub fn simulate_ime_after_focus(
+        &mut self,
+        focus: &crate::FocusHandle,
+        text: &str,
+        preedit: bool,
+    ) {
+        self.cx.app.borrow_mut().start_update();
+        self.update(|window, cx| window.focus(focus, cx));
+        self.simulate_ime(text, preedit);
+        self.cx.app.borrow_mut().finish_update();
+    }
+
+    /// Last candidate position sent to the test input method.
+    pub fn ime_position(&self) -> Option<crate::Bounds<crate::Pixels>> {
+        self.cx.test_window(self.window).0.lock().ime_position
+    }
+
     fn with_accessibility_callbacks(&self, f: impl FnOnce(&crate::A11yCallbacks)) {
         let window = self.cx.test_window(self.window);
         let callbacks = window

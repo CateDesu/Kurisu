@@ -588,7 +588,7 @@ impl Workspace {
     }
 
     fn prefetch_watching_covers(&mut self, range: std::ops::Range<usize>, scale: f32) {
-        self.ensure_cover_scale(scale);
+        self.update_cover_scale(scale, Some(Route::Now));
         let start = range.start.saturating_sub(6);
         let end = range.end.saturating_add(10);
         let mut visible = Vec::new();
@@ -897,6 +897,10 @@ impl Workspace {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
+        let Some(displayed) = self.watching.playback(Some(id)) else {
+            return;
+        };
+        let expected = self.watching_progress(displayed);
         if self.edits_fenced()
             || self.route != Route::Now
             || self.profile.is_none()
@@ -909,9 +913,8 @@ impl Workspace {
                     && playing.media_id == Some(id)
                     && playing.episode == Some(episode)
             })
-            || self.watching.playback(Some(id)).is_none_or(|entry| {
-                !identity.matches(entry) || self.watching_progress(entry) >= episode
-            })
+            || !identity.matches(displayed)
+            || expected >= episode
         {
             return;
         }
@@ -930,61 +933,31 @@ impl Workspace {
         let list_revision = self.list.revision();
         let generation = self.generation;
         let account = self.profile.as_ref().map(|user| user.id);
+        let write =
+            self.core
+                .set_detected_progress(id, episode, expected, account, identity.clone());
         self.watching.updating = true;
         self.watching.update_error.clear();
         self.active_writes += 1;
         let core = self.core.clone();
         cx.spawn_in(window, async move |this, cx| {
-            let worker = core.clone();
-            let result = joined(
-                core.spawn(async move {
-                    if worker.generation() != generation {
-                        return Err("Account changed".into());
-                    }
-                    let Some(fresh) = worker.get_entry(id).await? else {
-                        return Ok(None);
-                    };
-                    if worker.generation() != generation {
-                        return Err("Account changed".into());
-                    }
-                    let replaced = "Your AniList entry changed. Review before saving.";
-                    if !identity.matches(&fresh) {
-                        return Err(replaced.into());
-                    }
-                    if fresh.progress >= episode {
-                        Ok(Some(fresh))
-                    } else {
-                        let saved = match worker
-                            .set_list_progress(
-                                id,
-                                episode,
-                                fresh.progress,
-                                account,
-                                identity.clone(),
-                            )
-                            .await?
-                        {
-                            ControlFlow::Continue(saved) => saved,
-                            ControlFlow::Break(entry) if identity.matches(&entry) => entry,
-                            ControlFlow::Break(_) => return Err(replaced.into()),
-                        };
-                        if saved.progress < episode
-                            && saved
-                                .media
-                                .as_ref()
-                                .and_then(|media| media.known_episodes())
-                                .is_none_or(|total| saved.progress < total)
-                        {
-                            return Err(
-                                "Progress changed on your list. Review your list before updating."
-                                    .into(),
-                            );
-                        }
-                        Ok(Some(saved))
-                    }
-                })
-                .await,
-            );
+            let result = joined(core.spawn(write).await).and_then(|outcome| match outcome {
+                ControlFlow::Continue(entry)
+                    if entry.progress >= episode
+                        || entry
+                            .media
+                            .as_ref()
+                            .and_then(|media| media.known_episodes())
+                            .is_some_and(|total| entry.progress >= total) =>
+                {
+                    Ok(entry)
+                }
+                ControlFlow::Break(entry) if !identity.matches(&entry) => {
+                    Err("Your AniList entry changed. Review before saving.".into())
+                }
+                ControlFlow::Break(entry) if entry.progress >= episode => Ok(entry),
+                _ => Err("Progress changed on your list. Review your list before updating.".into()),
+            });
             let _ = this.update_in(cx, |this, window, cx| {
                 this.active_writes = this.active_writes.saturating_sub(1);
                 if this.generation != generation
@@ -1001,21 +974,13 @@ impl Workspace {
                         this.queue_list_refresh(Some(vec![id]), window, cx);
                         this.refresh_watching_list(window, cx);
                     }
-                    Ok(Some(entry)) => {
+                    Ok(entry) => {
                         let change = this.list.apply_one(entry.clone(), now_seconds());
                         this.progress.reconcile_entry(generation, &entry);
                         this.update_step_error();
                         this.apply_list_change(change);
                         this.discovery_list_changed();
                         this.reconcile_open_entries(Some(&[id]), cx);
-                        this.queue_list_refresh(Some(vec![id]), window, cx);
-                    }
-                    Ok(None) => {
-                        let change = this.list.apply_scoped(&[id], vec![None], now_seconds());
-                        this.apply_list_change(change);
-                        this.discovery_list_changed();
-                        this.reconcile_open_entries(Some(&[id]), cx);
-                        this.watching.update_error = "This show is no longer on your list.".into();
                         this.queue_list_refresh(Some(vec![id]), window, cx);
                     }
                     Err(error) => {
@@ -2159,9 +2124,120 @@ mod tests {
 
         let button = refresh(cx);
         cx.simulate_click(button, Modifiers::default());
+        view.update(cx, |w, _| w.now_playing = None);
         wait_for_watching_write(&view, cx, &runtime);
         let saved = db.get_entry(9).unwrap().unwrap();
         assert_eq!((saved.id, saved.progress), (Some(92), 3));
+    }
+
+    #[cfg(feature = "fixture-runtime")]
+    #[gpui::test]
+    fn detected_update_records_reached_progress_only_for_the_same_entry(tc: &mut TestAppContext) {
+        use super::super::fixture_server::{child_gate, serve};
+        use serde_json::json;
+
+        const CHILD: &str = "KURISU_WATCHING_REACHED_TEST";
+        if child_gate(CHILD).is_none() {
+            let mut lookups = [(91, 3), (92, 3), (91, 1)].into_iter();
+            let mut syncs = 0;
+            serve(
+                std::thread::current().name().unwrap(),
+                CHILD,
+                "KURISU_FIXTURE_GRAPHQL",
+                |mut http, _| {
+                    let request = http.json();
+                    let query = request["query"].as_str().unwrap();
+                    assert!(!query.contains("SaveMediaListEntry"), "{query}");
+                    let entry = |id: i64, progress: i64| {
+                        json!({
+                            "id":id, "mediaId":9, "status":"CURRENT", "progress":progress,
+                            "repeat":0, "score":0
+                        })
+                    };
+                    let data = if query.contains("Viewer") {
+                        json!({"Viewer":{"id":7,"name":"Fixture"}})
+                    } else if query.contains("MediaListCollection") {
+                        syncs += 1;
+                        json!({"MediaListCollection":{"user":{"id":7},"hasNextChunk":false,
+                            "lists":[{"entries":[entry(91, 4)]}]}})
+                    } else {
+                        assert!(query.contains("mediaListEntry"), "{query}");
+                        let (id, progress) = lookups.next().unwrap();
+                        json!({"Media":{"id":9,"episodes":12,"mediaListEntry":entry(id, progress)}})
+                    };
+                    http.reply_json(200, json!({"data":data})).unwrap();
+                },
+            );
+            assert!(lookups.next().is_none());
+            assert_eq!(syncs, 1);
+            return;
+        }
+
+        for (sync, reached) in [
+            (false, Some(3)),
+            (true, Some(4)),
+            (false, None),
+            (false, None),
+        ] {
+            let (core, runtime, dir, db, profile) = account_fixture(7);
+            let mut entry = playback_entry(9, None);
+            entry.id = Some(91);
+            entry.progress = 2;
+            db.upsert_entry(&entry).unwrap();
+            db.set_setting("tracking_mode", "off").unwrap();
+            let file = dir.0.join("Synthetic - 03.mkv");
+            std::fs::write(&file, []).unwrap();
+            runtime.block_on(core.qualify_detected_for_test(&file, 9, 3));
+            let history = || {
+                runtime
+                    .block_on(core.get_watch_history(None, None))
+                    .unwrap()
+            };
+            assert!(history().is_empty());
+            let (view, cx) = tc.add_window_view(|window, cx| {
+                Workspace::new_with_session_restore(core.clone(), window, cx, false)
+            });
+            view.update_in(cx, |w, window, cx| {
+                w.profile = Some(profile);
+                w.offline = true;
+                w.route = Route::Now;
+                w.list.replace(vec![entry.clone()], 0);
+                w.watching.current = vec![entry.clone()];
+                let mut now = playing(9);
+                now.matched = Some(now.title.clone());
+                now.episode = Some(3);
+                w.now_playing = Some(now);
+                w.update_detected_episode(9, 3, entry.identity(), window, cx);
+                w.now_playing = None;
+                if sync {
+                    runtime.block_on(core.sync_my_list()).unwrap();
+                }
+            });
+            wait_for_watching_write(&view, cx, &runtime);
+            view.read_with(cx, |w, _| {
+                assert_eq!(
+                    w.watching.update_error.is_empty(),
+                    reached.is_some(),
+                    "{}",
+                    w.watching.update_error
+                );
+                if let Some(progress) = reached {
+                    assert_eq!(w.list.entry(9).unwrap().progress, progress);
+                    assert_eq!(w.watching.current[0].progress, progress);
+                }
+            });
+            let records = history();
+            assert_eq!(records.len(), usize::from(reached.is_some()));
+            if let Some(record) = records.first() {
+                assert_eq!((record.media_id, record.episode), (9, 3));
+            }
+            assert!(
+                runtime
+                    .block_on(core.get_pending_changes())
+                    .unwrap()
+                    .is_empty()
+            );
+        }
     }
 
     #[cfg(feature = "fixture-runtime")]
@@ -2382,7 +2458,15 @@ mod tests {
         cx.run_until_parked();
         cover_frames(cx, 5);
         assert_measured_cover_owners(&workspace, cx);
+        let position =
+            workspace.read_with(cx, |w, _| w.watching.list_widget.viewport_bounds().center());
         cx.simulate_scale_factor_change(1.25);
+        cx.simulate_event(gpui::ScrollEvent {
+            position,
+            delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(-140.))),
+            ..Default::default()
+        });
+        workspace.read_with(cx, |w, _| assert_eq!(w.cover_scale, 1.25));
         cx.run_until_parked();
         cover_frames(cx, 5);
         assert_measured_cover_owners(&workspace, cx);

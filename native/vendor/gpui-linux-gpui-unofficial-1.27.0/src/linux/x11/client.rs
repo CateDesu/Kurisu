@@ -1,4 +1,4 @@
-// Modified for Kurisu: report repeated key presses to the window.
+// Modified for Kurisu: report repeated keys and keep XIM positioned during composition.
 use anyhow::{Context as _, anyhow};
 use ashpd::WindowIdentifier;
 use calloop::{
@@ -63,8 +63,8 @@ use gpui::{
     AnyWindowHandle, Bounds, ClipboardItem, CursorStyle, FileDropEvent, FrameRequestSource,
     Keystroke, Modifiers, ModifiersChangedEvent, MouseButton, Pixels, PlatformDisplay,
     PlatformFrameSignal, PlatformInput, PlatformKeyboardLayout, PlatformWindow, Point,
-    RequestFrameOptions, ScrollDelta, Size, TouchPhase, WindowButtonLayout, WindowParams,
-    WindowVisibility, point, px,
+    RequestFrameOptions, ScaledPixels, ScrollDelta, Size, TouchPhase, WindowButtonLayout,
+    WindowParams, WindowVisibility, point, px,
 };
 use gpui_wgpu::{CompositorGpuHint, GpuContext};
 
@@ -276,50 +276,6 @@ impl X11ClientStatePtr {
             state.cursor_hidden_window = None;
         }
         state.cursor_styles.remove(&x_window);
-    }
-
-    pub fn update_ime_position(&self, bounds: Bounds<Pixels>) {
-        let Some(client) = self.get_client() else {
-            return;
-        };
-        let mut state = client.0.borrow_mut();
-        if state.composing || state.ximc.is_none() {
-            return;
-        }
-
-        let Some(mut ximc) = state.ximc.take() else {
-            log::error!("bug: xim connection not set");
-            return;
-        };
-        let Some(xim_handler) = state.xim_handler.take() else {
-            log::error!("bug: xim handler not set");
-            state.ximc = Some(ximc);
-            return;
-        };
-        let scaled_bounds = bounds.scale(state.scale_factor);
-        let ic_attributes = ximc
-            .build_ic_attributes()
-            .push(
-                xim::AttributeName::InputStyle,
-                xim::InputStyle::PREEDIT_CALLBACKS,
-            )
-            .push(xim::AttributeName::ClientWindow, xim_handler.window)
-            .push(xim::AttributeName::FocusWindow, xim_handler.window)
-            .nested_list(xim::AttributeName::PreeditAttributes, |b| {
-                b.push(
-                    xim::AttributeName::SpotLocation,
-                    xim::Point {
-                        x: u32::from(scaled_bounds.origin.x + scaled_bounds.size.width) as i16,
-                        y: u32::from(scaled_bounds.origin.y + scaled_bounds.size.height) as i16,
-                    },
-                );
-            })
-            .build();
-        let _ = ximc
-            .set_ic_values(xim_handler.im_id, xim_handler.ic_id, ic_attributes)
-            .log_err();
-        state.ximc = Some(ximc);
-        state.xim_handler = Some(xim_handler);
     }
 }
 
@@ -803,6 +759,30 @@ impl X11Client {
         Ok(())
     }
 
+    pub fn update_ime_position(&self, window: xproto::Window, bounds: Bounds<ScaledPixels>) {
+        let mut state = self.0.borrow_mut();
+        let Some(handler) = state.xim_handler.as_ref() else {
+            return;
+        };
+        let Some(spot) = xim_spot(window, state.keyboard_focused_window, handler, bounds) else {
+            return;
+        };
+        let (im_id, ic_id) = (handler.im_id, handler.ic_id);
+        let Some(ximc) = state.ximc.as_mut() else {
+            return;
+        };
+        let ic_attributes = ximc
+            .build_ic_attributes()
+            .push(AttributeName::InputStyle, InputStyle::PREEDIT_CALLBACKS)
+            .push(AttributeName::ClientWindow, window)
+            .push(AttributeName::FocusWindow, window)
+            .nested_list(AttributeName::PreeditAttributes, |b| {
+                b.push(AttributeName::SpotLocation, spot);
+            })
+            .build();
+        ximc.set_ic_values(im_id, ic_id, ic_attributes).log_err();
+    }
+
     pub fn enable_ime(&self) {
         let mut state = self.0.borrow_mut();
         if !state.has_xim() {
@@ -828,17 +808,17 @@ impl X11Client {
                 state.xim_handler = Some(xim_handler);
                 return;
             };
-            if let Some(scaled_area) = window.get_ime_area() {
-                ic_attributes =
-                    ic_attributes.nested_list(xim::AttributeName::PreeditAttributes, |b| {
-                        b.push(
-                            xim::AttributeName::SpotLocation,
-                            xim::Point {
-                                x: u32::from(scaled_area.origin.x + scaled_area.size.width) as i16,
-                                y: u32::from(scaled_area.origin.y + scaled_area.size.height) as i16,
-                            },
-                        );
-                    });
+            if let Some(area) = window.get_ime_area()
+                && let Some(spot) = xim_spot(
+                    window_id,
+                    self.0.borrow().keyboard_focused_window,
+                    &xim_handler,
+                    area,
+                )
+            {
+                ic_attributes = ic_attributes.nested_list(AttributeName::PreeditAttributes, |b| {
+                    b.push(AttributeName::SpotLocation, spot);
+                });
             }
         }
         ximc.create_ic(xim_handler.im_id, ic_attributes.build())
@@ -1571,37 +1551,11 @@ impl X11Client {
             return None;
         };
 
-        let mut state = self.0.borrow_mut();
-        let (mut ximc, xim_handler) = state.take_xim()?;
-        state.composing = !text.is_empty();
-        drop(state);
+        self.0.borrow_mut().composing = !text.is_empty();
         window.handle_ime_preedit(text);
-
-        if let Some(scaled_area) = window.get_ime_area() {
-            let ic_attributes = ximc
-                .build_ic_attributes()
-                .push(
-                    xim::AttributeName::InputStyle,
-                    xim::InputStyle::PREEDIT_CALLBACKS,
-                )
-                .push(xim::AttributeName::ClientWindow, xim_handler.window)
-                .push(xim::AttributeName::FocusWindow, xim_handler.window)
-                .nested_list(xim::AttributeName::PreeditAttributes, |b| {
-                    b.push(
-                        xim::AttributeName::SpotLocation,
-                        xim::Point {
-                            x: u32::from(scaled_area.origin.x + scaled_area.size.width) as i16,
-                            y: u32::from(scaled_area.origin.y + scaled_area.size.height) as i16,
-                        },
-                    );
-                })
-                .build();
-            ximc.set_ic_values(xim_handler.im_id, xim_handler.ic_id, ic_attributes)
-                .ok();
+        if let Some(area) = window.get_ime_area() {
+            self.update_ime_position(window.x_window, area);
         }
-        let mut state = self.0.borrow_mut();
-        state.restore_xim(ximc, xim_handler);
-        drop(state);
         Some(())
     }
 
@@ -1938,6 +1892,21 @@ impl X11Client {
             .map(|x_window| std::future::ready(Some(WindowIdentifier::from_xid(x_window))))
             .unwrap_or(std::future::ready(None))
     }
+}
+
+fn xim_spot(
+    window: xproto::Window,
+    focused: Option<xproto::Window>,
+    handler: &XimHandler,
+    bounds: Bounds<ScaledPixels>,
+) -> Option<xim::Point> {
+    if focused != Some(window) || handler.window != window {
+        return None;
+    }
+    Some(xim::Point {
+        x: u32::from(bounds.origin.x + bounds.size.width) as i16,
+        y: u32::from(bounds.origin.y + bounds.size.height) as i16,
+    })
 }
 
 impl X11ClientState {
@@ -2896,6 +2865,20 @@ fn xkb_state_for_key_event(xkb: &xkbc::State, event_state: xproto::KeyButMask) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn xim_spot_tracks_wrapping_in_the_focused_window_only() {
+        let mut handler = XimHandler::new();
+        handler.window = 7;
+        let area = |y| Bounds::new(point(px(3.), px(y)), gpui::size(px(1.), px(10.))).scale(2.);
+        let first = xim_spot(7, Some(7), &handler, area(0.)).unwrap();
+        let wrapped = xim_spot(7, Some(7), &handler, area(10.)).unwrap();
+        assert_eq!((first.x, first.y), (8, 20));
+        assert_eq!((wrapped.x, wrapped.y), (8, 40));
+        assert!(xim_spot(7, Some(9), &handler, area(0.)).is_none());
+        assert!(xim_spot(9, Some(9), &handler, area(0.)).is_none());
+        assert!(xim_spot(7, None, &handler, area(0.)).is_none());
+    }
 
     fn test_keymap(layouts: &str) -> xkbc::Keymap {
         test_keymap_with_variant(layouts, "")

@@ -26,16 +26,26 @@ pub(super) enum Received {
 }
 
 impl Client {
-    pub(super) async fn connect(paths: &[PathBuf], id: &str) -> io::Result<Self> {
+    pub(super) async fn connect(
+        paths: &[PathBuf],
+        id: &str,
+        first: usize,
+    ) -> io::Result<(Self, usize)> {
         let mut last_error = io::Error::new(io::ErrorKind::NotFound, "Discord IPC unavailable");
-        for path in paths {
+        for (index, path) in paths
+            .iter()
+            .enumerate()
+            .cycle()
+            .skip(first)
+            .take(paths.len())
+        {
             match tokio::time::timeout(
                 std::time::Duration::from_millis(500),
                 Self::connect_one(path, id),
             )
             .await
             {
-                Ok(Ok(client)) => return Ok(client),
+                Ok(Ok(client)) => return Ok((client, index)),
                 Ok(Err(error)) => last_error = error,
                 Err(_) => {
                     last_error =
@@ -330,7 +340,7 @@ mod windows_tests {
 
         let connect = tokio::spawn({
             let path = path.clone();
-            async move { Client::connect(&[path], "test-client").await }
+            async move { Client::connect(&[path], "test-client", 0).await }
         });
         let peer_path = path.clone();
         let peer = tokio::spawn(async move {
@@ -406,7 +416,7 @@ mod windows_tests {
         });
 
         let started = std::time::Instant::now();
-        let result = Client::connect(&[busy_path.clone(), ready_path], "test-client").await;
+        let result = Client::connect(&[busy_path.clone(), ready_path], "test-client", 0).await;
         let elapsed = started.elapsed();
         peer.abort();
         assert!(
@@ -420,7 +430,7 @@ mod windows_tests {
         );
 
         let single_started = std::time::Instant::now();
-        let err = Client::connect(&[busy_path], "test-client")
+        let err = Client::connect(&[busy_path], "test-client", 0)
             .await
             .err()
             .expect("permanently busy pipe must time out");

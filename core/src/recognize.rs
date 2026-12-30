@@ -639,8 +639,8 @@ fn normalize_matcher_inputs(inputs: Vec<MatcherInput>) -> Vec<Matcher> {
             format: input.format.clone(),
             norm_seasons,
             explicit_season,
-            norms,
             status_rank: input.status_rank,
+            norms,
             title_patterns: OnceLock::new(),
             season_patterns: OnceLock::new(),
             source: Some(inputs.clone()),
@@ -1088,15 +1088,7 @@ impl AliasEvidence {
     }
 }
 
-type TiebreakKey = (
-    bool,
-    u8,
-    usize,
-    usize,
-    std::cmp::Reverse<u8>,
-    usize,
-    std::cmp::Reverse<i64>,
-);
+type TiebreakKey = (bool, u8, usize, usize, usize);
 
 pub(crate) fn strip_release_groups<'a>(mut title: &'a str, matchers: &[Matcher]) -> &'a str {
     while let Some(tag) = RE_BRACKETS
@@ -1194,7 +1186,9 @@ pub(crate) fn match_title<'a>(
     title: &str,
     url: &str,
 ) -> Option<&'a Matcher> {
-    recognize_title(matchers, title, url).ok().flatten()
+    select_title_sources(matchers, &[title, &basename(url)], true)
+        .ok()
+        .flatten()
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1215,67 +1209,63 @@ pub(crate) fn recognize_title_sources<'a>(
     matchers: &'a [Matcher],
     sources: &[&str],
 ) -> TitleRecognition<&'a Matcher> {
+    select_title_sources(matchers, sources, false)
+}
+
+// Torrent browsing can prefer active shows. Playback and library files need a unique match.
+fn select_title_sources<'a>(
+    matchers: &'a [Matcher],
+    sources: &[&str],
+    prefer_active: bool,
+) -> TitleRecognition<&'a Matcher> {
     let non_empty: Vec<&str> = sources
         .iter()
         .copied()
         .filter(|source| !source.is_empty())
         .collect();
+    let Some((_, mut winners)) = match_title_sources(matchers, &non_empty, prefer_active)? else {
+        return Ok(None);
+    };
     if non_empty.len() > 1 {
-        let stripped: Vec<String> = non_empty.iter().map(|source| strip_ext(source)).collect();
-        let mut single: Vec<Option<Option<(TiebreakKey, &'a Matcher)>>> =
-            vec![None; non_empty.len()];
-        for i in 0..non_empty.len() {
-            for j in (i + 1)..non_empty.len() {
-                if stripped[i] == stripped[j] {
-                    continue;
-                }
-                let left = *single[i].get_or_insert_with(|| {
-                    match_title_sources(matchers, &[non_empty[i]])
-                        .ok()
-                        .flatten()
+        let mut seen = Vec::new();
+        for &source in &non_empty {
+            let stripped = strip_ext(source);
+            if seen.contains(&stripped) {
+                continue;
+            }
+            seen.push(stripped);
+            let Ok(Some((rank, candidates))) =
+                match_title_sources(matchers, &[source], prefer_active)
+            else {
+                continue;
+            };
+            // A strong title constrains the winner even if several shows share it.
+            if rank.1 >= 3 {
+                winners.retain(|winner| {
+                    candidates.iter().any(|candidate| {
+                        candidate.media_id == winner.media_id
+                            || non_empty.iter().any(|&other| {
+                                source != other
+                                    && refines_playback_season(
+                                        matchers, source, candidate, other, winner, &non_empty,
+                                    )
+                            })
+                    })
                 });
-                let right = *single[j].get_or_insert_with(|| {
-                    match_title_sources(matchers, &[non_empty[j]])
-                        .ok()
-                        .flatten()
-                });
-                // Partial matches can supply context but cannot contradict an identified release.
-                if left.zip(right).is_some_and(
-                    |((left_rank, left_match), (right_rank, right_match))| {
-                        left_rank.1 >= 3
-                            && right_rank.1 >= 3
-                            && left_match.media_id != right_match.media_id
-                            && !refines_playback_season(
-                                matchers,
-                                non_empty[i],
-                                left_match,
-                                non_empty[j],
-                                right_match,
-                                &non_empty,
-                            )
-                            && !refines_playback_season(
-                                matchers,
-                                non_empty[j],
-                                right_match,
-                                non_empty[i],
-                                left_match,
-                                &non_empty,
-                            )
-                    },
-                ) {
+                if winners.is_empty() {
                     return Err(TitleConflict);
                 }
             }
         }
     }
-    match_title_sources(matchers, &non_empty).map(|result| result.map(|(_, matched)| matched))
+    match winners.as_slice() {
+        [winner] => Ok(Some(*winner)),
+        _ => Err(TitleConflict),
+    }
 }
 
 pub(crate) fn match_file_stem<'a>(matchers: &'a [Matcher], stem: &str) -> Option<&'a Matcher> {
-    match_title_sources(matchers, &[stem])
-        .ok()
-        .flatten()
-        .map(|(_, matched)| matched)
+    recognize_title_sources(matchers, &[stem]).ok().flatten()
 }
 
 fn refines_playback_season(
@@ -1331,7 +1321,8 @@ struct ParsedSource<'a> {
 fn match_title_sources<'a>(
     matchers: &'a [Matcher],
     sources: &[&str],
-) -> TitleRecognition<(TiebreakKey, &'a Matcher)> {
+    prefer_active: bool,
+) -> TitleRecognition<(TiebreakKey, Vec<&'a Matcher>)> {
     let folded: Vec<Cow<'_, str>> = sources
         .iter()
         .copied()
@@ -1499,7 +1490,51 @@ fn match_title_sources<'a>(
         ));
         candidates.push((literal_season_range_norm(source.body), None, 4, true));
     }
-    let mut best: Option<(TiebreakKey, &Matcher)> = None;
+    let mut best = None;
+    let mut winners: Vec<&Matcher> = Vec::new();
+    let additional_evidence = |m: &Matcher| {
+        let aliases = parsed
+            .iter()
+            .filter(|source| {
+                m.release_alias_evidence(source.body, source.cut, season_ord)
+                    .direct
+                    > 0
+            })
+            .count();
+        let episode_fits = resolve_episode(m, sources).is_some_and(|episode| {
+            m.episodes
+                .filter(|total| *total > 0)
+                .is_none_or(|total| episode <= total)
+        });
+        (
+            aliases,
+            episode_fits,
+            prefer_active.then_some(std::cmp::Reverse(m.status_rank)),
+        )
+    };
+    let mut consider = |key: TiebreakKey, candidate: &'a Matcher| {
+        if let Some(rank) = best {
+            if key < rank {
+                return;
+            }
+            if key == rank {
+                if winners.iter().any(|m| m.media_id == candidate.media_id) {
+                    return;
+                }
+                match additional_evidence(candidate).cmp(&additional_evidence(winners[0])) {
+                    std::cmp::Ordering::Less => return,
+                    std::cmp::Ordering::Equal => {
+                        winners.push(candidate);
+                        return;
+                    }
+                    std::cmp::Ordering::Greater => {}
+                }
+            }
+        }
+        winners.clear();
+        winners.push(candidate);
+        best = Some(key);
+    };
     for (m, alias, literal) in &evidence {
         if alias.length() == 0
             || (exact_unmarked_title && !bare_owned(m))
@@ -1509,18 +1544,8 @@ fn match_title_sources<'a>(
             continue;
         }
         let season_match = cand_season.is_some_and(|cs| m.norm_seasons.contains(&Some(cs)));
-        let key = (
-            season_match,
-            7,
-            alias.length(),
-            alias.exact,
-            std::cmp::Reverse(m.status_rank),
-            0,
-            std::cmp::Reverse(m.media_id),
-        );
-        if best.as_ref().is_none_or(|(bk, _)| key > *bk) {
-            best = Some((key, m));
-        }
+        let key = (season_match, 7, alias.length(), alias.exact, 0);
+        consider(key, m);
     }
     let format_prefixes = parsed
         .iter()
@@ -1576,7 +1601,6 @@ fn match_title_sources<'a>(
                 .iter()
                 .filter_map(|n| {
                     if exact_only {
-                        // Preserve title numbers before status breaks ties.
                         (n == &cand).then_some((exact_tier, n.len()))
                     } else {
                         let tier = norm_match_tier(n, &cand)
@@ -1605,50 +1629,42 @@ fn match_title_sources<'a>(
                 } else {
                     alias.exact
                 };
-                let key = (
-                    season_match,
-                    tier,
-                    exact,
-                    0,
-                    std::cmp::Reverse(m.status_rank),
-                    nlen,
-                    std::cmp::Reverse(m.media_id),
-                );
-                if best.as_ref().is_none_or(|(bk, _)| key > *bk) {
-                    best = Some((key, m));
-                }
+                let key = (season_match, tier, exact, 0, nlen);
+                consider(key, m);
             }
         }
     }
-    let Some((rank, matched)) = best else {
+    let Some(rank) = best else {
         return Ok(None);
     };
-    for (body, folded, season) in unsupported {
-        if season == 0
-            && season_ord.is_none()
-            && matches!(matched.format.as_deref(), Some("SPECIAL" | "OVA"))
-        {
-            continue;
-        }
-        // “Final Season 60” can be episode 60 of a title ending in “Season”.
-        let span = matched
-            .release_title_span_in(folded, body)
-            .ok_or(TitleConflict)?;
-        let mut remainder = body.to_owned();
-        remainder.replace_range(span, " ");
-        let (scene, named, token) = body_season_markers(&remainder, 0);
-        let groups = &folded[..folded.len() - body.len()];
-        if scene
-            .or(named)
-            .or(token)
-            .or_else(|| native_release_season(&remainder, 0))
-            .or_else(|| leading_release_tags(groups, None).season)
-            .is_some_and(|number| !supported_season(&number))
-        {
-            return Err(TitleConflict);
+    for matched in &winners {
+        for &(body, folded, season) in &unsupported {
+            if season == 0
+                && season_ord.is_none()
+                && matches!(matched.format.as_deref(), Some("SPECIAL" | "OVA"))
+            {
+                continue;
+            }
+            // “Final Season 60” can be episode 60 of a title ending in “Season”.
+            let span = matched
+                .release_title_span_in(folded, body)
+                .ok_or(TitleConflict)?;
+            let mut remainder = body.to_owned();
+            remainder.replace_range(span, " ");
+            let (scene, named, token) = body_season_markers(&remainder, 0);
+            let groups = &folded[..folded.len() - body.len()];
+            if scene
+                .or(named)
+                .or(token)
+                .or_else(|| native_release_season(&remainder, 0))
+                .or_else(|| leading_release_tags(groups, None).season)
+                .is_some_and(|number| !supported_season(&number))
+            {
+                return Err(TitleConflict);
+            }
         }
     }
-    Ok(Some((rank, matched)))
+    Ok(Some((rank, winners)))
 }
 
 fn matches_catalog_season(matched: &Matcher, expected: u32, literal: bool) -> bool {
@@ -2257,6 +2273,37 @@ fn unrelated_extra(s: &str, format: Option<&str>) -> bool {
                 | (Some("SPECIAL"), "sp" | "special" | "specials")
         )
     })
+}
+
+pub(crate) fn resolve_file_playback_episode(
+    matched: &Matcher,
+    saved_stem: &str,
+    candidates: &[&str],
+) -> Option<i64> {
+    if matched.episodes == Some(1) {
+        if candidates.contains(&saved_stem) {
+            return resolve_playback_episode(matched, candidates, true);
+        }
+        let mut sources = candidates.to_vec();
+        sources.push(saved_stem);
+        return resolve_playback_episode(matched, &sources, true);
+    }
+    let saved = &[saved_stem];
+    let season = candidates_season(matched, saved);
+    if excluded_playback_release_for_season(matched, saved_stem, season) {
+        return None;
+    }
+    let Some(episode) = resolve_episode_candidates_for_season(matched, saved, season).ok()? else {
+        return resolve_playback_episode(matched, candidates, true);
+    };
+    let shared_season = candidates_season(matched, candidates);
+    if candidates.iter().any(|&candidate| {
+        candidate != saved_stem
+            && excluded_playback_release_for_season(matched, candidate, shared_season)
+    }) {
+        return None;
+    }
+    Some(episode)
 }
 
 pub(crate) fn resolve_playback_episode(
@@ -3059,9 +3106,33 @@ mod tests {
     use super::*;
 
     fn playback_match(matchers: &[Matcher], title: &str, path: &str) -> Option<(i64, i64)> {
-        let matched = match_title(matchers, title, path)?;
+        let matched = recognize_title(matchers, title, path).ok().flatten()?;
         let episode = resolve_playback_episode(matched, &[title, &basename(path)], false)?;
         Some((matched.media_id, episode))
+    }
+
+    #[test]
+    fn identical_aliases_require_distinguishing_evidence() {
+        for ids in [[1, 2], [2, 1]] {
+            let mut matchers = [mk(ids[0], "Shared Title"), mk(ids[1], "Shared Title")];
+            assert!(recognize_title(&matchers, "Shared Title E02", "").is_err());
+            assert!(match_file_stem(&matchers, "Shared Title E02").is_none());
+            matchers[1].status_rank = 2;
+            assert!(recognize_title(&matchers, "Shared Title E02", "").is_err());
+            assert!(match_file_stem(&matchers, "Shared Title E02").is_none());
+            assert_eq!(
+                match_title(&matchers, "Shared Title E02", "")
+                    .unwrap()
+                    .media_id,
+                ids[0]
+            );
+            matchers[0].episodes = Some(1);
+            matchers[1].episodes = Some(12);
+            assert_eq!(
+                playback_match(&matchers, "Shared Title E02", ""),
+                Some((ids[1], 2))
+            );
+        }
     }
 
     #[test]
@@ -3187,6 +3258,10 @@ mod tests {
                 None
             );
         }
+        assert_eq!(
+            resolve_file_playback_episode(&movie, "Some Movie - 01", &["feature", "Episode 02"]),
+            None
+        );
         let series = Matcher {
             episodes: Some(12),
             ..mk(1, "Some Movie")

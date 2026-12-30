@@ -709,6 +709,8 @@ fn persistent_app_toggle_failure_can_be_abandoned_to_close(tc: &mut TestAppConte
     });
     obs.held();
 
+    cx.simulate_accessibility_activation();
+    let stale = crate::screens::workspace_tests::accessible_button(cx, "Close without saving");
     cx.update(|win, app| win.draw(app).clear(app));
     let cancel = cx
         .debug_bounds("cancel-failed-barrier")
@@ -734,6 +736,12 @@ fn persistent_app_toggle_failure_can_be_abandoned_to_close(tc: &mut TestAppConte
     });
     obs.held();
     cx.update(|win, app| win.draw(app).clear(app));
+    crate::screens::workspace_tests::click_button(cx, stale);
+    obs.held();
+    w.read_with(cx, |w, _| {
+        assert_eq!(w.settings.close_to_tray.submitted, Some(true));
+        assert!(!w.barrier_error.is_empty() && !w.close_ready);
+    });
     let discard = cx
         .debug_bounds("discard-barrier")
         .expect("BarrierError must offer a discard/close-without-saving action");

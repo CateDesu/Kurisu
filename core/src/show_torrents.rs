@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
 use anyhow::{anyhow, Result};
@@ -408,7 +408,7 @@ fn item_key(item: &RawItem) -> String {
         .map(|[hex, _]| hex)
         .unwrap_or_else(|| {
             if !item.link.is_empty() {
-                item.link.clone()
+                rss::normalized_link(&item.link)
             } else {
                 item.guid
                     .rsplit('\u{1}')
@@ -442,7 +442,60 @@ pub fn torrent_item(raw: RawItem) -> TorrentItem {
     }
 }
 
-pub fn search_results(items: Vec<RawItem>, seen: &HashSet<String>) -> Vec<TorrentItem> {
+pub(crate) struct Seen {
+    guids: HashSet<String>,
+    legacy_links: HashMap<String, Vec<String>>,
+}
+
+impl Seen {
+    pub(crate) fn read(db: &crate::Db) -> Result<Self> {
+        let guids = db.rss_seen_set()?;
+        let mut legacy_links = HashMap::<String, Vec<String>>::new();
+        for guid in &guids {
+            let Some(link) = guid
+                .strip_prefix(SHOW_PREFIX)
+                .filter(|key| key.contains(':'))
+            else {
+                continue;
+            };
+            let normalized = rss::normalized_link(link);
+            if normalized != link {
+                legacy_links
+                    .entry(format!("{SHOW_PREFIX}{normalized}"))
+                    .or_default()
+                    .push(guid.clone());
+            }
+        }
+        Ok(Self {
+            guids,
+            legacy_links,
+        })
+    }
+
+    fn contains(&self, guid: &str) -> bool {
+        self.guids.contains(guid)
+            || self.legacy_links.contains_key(guid)
+            || seen_guid_aliases(guid)
+                .iter()
+                .any(|alias| self.guids.contains(alias))
+    }
+
+    pub(crate) fn carried_guids(&self, items: &[TorrentItem]) -> Vec<String> {
+        let mut carried = Vec::new();
+        for item in items {
+            carried.push(item.guid.clone());
+            if let Some(guid) = &item.seen_guid {
+                carried.push(guid.clone());
+                if let Some(legacy) = self.legacy_links.get(guid) {
+                    carried.extend_from_slice(legacy);
+                }
+            }
+        }
+        carried
+    }
+}
+
+pub fn search_results(items: Vec<RawItem>, seen: &Seen) -> Vec<TorrentItem> {
     items
         .into_iter()
         .map(|raw| TorrentItem {
@@ -452,17 +505,19 @@ pub fn search_results(items: Vec<RawItem>, seen: &HashSet<String>) -> Vec<Torren
         .collect()
 }
 
+const SHOW_PREFIX: &str = "nyaa-show\u{1}";
+
 pub fn stable_guid(item: &RawItem) -> String {
-    format!("nyaa-show\u{1}{}", item_key(item))
+    format!("{SHOW_PREFIX}{}", item_key(item))
 }
 
 pub(crate) fn seen_guid_aliases(guid: &str) -> Vec<String> {
     match guid
-        .strip_prefix("nyaa-show\u{1}")
+        .strip_prefix(SHOW_PREFIX)
         .and_then(rss::info_hash_aliases)
     {
         Some(hashes) => {
-            let mut aliases: Vec<_> = hashes.map(|hash| format!("nyaa-show\u{1}{hash}")).into();
+            let mut aliases: Vec<_> = hashes.map(|hash| format!("{SHOW_PREFIX}{hash}")).into();
             if !aliases.iter().any(|alias| alias == guid) {
                 aliases.push(guid.to_string());
             }
@@ -472,25 +527,18 @@ pub(crate) fn seen_guid_aliases(guid: &str) -> Vec<String> {
     }
 }
 
-fn guid_was_seen(guid: &str, seen: &HashSet<String>) -> bool {
-    seen.contains(guid)
-        || seen_guid_aliases(guid)
-            .iter()
-            .any(|alias| seen.contains(alias))
+pub fn was_seen(item: &RawItem, seen: &Seen) -> bool {
+    seen.guids.contains(&item.guid) || seen.contains(&stable_guid(item))
 }
 
-pub fn was_seen(item: &RawItem, seen: &HashSet<String>) -> bool {
-    seen.contains(&item.guid) || guid_was_seen(&stable_guid(item), seen)
-}
-
-pub fn restore_seen(result: &mut ShowTorrents, seen: &HashSet<String>) {
+pub fn restore_seen(result: &mut ShowTorrents, seen: &Seen) {
     for item in result
         .batches
         .iter_mut()
         .chain(result.episodes.iter_mut())
         .chain(result.other.iter_mut())
     {
-        item.seen = guid_was_seen(&item.guid, seen);
+        item.seen = seen.contains(&item.guid);
     }
 }
 
@@ -1548,6 +1596,36 @@ mod tests {
     }
 
     #[test]
+    fn hashless_seen_links_survive_spelling_changes_in_search_and_show_discovery() {
+        let entry = entry();
+        let matchers = matchers(&entry);
+        let canonical = "https://example.org/a";
+        let alternate = "https://EXAMPLE.org:443/a";
+        let distinct = "https://example.org/b";
+        for (stored, current) in [(alternate, canonical), (canonical, alternate)] {
+            let db = Db::open(std::path::Path::new(":memory:")).unwrap();
+            db.mark_rss_seen(&[format!("{SHOW_PREFIX}{stored}")])
+                .unwrap();
+            let seen = Seen::read(&db).unwrap();
+            let [item, duplicate, other] = [current, stored, distinct].map(|link| RawItem {
+                link: link.into(),
+                ..raw("[Group] Some Show - 05 [1080p]", 10)
+            });
+            assert_eq!(stable_guid(&item), stable_guid(&duplicate));
+            let search = search_results(vec![item.clone(), other.clone()], &seen);
+            let mut discovery = classify(&entry, &matchers, vec![item, duplicate, other]);
+            restore_seen(&mut discovery, &seen);
+            for items in [search, discovery.episodes] {
+                assert_eq!(items.len(), 2);
+                assert_eq!(items[0].link, current);
+                assert!(items[0].seen);
+                assert_eq!(items[1].link, distinct);
+                assert!(!items[1].seen);
+            }
+        }
+    }
+
+    #[test]
     fn equivalent_hex_and_base32_hashes_share_releases_and_seen_marks() {
         let entry = entry();
         let first = RawItem {
@@ -1574,7 +1652,7 @@ mod tests {
             ] {
                 let db = Db::open(std::path::Path::new(":memory:")).unwrap();
                 db.mark_rss_seen(&[old_key.into()]).unwrap();
-                let seen = db.rss_seen_set().unwrap();
+                let seen = Seen::read(&db).unwrap();
                 assert!(was_seen(item, &seen));
                 assert!(search_results(vec![item.clone()], &seen)[0].seen);
                 let mut discovery = classify(&entry, &matchers(&entry), vec![item.clone()]);

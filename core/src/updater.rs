@@ -199,6 +199,15 @@ fn native_payload(rel: &Release) -> Option<&str> {
 #[cfg(target_os = "linux")]
 const LINUX_UPDATE_SUPPORTED: bool = cfg!(all(target_arch = "x86_64", target_env = "gnu"));
 
+fn display_notes(body: &str) -> &str {
+    static MARKER: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"\r?\n\r?\n<!-- Kurisu native release for [0-9a-f]{40} with assets [0-9a-f]{64} -->[ \t\r\n]*\z").unwrap()
+    });
+    MARKER
+        .find(body)
+        .map_or(body, |marker| &body[..marker.start()])
+}
+
 pub fn update_info(rel: &Release) -> crate::models::UpdateInfo {
     let can_install = platform_asset(rel).is_some();
     crate::models::UpdateInfo {
@@ -208,7 +217,7 @@ pub fn update_info(rel: &Release) -> crate::models::UpdateInfo {
         version: rel.version.clone(),
         tag: rel.tag.clone(),
         html_url: rel.html_url.clone(),
-        body: rel.body.clone(),
+        body: display_notes(&rel.body).to_owned(),
         current: current_version().to_string(),
     }
 }
@@ -256,10 +265,24 @@ async fn poll_releases<F, Fut>(
 
 /// Compare versions because publication order can put older builds last.
 pub async fn fetch_latest_release() -> Result<Release, String> {
-    pick_latest_release(&fetch_release_listing().await?)
-        .ok_or_else(|| "no published release for this platform".to_string())
+    latest_release(&fetch_release_listing().await?, None)
 }
 
+pub(crate) async fn confirmed_release(tag: &str) -> Result<Release, String> {
+    latest_release(&fetch_release_listing().await?, Some(tag))
+}
+
+fn latest_release(data: &Value, confirmed_tag: Option<&str>) -> Result<Release, String> {
+    let release = pick_latest_release(data);
+    if confirmed_tag.is_some_and(|tag| release.as_ref().is_none_or(|rel| rel.tag != tag)) {
+        return Err("The latest release changed. Refresh updates and review the new version before installing.".into());
+    }
+    release.ok_or_else(|| "no published release for this platform".to_string())
+}
+
+const RELEASE_PAGE_SIZE: usize = 100;
+const MAX_RELEASE_PAGES: usize = 10;
+const LISTING_TIMEOUT: Duration = Duration::from_secs(8);
 const MAX_LISTING_BYTES: usize = 4 * 1024 * 1024;
 const MAX_UPDATE_REDIRECTS: usize = 5;
 
@@ -346,37 +369,54 @@ fn ensure_complete_success(resp: reqwest::Response) -> Result<reqwest::Response,
 }
 
 async fn fetch_release_listing() -> Result<Value, String> {
-    let url = format!("https://api.github.com/repos/{REPO}/releases?per_page=100");
+    let url = format!("https://api.github.com/repos/{REPO}/releases?per_page={RELEASE_PAGE_SIZE}");
     #[cfg(feature = "test-support")]
     let url = fixture_release_endpoint()?.map_or(url, |url| url.to_string());
     fetch_release_listing_from(&url).await
 }
 
 async fn fetch_release_listing_from(url: &str) -> Result<Value, String> {
-    let mut resp = ensure_complete_success(
-        update_request(url, Duration::from_secs(8))?
-            .send()
-            .await
-            .map_err(|e| e.to_string())?,
-    )?;
-    if resp
-        .content_length()
-        .is_some_and(|n| n > MAX_LISTING_BYTES as u64)
-    {
-        return Err(format!(
-            "release listing larger than {MAX_LISTING_BYTES} bytes"
-        ));
-    }
-    let mut buf = Vec::new();
-    while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
-        if buf.len().saturating_add(chunk.len()) > MAX_LISTING_BYTES {
-            return Err(format!(
-                "release listing exceeded {MAX_LISTING_BYTES} bytes"
-            ));
+    tokio::time::timeout(LISTING_TIMEOUT, async {
+        let mut releases = Vec::new();
+        let mut remaining = MAX_LISTING_BYTES;
+        for page in 1..=MAX_RELEASE_PAGES {
+            let mut request = update_request(url, LISTING_TIMEOUT)?;
+            if page > 1 {
+                request = request.query(&[("page", page)]);
+            }
+            let mut resp =
+                ensure_complete_success(request.send().await.map_err(|e| e.to_string())?)?;
+            if resp.content_length().is_some_and(|n| n > remaining as u64) {
+                return Err(format!(
+                    "release listing larger than {MAX_LISTING_BYTES} bytes"
+                ));
+            }
+            let mut buf = Vec::new();
+            while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
+                remaining = remaining
+                    .checked_sub(chunk.len())
+                    .ok_or_else(|| format!("release listing exceeded {MAX_LISTING_BYTES} bytes"))?;
+                buf.extend_from_slice(&chunk);
+            }
+            let items: Vec<Value> = serde_json::from_slice(&buf).map_err(|e| e.to_string())?;
+            let has_next = if resp.headers().contains_key(reqwest::header::LINK) {
+                resp.headers()
+                    .get_all(reqwest::header::LINK)
+                    .iter()
+                    .filter_map(|header| header.to_str().ok())
+                    .any(|link| link.contains(r#"rel="next""#))
+            } else {
+                items.len() >= RELEASE_PAGE_SIZE
+            };
+            releases.extend(items);
+            if !has_next {
+                return Ok(Value::Array(releases));
+            }
         }
-        buf.extend_from_slice(&chunk);
-    }
-    serde_json::from_slice(&buf).map_err(|e| e.to_string())
+        Err("Release listing exceeded the page limit".into())
+    })
+    .await
+    .map_err(|_| "Release listing timed out".to_string())?
 }
 
 fn update_request(url: &str, timeout: Duration) -> Result<reqwest::RequestBuilder, String> {
@@ -485,6 +525,12 @@ fn parse_release(data: &Value) -> Release {
     let mut assets = HashMap::new();
     if let Some(arr) = data.get("assets").and_then(Value::as_array) {
         for a in arr {
+            if a.get("state").is_some_and(|state| state != "uploaded")
+                || a.get("size")
+                    .is_some_and(|size| size.as_u64().unwrap_or(0) == 0)
+            {
+                continue;
+            }
             let name = a.get("name").and_then(Value::as_str).unwrap_or("");
             let url = a
                 .get("browser_download_url")
@@ -1158,6 +1204,21 @@ mod tests {
 
         const CHILD: &str = "KURISU_TEST_RELEASE_FIXTURE_MODE";
         if let Ok(mode) = std::env::var(CHILD) {
+            if mode == "changed" {
+                let dir = TempDir::new("kurisu-confirmed-release");
+                let core = crate::Core::from_db(
+                    crate::Db::open(Path::new(":memory:")).unwrap(),
+                    dir.0.clone(),
+                    tokio::runtime::Handle::current(),
+                    std::sync::Arc::new(crate::core_tests::TestPlatform),
+                );
+                let offer = core.check_update().await.unwrap();
+                assert_eq!(offer.tag, "v9998.0.0");
+                let error = core.install_confirmed_update(offer.tag).await.unwrap_err();
+                assert!(error.contains("Refresh updates"), "{error}");
+                assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 0);
+                return;
+            }
             let result = fetch_release_listing().await;
             if mode == "ok" {
                 assert_eq!(result.unwrap()[0]["tag_name"], "v9999.0.0");
@@ -1174,8 +1235,25 @@ mod tests {
             "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len()
         );
+        let listing = |version: &str| {
+            let assets = fixture_platform_assets(version)
+                .into_iter()
+                .map(|(name, url)| serde_json::json!({"name":name,"browser_download_url":url}))
+                .collect::<Vec<_>>();
+            let body =
+                serde_json::json!([{"tag_name":format!("v{version}"),"assets":assets}]).to_string();
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+        };
         for mode in [
             "ok",
+            #[cfg(any(
+                all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"),
+                all(windows, target_arch = "x86_64")
+            ))]
+            "changed",
             "same-origin-relative",
             "same-origin-absolute",
             "cross-origin",
@@ -1184,6 +1262,7 @@ mod tests {
             let address = listener.local_addr().unwrap();
             let primary_response = match mode {
                 "ok" => ok_response.clone(),
+                "changed" => listing("9998.0.0"),
                 "same-origin-relative" => {
                     "HTTP/1.1 302 Found\r\nLocation: /unexpected\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                         .to_string()
@@ -1196,7 +1275,11 @@ mod tests {
                 ),
                 _ => unreachable!(),
             };
-            let fallback_response = ok_response.clone();
+            let fallback_response = if mode == "changed" {
+                listing("9999.0.0")
+            } else {
+                ok_response.clone()
+            };
             let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
             let server = tokio::spawn(async move {
                 let mut paths = Vec::new();
@@ -1217,7 +1300,7 @@ mod tests {
                         .and_then(|first| first.split_whitespace().nth(1))
                         .unwrap_or("")
                         .to_string();
-                    let reply = if path == "/update" {
+                    let reply = if path == "/update" && paths.is_empty() {
                         primary_response.as_bytes()
                     } else {
                         fallback_response.as_bytes()
@@ -1254,7 +1337,8 @@ mod tests {
                 String::from_utf8_lossy(&output.stdout),
                 String::from_utf8_lossy(&output.stderr)
             );
-            assert_eq!(paths, vec!["/update"], "{mode}");
+            let requests = if mode == "changed" { 2 } else { 1 };
+            assert_eq!(paths, vec!["/update"; requests], "{mode}");
         }
         assert!(
             tokio::time::timeout(Duration::from_millis(50), target.accept())
@@ -1978,6 +2062,129 @@ mod native_selector_tests {
     }
 
     #[test]
+    fn display_only_removes_the_trailing_publication_marker() {
+        let marker = format!(
+            "<!-- Kurisu native release for {} with assets {} -->",
+            "a".repeat(40),
+            "0".repeat(64)
+        );
+        let notes = "Release notes\n\n<!-- user comment -->";
+        let marked = format!("{notes}\n\n{marker}");
+        let release = Release {
+            body: marked.clone(),
+            ..Default::default()
+        };
+        assert_eq!(update_info(&release).body, notes);
+        assert_eq!(release.body, marked);
+        for body in [
+            "Release notes",
+            notes,
+            &format!("{marked}\nmore"),
+            &format!("{notes}\n\n<!-- Kurisu native release for test -->"),
+        ] {
+            assert_eq!(display_notes(body), body);
+        }
+    }
+
+    async fn fetch_listing_pages(
+        pages: Vec<(Value, Option<&'static str>)>,
+    ) -> Result<Value, String> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!(
+            "http://{}/releases?per_page=100",
+            listener.local_addr().unwrap()
+        );
+        let server = tokio::spawn(async move {
+            for (index, (page, relation)) in pages.into_iter().enumerate() {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    request.push(socket.read_u8().await.unwrap());
+                }
+                let query = if index == 0 {
+                    "per_page=100".to_owned()
+                } else {
+                    format!("per_page=100&page={}", index + 1)
+                };
+                assert!(String::from_utf8_lossy(&request)
+                    .starts_with(&format!("GET /releases?{query} ")));
+                let body = page.to_string();
+                let link = relation
+                    .map(|rel| {
+                        format!("Link: <https://example.invalid/releases>; rel=\"{rel}\"\r\n")
+                    })
+                    .unwrap_or_default();
+                let response = format!("HTTP/1.1 200 OK\r\n{link}Content-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        let listing = fetch_release_listing_from(&url).await;
+        tokio::time::timeout(Duration::from_secs(2), server)
+            .await
+            .expect("expected another release page request")
+            .unwrap();
+        listing
+    }
+
+    #[tokio::test]
+    async fn full_last_release_page_honors_explicit_pagination_at_the_limit() {
+        let full = Value::Array(vec![serde_json::json!({"draft":true}); RELEASE_PAGE_SIZE]);
+        let mut pages = vec![(full, Some("next")); MAX_RELEASE_PAGES];
+        pages.last_mut().unwrap().1 = Some("prev");
+        let listing = fetch_listing_pages(pages.clone()).await.unwrap();
+        assert_eq!(
+            listing.as_array().unwrap().len(),
+            MAX_RELEASE_PAGES * RELEASE_PAGE_SIZE
+        );
+
+        pages.last_mut().unwrap().1 = Some("next");
+        assert!(fetch_listing_pages(pages)
+            .await
+            .unwrap_err()
+            .contains("page limit"));
+    }
+
+    #[cfg(any(
+        all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"),
+        all(windows, target_arch = "x86_64")
+    ))]
+    #[tokio::test]
+    async fn release_discovery_compares_pages_and_rechecks_the_confirmed_tag() {
+        let release = |version: &str| {
+            let assets = fixture_platform_assets(version)
+                .into_iter()
+                .map(|(name, url)| serde_json::json!({"name":name,"browser_download_url":url}))
+                .collect::<Vec<_>>();
+            serde_json::json!({"tag_name":format!("v{version}"),"assets":assets})
+        };
+        let offered = latest_release(&serde_json::json!([release("1.9.0")]), None).unwrap();
+        for include_earlier in [false, true] {
+            let count = if include_earlier {
+                1
+            } else {
+                RELEASE_PAGE_SIZE
+            };
+            let mut first = vec![serde_json::json!({"draft":true}); count];
+            if include_earlier {
+                first[0] = release("1.9.0");
+            }
+            let listing = fetch_listing_pages(vec![
+                (Value::Array(first), include_earlier.then_some("next")),
+                (serde_json::json!([release("1.10.0")]), None),
+            ])
+            .await
+            .unwrap();
+            assert_eq!(latest_release(&listing, None).unwrap().version, "1.10.0");
+            assert!(latest_release(&listing, Some(&offered.tag))
+                .unwrap_err()
+                .contains("Refresh updates"));
+            assert!(latest_release(&listing, Some("v1.10.0")).is_ok());
+        }
+    }
+
+    #[test]
     fn native_release_selection_ignores_incomplete_and_unpublished_versions() {
         let release = |tag: &str, draft, complete| {
             let assets: Vec<_> = fixture_platform_assets(tag.trim_start_matches('v'))
@@ -2008,6 +2215,29 @@ mod native_selector_tests {
             ),
             all(windows, target_arch = "x86_64")
         ));
+        for sidecar in [true, false] {
+            for invalid in [
+                serde_json::json!({"state":"starter","size":0}),
+                serde_json::json!({"size":0}),
+                serde_json::json!({"state":"starter","size":128}),
+            ] {
+                let mut newer = release("v3.0.0", false, true);
+                for asset in newer["assets"].as_array_mut().unwrap() {
+                    if asset["name"].as_str().unwrap().ends_with(".sha256") == sidecar {
+                        asset
+                            .as_object_mut()
+                            .unwrap()
+                            .extend(invalid.as_object().unwrap().clone());
+                    }
+                }
+                let releases = serde_json::json!([newer, release("v2.0.0", false, true)]);
+                assert_eq!(
+                    pick_latest_release(&releases).map(|r| r.version),
+                    supported.then(|| "2.0.0".to_owned()),
+                    "{invalid} sidecar={sidecar}"
+                );
+            }
+        }
         let release = pick_latest_release(&listing);
         assert_eq!(
             release.as_ref().map(|release| release.version.as_str()),

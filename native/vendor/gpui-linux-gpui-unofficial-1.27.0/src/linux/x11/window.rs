@@ -1,4 +1,4 @@
-// Modified for Kurisu: map and unmap the retained X11 window.
+// Modified for Kurisu: retain the X11 window and refresh focus before XIM queries and input.
 use anyhow::{Context as _, anyhow};
 use x11rb::connection::RequestConnection;
 
@@ -246,6 +246,7 @@ unsafe impl Sync for RawWindow {}
 pub struct Callbacks {
     request_frame: Option<Box<dyn FnMut(RequestFrameOptions)>>,
     input: Option<Box<dyn FnMut(PlatformInput) -> gpui::DispatchEventResult>>,
+    before_ime: Option<Box<dyn FnMut()>>,
     active_status_change: Option<Box<dyn FnMut(bool)>>,
     visibility_change: Option<Box<dyn FnMut(WindowVisibility)>>,
     hovered_status_change: Option<Box<dyn FnMut(bool)>>,
@@ -1223,73 +1224,46 @@ impl X11WindowStatePtr {
         }
     }
 
-    pub fn handle_ime_commit(&self, text: String) {
+    fn with_ime_handler(&self, f: impl FnOnce(&mut PlatformInputHandler)) {
         if self.is_blocked() {
             return;
         }
-        let mut state = self.state.borrow_mut();
-        if let Some(mut input_handler) = state.input_handler.take() {
-            drop(state);
-            input_handler.replace_text_in_range(None, &text);
-            let mut state = self.state.borrow_mut();
-            state.input_handler = Some(input_handler);
+        let callback = self.callbacks.borrow_mut().before_ime.take();
+        if let Some(mut refresh) = callback {
+            refresh();
+            self.callbacks.borrow_mut().before_ime = Some(refresh);
         }
+        let handler = self.state.borrow_mut().input_handler.take();
+        if let Some(mut handler) = handler {
+            f(&mut handler);
+            self.state.borrow_mut().input_handler.get_or_insert(handler);
+        }
+    }
+
+    pub fn handle_ime_commit(&self, text: String) {
+        self.with_ime_handler(|handler| handler.replace_text_in_range(None, &text));
     }
 
     pub fn handle_ime_preedit(&self, text: String) {
-        if self.is_blocked() {
-            return;
-        }
-        let mut state = self.state.borrow_mut();
-        if let Some(mut input_handler) = state.input_handler.take() {
-            drop(state);
-            input_handler.replace_and_mark_text_in_range(None, &text, None);
-            let mut state = self.state.borrow_mut();
-            state.input_handler = Some(input_handler);
-        }
+        self.with_ime_handler(|handler| handler.replace_and_mark_text_in_range(None, &text, None));
     }
 
     pub fn handle_ime_unmark(&self) {
-        if self.is_blocked() {
-            return;
-        }
-        let mut state = self.state.borrow_mut();
-        if let Some(mut input_handler) = state.input_handler.take() {
-            drop(state);
-            input_handler.unmark_text();
-            let mut state = self.state.borrow_mut();
-            state.input_handler = Some(input_handler);
-        }
+        self.with_ime_handler(PlatformInputHandler::unmark_text);
     }
 
     pub fn handle_ime_delete(&self) {
-        if self.is_blocked() {
-            return;
-        }
-        let mut state = self.state.borrow_mut();
-        if let Some(mut input_handler) = state.input_handler.take() {
-            drop(state);
-            if let Some(marked) = input_handler.marked_text_range() {
-                input_handler.replace_text_in_range(Some(marked), "");
+        self.with_ime_handler(|handler| {
+            if let Some(marked) = handler.marked_text_range() {
+                handler.replace_text_in_range(Some(marked), "");
             }
-            let mut state = self.state.borrow_mut();
-            state.input_handler = Some(input_handler);
-        }
+        });
     }
 
     pub fn get_ime_area(&self) -> Option<Bounds<ScaledPixels>> {
-        let mut state = self.state.borrow_mut();
-        let scale_factor = state.scale_factor;
-        let mut bounds: Option<Bounds<Pixels>> = None;
-        if let Some(mut input_handler) = state.input_handler.take() {
-            drop(state);
-            if let Some(selection) = input_handler.selected_text_range(true) {
-                bounds = input_handler.bounds_for_range(selection.range);
-            }
-            let mut state = self.state.borrow_mut();
-            state.input_handler = Some(input_handler);
-        };
-        bounds.map(|b| b.scale(scale_factor))
+        let mut bounds = None;
+        self.with_ime_handler(|handler| bounds = handler.ime_candidate_bounds());
+        bounds.map(|b| b.scale(self.state.borrow().scale_factor))
     }
 
     pub fn set_bounds(&self, bounds: Bounds<i32>) -> anyhow::Result<()> {
@@ -1727,6 +1701,10 @@ impl PlatformWindow for X11Window {
         self.0.callbacks.borrow_mut().input = Some(callback);
     }
 
+    fn on_before_ime(&self, callback: Box<dyn FnMut()>) {
+        self.0.callbacks.borrow_mut().before_ime = Some(callback);
+    }
+
     fn on_active_status_change(&self, callback: Box<dyn FnMut(bool)>) {
         self.0.callbacks.borrow_mut().active_status_change = Some(callback);
     }
@@ -1993,9 +1971,9 @@ impl PlatformWindow for X11Window {
 
     fn update_ime_position(&self, bounds: Bounds<Pixels>) {
         let state = self.0.state.borrow();
-        let client = state.client.clone();
-        drop(state);
-        client.update_ime_position(bounds);
+        if let Some(client) = state.client.get_client() {
+            client.update_ime_position(self.0.x_window, bounds.scale(state.scale_factor));
+        }
     }
 
     fn gpu_specs(&self) -> Option<GpuSpecs> {

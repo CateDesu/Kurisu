@@ -28,7 +28,7 @@ Use a dedicated directory for an isolated profile:
 ./native/target/release/kurisu-native --version
 ```
 
-Do not point `--data-dir` at an unmarked database: databases without the native marker are refused. A second launch of an open profile can activate its existing window when both instances support the authenticated activation protocol. If activation is unavailable, the second launch exits and the profile stays open in the first instance. A normal launch uses an existing profile first, including the earlier Windows candidate location. Two competing default profiles require an explicit choice through `--data-dir`.
+Do not point `--data-dir` at an unmarked database: databases without the native marker are refused. A second launch of an open profile can activate its existing window when both instances support the authenticated activation protocol. If activation is unavailable, the second launch shows a recovery window with Retry and Quit. The first instance keeps the profile open. A normal launch uses an existing profile first, including the earlier Windows candidate location. Two competing default profiles require an explicit choice through `--data-dir`.
 
 ## Platform dependencies
 

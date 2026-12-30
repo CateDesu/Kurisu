@@ -146,6 +146,34 @@ pub(super) fn settle(cx: &mut TestAppContext, runtime: &tokio::runtime::Runtime)
     }
 }
 
+pub(super) fn accessible_button(
+    cx: &gpui::VisualTestContext,
+    label: &str,
+) -> gpui::accesskit::NodeId {
+    cx.run_until_parked();
+    cx.take_accessibility_tree_update()
+        .unwrap()
+        .nodes
+        .into_iter()
+        .rev()
+        .find_map(|(id, node)| {
+            (node.label() == Some(label)
+                && !node.is_hidden()
+                && node.supports_action(gpui::AccessibleAction::Click))
+            .then_some(id)
+        })
+        .unwrap_or_else(|| panic!("Missing {label}"))
+}
+
+pub(super) fn click_button(cx: &gpui::VisualTestContext, target_node: gpui::accesskit::NodeId) {
+    cx.simulate_accessibility_action(gpui::accesskit::ActionRequest {
+        action: gpui::AccessibleAction::Click,
+        target_tree: gpui::accesskit::TreeId::ROOT,
+        target_node,
+        data: None,
+    });
+}
+
 pub(super) fn update_fixture() -> kurisu_core::models::UpdateInfo {
     serde_json::from_value(serde_json::json!({
         "available": true,
@@ -600,6 +628,7 @@ fn cancel_failed_close_save_restores_editor_input(tc: &mut TestAppContext) {
             .unwrap()
             .progress
             .update(cx, |field, cx| {
+                win.focus(&gpui::Focusable::focus_handle(field, cx), cx);
                 field.replace_text_in_range(Some(0..1), "3", win, cx);
             });
         w.request_close(CloseIntent::Window, win, cx);
@@ -615,6 +644,7 @@ fn cancel_failed_close_save_restores_editor_input(tc: &mut TestAppContext) {
             .progress
             .update(cx, |field, cx| {
                 assert_eq!(field.value(), "3");
+                win.focus(&gpui::Focusable::focus_handle(field, cx), cx);
                 field.replace_text_in_range(Some(0..1), "4", win, cx);
                 assert_eq!(field.value(), "4");
             });
@@ -737,4 +767,55 @@ fn quit_aborted_secondary_screen_reads_do_not_populate_errors(tc: &mut TestAppCo
         assert!(w.seasons.title_filter.is_empty());
         assert!(w.search.query.is_empty());
     });
+}
+
+#[gpui::test]
+fn only_a_different_account_resets_navigation(cx: &mut TestAppContext) {
+    let (core, _runtime, _dir) = fixture();
+    let (view, cx) =
+        cx.add_window_view(|win, cx| Workspace::new_with_session_restore(core, win, cx, false));
+    view.update_in(cx, |w, win, cx| {
+        let user = |id| User {
+            id,
+            offline: true,
+            ..Default::default()
+        };
+        w.set_profile(Some(user(7)), win, cx);
+        w.navigate(Route::Anime(9), win, cx);
+        w.navigate(Route::Anime(10), win, cx);
+        w.set_profile(None, win, cx);
+        w.set_profile(Some(user(7)), win, cx);
+        assert_eq!(w.route, Route::Anime(10));
+        w.back(win, cx);
+        assert_eq!(w.route, Route::Anime(9));
+        w.set_profile(None, win, cx);
+        w.set_profile(Some(user(8)), win, cx);
+        assert_eq!(w.route, Route::MyList);
+        assert!(w.back_stack.is_empty());
+        w.back(win, cx);
+        assert_eq!(w.route, Route::MyList);
+    });
+}
+
+#[gpui::test]
+fn quit_aborts_reads_and_pending_login_without_changing_playback_generation(
+    cx: &mut TestAppContext,
+) {
+    let (core, runtime, _dir) = fixture();
+    let (view, cx) = cx.add_window_view(|win, cx| {
+        Workspace::new_with_session_restore(core.clone(), win, cx, false)
+    });
+    let login = runtime.spawn(std::future::pending::<()>());
+    let read = runtime.spawn(std::future::pending::<()>());
+    let generation = core.generation();
+    view.update(cx, |w, _| {
+        w.auth_abort = Some(login.abort_handle());
+        w.replace_reads("fixture", vec![read.abort_handle()]);
+        w.cancel_reads_for_quit();
+        assert!(w.stopping && w.auth_abort.is_none());
+        assert_eq!(core.generation(), generation);
+        assert_eq!(core.begin_login_intent(), generation);
+    });
+    assert!(runtime.block_on(login).unwrap_err().is_cancelled());
+    assert!(runtime.block_on(read).unwrap_err().is_cancelled());
 }

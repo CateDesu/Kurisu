@@ -67,6 +67,7 @@ test("release workflow builds and publishes the planned commit", () => {
   assert.match(buildJob, /source-ref: \$\{\{ needs\.plan\.outputs\.commit \}\}/);
   assert.match(publishJob, /ref: \$\{\{ needs\.plan\.outputs\.commit \}\}\s+fetch-depth: 0/);
   assert.match(publishJob, /RELEASE_COMMIT: \$\{\{ needs\.plan\.outputs\.commit \}\}\s+run: .*native-release\.mjs publish /);
+  assert.match(publishJob, /RELEASE_COMMIT: \$\{\{ needs\.plan\.outputs\.commit \}\}\s+run: .*prune-native-releases\.mjs /);
   assert.match(publishJob, /artifact-ids: \$\{\{ needs\.build\.outputs\.linux-artifact-id \}\},\$\{\{ needs\.build\.outputs\.windows-artifact-id \}\}/);
 });
 
@@ -440,11 +441,17 @@ test("retry after retention fails reuses the original artifacts and prunes remai
   const release = JSON.parse(readFileSync(join(fixture.directory, "draft.json")));
   const older = ["v1.0.9", "v1.0.10"].map((tag_name, index) => ({
     id: index + 2, tag_name, draft: false, prerelease: false,
-    assets: nativeNames(tag_name).map(name => ({ name })),
+    assets: nativeNames(tag_name).map((name, asset) => ({
+      id: (index + 2) * 100 + asset, name, state: "uploaded", size: name.endsWith(".sha256") ? 96 : 2048,
+    })),
   }));
   let releases = [release, ...older];
   const deleted = [];
+  let remoteCommit = sourceCommit;
   const runRetention = () => pruneNativeReleases("v1.1.0", fixture.stage, args => {
+    if (args[1]?.endsWith("/git/ref/tags/v1.1.0")) {
+      return JSON.stringify({ object: { type: "commit", sha: remoteCommit } });
+    }
     if (args.includes("--paginate")) return releases.map(item => JSON.stringify(item)).join("\n");
     if (args[1] === "download") {
       const destination = args[args.indexOf("--dir") + 1];
@@ -460,8 +467,16 @@ test("retry after retention fails reuses the original artifacts and prunes remai
     releases = releases.filter(item => item.id !== id);
     if (deleted.length === 1) throw new Error("lost retention response");
     return "";
-  });
+  }, sourceCommit);
+  remoteCommit = "b".repeat(40);
+  assert.throws(runRetention, /planned commit/);
+  assert.deepEqual(deleted, []);
+  remoteCommit = sourceCommit;
   assert.throws(runRetention, /lost retention response/);
+  remoteCommit = "b".repeat(40);
+  assert.throws(runRetention, /planned commit/);
+  assert.deepEqual(deleted, [older[0].id]);
+  remoteCommit = sourceCommit;
 
   const offset = fixture.commands().length;
   fixture.restage();

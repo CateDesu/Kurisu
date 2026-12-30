@@ -162,6 +162,7 @@ pub(super) struct TorrentsState {
     pub(super) loading: bool,
     refreshed: Option<Instant>,
     pub(super) entries_loaded: bool,
+    feed_needs_baseline: bool,
     pub(super) entries_loading: bool,
     pub(super) entries_reload_pending: bool,
     pub(super) list_revision: u64,
@@ -216,6 +217,7 @@ impl Default for TorrentsState {
             loading: false,
             refreshed: None,
             entries_loaded: false,
+            feed_needs_baseline: false,
             entries_loading: false,
             entries_reload_pending: false,
             list_revision: 0,
@@ -534,13 +536,28 @@ impl Workspace {
                 let mut reloaded = false;
                 match result {
                     Ok(entries) => {
+                        let rematch = (this.torrents.loading || !this.torrents.items.is_empty())
+                            && (this.torrents.feed_needs_baseline
+                                || this.torrents.entries_loaded
+                                    && matcher_fingerprint(&this.torrents.entries)
+                                        != matcher_fingerprint(&entries));
+                        this.torrents.feed_needs_baseline = false;
                         this.torrents.entries = entries;
                         this.torrents.entries_loaded = true;
                         this.torrents.list_revision = list_revision;
                         reloaded = true;
                         this.rebuild_torrent_rows();
+                        if rematch {
+                            this.invalidate_torrent_feed();
+                            if this.route == Route::Torrents {
+                                this.ensure_torrent_feed_loaded(window, cx);
+                            }
+                        }
                     }
-                    Err(error) => this.torrents.entries_error = error,
+                    Err(error) => {
+                        this.torrents.feed_needs_baseline = !this.torrents.entries_loaded;
+                        this.torrents.entries_error = error;
+                    }
                 }
                 if this.torrents.entries_reload_pending
                     || (reloaded && this.torrents.list_revision != this.list.revision())
@@ -645,13 +662,9 @@ impl Workspace {
                         this.torrents.items = result.items;
                         this.torrents.failures = result.failures;
                         this.torrents.loaded = true;
-                        for choice in this.torrents.choices.values_mut() {
-                            if let Some(abort) = choice.abort.take() {
-                                abort.abort();
-                            }
-                        }
-                        this.torrents.choices.clear();
                         if flash {
+                            this.torrents.abort_choices();
+                            this.torrents.choices.clear();
                             this.torrents.refreshed = Some(Instant::now());
                         }
                         this.rebuild_torrent_rows();
@@ -1349,13 +1362,17 @@ impl Workspace {
         }
     }
 
-    fn restart_torrent_feed(&mut self, window: &Window, cx: &mut Context<Self>) {
+    fn invalidate_torrent_feed(&mut self) {
         self.torrents.loaded = false;
         if self.torrents.loading {
             self.torrents.request = self.torrents.request.wrapping_add(1);
             self.cancel_reads("torrents-feed-items");
             self.torrents.loading = false;
         }
+    }
+
+    fn restart_torrent_feed(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.invalidate_torrent_feed();
         self.refresh_torrent_feed(false, window, cx);
     }
 
@@ -1366,7 +1383,8 @@ impl Workspace {
         let Some(input) = &self.torrents.feed_input else {
             return;
         };
-        let url = input.read(cx).value().trim().to_owned();
+        let submitted = input.read(cx).value().to_owned();
+        let url = submitted.trim().to_owned();
         if url.is_empty() {
             return;
         }
@@ -1390,7 +1408,9 @@ impl Workspace {
                     match result {
                         Ok(feeds) => {
                             this.accept_written_torrent_feeds(feeds);
-                            if let Some(input) = &this.torrents.feed_input {
+                            if let Some(input) = &this.torrents.feed_input
+                                && input.read(cx).value() == submitted
+                            {
                                 input.update(cx, |input, cx| input.set_value("", cx));
                             }
                             refreshed = true;
@@ -1428,6 +1448,7 @@ impl Workspace {
         {
             return;
         }
+        self.removal_revision = self.removal_revision.wrapping_add(1);
         self.torrents.removing_feed = Some(target.into());
         cx.notify();
         cx.defer_in(window, |this, window, cx| {
@@ -1447,13 +1468,20 @@ impl Workspace {
             && !self.torrents.removing
     }
 
-    fn remove_torrent_feed(&mut self, window: &Window, cx: &mut Context<Self>) {
-        if !self.can_remove_torrent_feed() {
+    fn remove_torrent_feed(
+        &mut self,
+        url: &str,
+        revision: u64,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.can_remove_torrent_feed()
+            || revision != self.removal_revision
+            || self.torrents.removing_feed.as_deref() != Some(url)
+        {
             return;
         }
-        let Some(url) = self.torrents.removing_feed.clone() else {
-            return;
-        };
+        let url = url.to_owned();
         self.torrents.removing = true;
         self.torrents.error.clear();
         self.active_writes += 1;
@@ -2316,10 +2344,11 @@ impl Workspace {
     }
 
     pub(super) fn render_torrent_remove(&self, cx: &mut Context<Self>) -> AnyElement {
-        let url = self.torrents.removing_feed.as_deref().unwrap_or_default();
+        let url = self.torrents.removing_feed.clone().unwrap_or_default();
+        let revision = self.removal_revision;
         let generation = self.generation;
         let account = self.profile.as_ref().map(|user| user.id);
-        crate::components::dialog("torrent-remove-confirm", "Remove feed?")
+        crate::components::dialog(format!("torrent-remove-confirm-{revision}"), "Remove feed?")
             .w(px(440.))
             .max_w_full()
             .max_h_full()
@@ -2344,7 +2373,7 @@ impl Workspace {
                     .gap(px(8.))
                     .child(
                         button(
-                            "torrent-remove-confirm-yes",
+                            format!("torrent-remove-confirm-yes-{revision}"),
                             if self.torrents.removing {
                                 "Removing…"
                             } else {
@@ -2355,7 +2384,7 @@ impl Workspace {
                         .on_click(cx.listener(
                             move |this, _, window, cx| {
                                 if this.torrent_scope_matches(generation, account) {
-                                    this.remove_torrent_feed(window, cx);
+                                    this.remove_torrent_feed(&url, revision, window, cx);
                                 }
                             },
                         )),
@@ -2912,7 +2941,12 @@ impl Workspace {
             .torrents
             .removing_feed
             .replace("https://example.invalid/feed".into());
-        self.remove_torrent_feed(window, cx);
+        self.remove_torrent_feed(
+            "https://example.invalid/feed",
+            self.removal_revision,
+            window,
+            cx,
+        );
         if !self.torrents.removing {
             self.torrents.removing_feed = previous;
         }
@@ -2974,6 +3008,36 @@ mod tests {
     fn settle(runtime: &tokio::runtime::Runtime, cx: &mut TestAppContext) {
         runtime.block_on(async { tokio::time::sleep(Duration::from_millis(2)).await });
         cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn adding_a_feed_preserves_the_next_url_entered_during_the_write(cx: &mut TestAppContext) {
+        let (core, runtime) = fixture(&[], Some("[]"));
+        let (view, cx) =
+            cx.add_window_view(|win, cx| Workspace::new_with_session_restore(core, win, cx, false));
+        let first = "http://127.0.0.1:9/feed-a";
+        let second = "http://127.0.0.1:9/feed-b";
+        let input = view.update_in(cx, |w, win, cx| {
+            w.profile = Some(kurisu_core::User {
+                id: 7,
+                ..Default::default()
+            });
+            let input = cx.new(|cx| TextInput::new(first, "URL", win, cx));
+            w.torrents.feed_input = Some(input.clone());
+            w.add_torrent_feed(win, cx);
+            assert!(w.torrents.adding_feed);
+            input.update(cx, |input, cx| input.set_value(second, cx));
+            input
+        });
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while view.read_with(cx, |w, _| w.torrents.adding_feed) {
+            assert!(Instant::now() < deadline);
+            settle(&runtime, cx);
+        }
+        view.read_with(cx, |w, cx| {
+            assert_eq!(w.torrents.feeds, [first]);
+            assert_eq!(input.read(cx).value(), second);
+        });
     }
 
     #[gpui::test]

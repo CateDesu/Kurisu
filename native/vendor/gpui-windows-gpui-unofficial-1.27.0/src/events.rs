@@ -1,3 +1,4 @@
+// Modified for Kurisu: refresh focus before taking the text input handler.
 use std::{cell::Cell, rc::Rc, sync::atomic::Ordering};
 
 use anyhow::Context as _;
@@ -458,7 +459,7 @@ impl WindowsWindowInner {
 
     fn handle_char_msg(&self, wparam: WPARAM) -> Option<isize> {
         let input = self.parse_char_message(wparam)?;
-        self.with_input_handler(|input_handler| {
+        self.with_ime_handler(|input_handler| {
             input_handler.replace_text_in_range(None, &input);
         });
 
@@ -632,7 +633,8 @@ impl WindowsWindowInner {
     }
 
     fn retrieve_caret_position(&self) -> Option<POINT> {
-        self.with_input_handler_and_scale_factor(|input_handler, scale_factor| {
+        self.with_ime_handler(|input_handler| {
+            let scale_factor = self.state.scale_factor.get();
             let caret_range = input_handler.selected_text_range(false)?;
             let caret_position = input_handler.bounds_for_range(caret_range.range)?;
             Some(POINT {
@@ -641,7 +643,7 @@ impl WindowsWindowInner {
                 y: (caret_position.origin.y.as_f32() * scale_factor) as i32
                     + ((caret_position.size.height.as_f32() * scale_factor) as i32 / 2),
             })
-        })
+        })?
     }
 
     fn handle_ime_position(&self, handle: HWND) -> Option<isize> {
@@ -681,9 +683,10 @@ impl WindowsWindowInner {
     }
 
     fn update_ime_enabled(&self, handle: HWND) {
-        let ime_enabled = self
-            .with_input_handler(|input_handler| input_handler.query_accepts_text_input())
-            .unwrap_or(false);
+        let ime_enabled = with_handler(&self.state.input_handler, None, |input_handler| {
+            input_handler.query_accepts_text_input()
+        })
+        .unwrap_or(false);
         if ime_enabled == self.state.ime_enabled.get() {
             return;
         }
@@ -720,14 +723,14 @@ impl WindowsWindowInner {
         if lparam == 0 {
             // Japanese IME may send this message with lparam = 0, which indicates that
             // there is no composition string.
-            self.with_input_handler(|input_handler| {
+            self.with_ime_handler(|input_handler| {
                 input_handler.replace_text_in_range(None, "");
             })?;
             Some(0)
         } else {
             if lparam & GCS_RESULTSTR.0 > 0 {
                 let comp_result = parse_ime_composition_string(ctx, GCS_RESULTSTR)?;
-                self.with_input_handler(|input_handler| {
+                self.with_ime_handler(|input_handler| {
                     input_handler
                         .replace_text_in_range(None, &String::from_utf16_lossy(&comp_result));
                 })?;
@@ -744,7 +747,7 @@ impl WindowsWindowInner {
                         };
                         pos..pos
                     });
-                self.with_input_handler(|input_handler| {
+                self.with_ime_handler(|input_handler| {
                     input_handler.replace_and_mark_text_in_range(
                         None,
                         &String::from_utf16_lossy(&comp_string),
@@ -1455,26 +1458,55 @@ impl WindowsWindowInner {
         }
     }
 
-    fn with_input_handler<F, R>(&self, f: F) -> Option<R>
-    where
-        F: FnOnce(&mut PlatformInputHandler) -> R,
-    {
-        let mut input_handler = self.state.input_handler.take()?;
-        let result = f(&mut input_handler);
-        self.state.input_handler.set(Some(input_handler));
-        Some(result)
+    fn with_ime_handler<R>(&self, f: impl FnOnce(&mut PlatformInputHandler) -> R) -> Option<R> {
+        with_handler(
+            &self.state.input_handler,
+            Some(&self.state.callbacks.before_ime),
+            f,
+        )
     }
+}
 
-    fn with_input_handler_and_scale_factor<F, R>(&self, f: F) -> Option<R>
-    where
-        F: FnOnce(&mut PlatformInputHandler, f32) -> Option<R>,
+fn with_handler<T, R>(
+    slot: &Cell<Option<T>>,
+    before_ime: Option<&Cell<Option<Box<dyn FnMut()>>>>,
+    f: impl FnOnce(&mut T) -> R,
+) -> Option<R> {
+    if let Some(callback) = before_ime
+        && let Some(mut refresh) = callback.take()
     {
-        let mut input_handler = self.state.input_handler.take()?;
-        let scale_factor = self.state.scale_factor.get();
+        refresh();
+        callback.set(Some(refresh));
+    }
+    let mut handler = slot.take()?;
+    let result = f(&mut handler);
+    slot.set(slot.take().or(Some(handler)));
+    Some(result)
+}
 
-        let result = f(&mut input_handler, scale_factor);
-        self.state.input_handler.set(Some(input_handler));
-        result
+#[cfg(test)]
+mod ime_tests {
+    use super::{Cell, Rc, with_handler};
+
+    #[test]
+    fn refresh_precedes_delivery_and_keeps_reentrant_focus_changes() {
+        let slot = Rc::new(Cell::new(Some("old")));
+        let callback: Cell<Option<Box<dyn FnMut()>>> = Cell::new(Some(Box::new({
+            let slot = slot.clone();
+            let mut first = true;
+            move || {
+                slot.set(first.then_some("new"));
+                first = false;
+            }
+        })));
+        assert_eq!(with_handler(&slot, None, |h| *h), Some("old"));
+        let delivered = with_handler(&slot, Some(&callback), |h| {
+            slot.set(Some("replacement"));
+            *h
+        });
+        assert_eq!(delivered, Some("new"));
+        assert_eq!(slot.get(), Some("replacement"));
+        assert_eq!(with_handler(&slot, Some(&callback), |h| *h), None);
     }
 }
 

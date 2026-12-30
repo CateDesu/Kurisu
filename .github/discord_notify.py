@@ -1,6 +1,7 @@
 import json
 import os
 import subprocess
+import sys
 import time
 from html.parser import HTMLParser
 from http.client import HTTPException
@@ -85,5 +86,22 @@ def prepare(env, output):
     (output / "discord-notification.json").write_text(json.dumps(payload), encoding="utf-8")
 
 
+def confirm(status, output):
+    if not 200 <= status < 300:
+        raise ValueError(f"Discord returned HTTP {status}")
+    response = json.loads((output / "discord-response.json").read_bytes())
+    message_id = response.get("id") if isinstance(response, dict) else None
+    if not (isinstance(message_id, str) and message_id.isascii() and message_id.isdecimal()
+            and 0 < int(message_id) < 2**64):
+        raise ValueError("Missing Discord message ID")
+
+
 if __name__ == "__main__":
-    prepare(os.environ, Path(os.environ["RUNNER_TEMP"]))
+    output = Path(os.environ["RUNNER_TEMP"])
+    if sys.argv[1:2] == ["--confirm"]:
+        try:
+            confirm(int(sys.argv[2]), output)
+        except (OSError, ValueError):
+            sys.exit("Discord delivery was not confirmed. Check the channel before retrying.")
+    else:
+        prepare(os.environ, output)

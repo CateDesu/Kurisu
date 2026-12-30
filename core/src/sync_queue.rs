@@ -25,6 +25,14 @@ pub(crate) struct Patch {
     pub completion_baseline: Option<CompletionBaseline>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) review_status: Option<ReviewStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) review_target: Option<ReviewTarget>,
+}
+
+// A reviewed absence authorizes creation. A missing target predates this review.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub(crate) struct ReviewTarget {
+    entry_id: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -206,8 +214,14 @@ pub(crate) struct Pending {
 
 const PROGRESS_EXCEEDS_TOTAL: &str =
     "The saved progress exceeds AniList's episode total. Edit the progress before syncing.";
+const FORCED_COMPLETION: &str =
+    "AniList marked this entry Completed. Lower the saved progress before sending again.";
 const ENTRY_REPLACED: &str =
     "AniList replaced this entry while a change was waiting. Choose which version to keep.";
+pub(crate) const REMOVAL_PENDING: &str =
+    "Removal is pending. Retry it or keep the AniList version before editing.";
+pub(crate) const REMOVAL_REVIEW: &str =
+    "Removal is pending. Send saved change retries removal. Keep AniList version cancels it.";
 const LEGACY_COMPLETION_UNKNOWN: &str =
     "AniList has no episode total. Review this older completion before syncing. The saved episode and rewatch values may have been filled in automatically.";
 
@@ -224,18 +238,47 @@ impl Pending {
             && !self.is_playback()
     }
 
+    fn original_entry_id(&self) -> Option<i64> {
+        self.base
+            .as_ref()
+            .and_then(|base| base.id)
+            .or_else(|| self.rejected_progress.as_ref().map(|write| write.id))
+    }
+
     fn identity_replaced_by(&self, current: Option<&ListEntry>) -> bool {
         let target = self
             .deletion_id
             .filter(|_| self.deleting)
-            .or_else(|| self.base.as_ref().and_then(|base| base.id))
-            .or_else(|| self.rejected_progress.as_ref().map(|write| write.id));
+            .or_else(|| self.original_entry_id());
         current
             .and_then(|entry| entry.id)
             .is_some_and(|id| Some(id) != target)
     }
 
-    fn mark_entry_replaced(&mut self) {
+    fn target_entry_id(&self) -> Option<i64> {
+        if self.deleting {
+            return self.deletion_id;
+        }
+        if let Some(target) = self.patch.review_target.filter(|_| self.conflict) {
+            return target.entry_id;
+        }
+        self.original_entry_id()
+    }
+
+    fn review_target_changed(&self, current: Option<&ListEntry>) -> bool {
+        self.error.as_deref() == Some(ENTRY_REPLACED) && self.patch.review_target.is_none()
+            || self.target_entry_id() != current.and_then(|entry| entry.id)
+    }
+
+    fn mark_entry_replaced(&mut self, replacement: Option<&ListEntry>) {
+        let entry_id = replacement.and_then(|entry| entry.id);
+        if self.deleting {
+            // The new revision must be reviewed before this ID can be sent.
+            self.deletion_id = entry_id;
+        } else {
+            self.patch.review_target = Some(ReviewTarget { entry_id });
+            self.patch.review_status = None;
+        }
         self.conflict = true;
         self.error = Some(ENTRY_REPLACED.into());
         self.retry_error = None;
@@ -265,6 +308,139 @@ impl Pending {
             self.retry_error = None;
         }
         self.conflict = true;
+    }
+
+    fn needs_score_correction(&self, format: Option<&str>) -> bool {
+        self.patch.score.is_some_and(|score| score != 0.0)
+            && (!known_score_format(self.score_format.as_deref())
+                || self.score_format.as_deref() != format)
+    }
+
+    fn excessive_progress(&self, total: Option<i64>) -> bool {
+        let total = total.or(self.rejected_total);
+        self.progress_for_total(total)
+            .zip(total)
+            .is_some_and(|(progress, total)| progress > total)
+    }
+
+    fn forced_replacement_limit(&self, total: Option<i64>) -> Option<i64> {
+        if !self.conflict || self.error.as_deref() != Some(ENTRY_REPLACED) {
+            return None;
+        }
+        let target = self.patch.review_target?;
+        let rejected = self.blocked_progress(total, self.progress_for_total(total))?;
+        if !rejected.forced_completion() || target.entry_id.is_some_and(|id| id != rejected.id) {
+            return None;
+        }
+        Some(total.unwrap_or(rejected.progress).saturating_sub(1).max(0))
+    }
+
+    fn correct_replacement(
+        &mut self,
+        patch: &Patch,
+        format: Option<String>,
+        total: Option<i64>,
+        current: Option<&ListEntry>,
+    ) -> Result<()> {
+        if let Some(score) = patch.score {
+            anyhow::ensure!(
+                self.needs_score_correction(format.as_deref()),
+                ENTRY_REPLACED
+            );
+            anyhow::ensure!(
+                score == 0.0 || known_score_format(format.as_deref()),
+                SCORE_FORMAT_ERROR
+            );
+            let (max, scale) = match format.as_deref() {
+                Some("POINT_3") => (3.0, 1.0),
+                Some("POINT_5") => (5.0, 1.0),
+                Some("POINT_10") => (10.0, 1.0),
+                Some("POINT_10_DECIMAL") => (10.0, 10.0),
+                _ => (100.0, 1.0),
+            };
+            anyhow::ensure!(
+                (0.0..=max).contains(&score) && (score * scale).fract() == 0.0,
+                "Enter a score in your current AniList format."
+            );
+            self.score_format = format;
+        }
+        if let Some(progress) = patch.progress {
+            let forced = self.forced_replacement_limit(total).is_some();
+            anyhow::ensure!(forced || self.excessive_progress(total), ENTRY_REPLACED);
+            if let Some(error) = correction_error(progress, total.or(self.rejected_total)) {
+                anyhow::bail!(error);
+            }
+            let reopening = patch.status.as_deref() == Some("CURRENT")
+                && crate::commands::reopens_completed(current, total, progress);
+            let progress_only = match &patch.automatic_completion {
+                Some(completion) => completion.repeat.is_none(),
+                None => (patch.status.is_none() || reopening) && patch.repeat.is_none(),
+            };
+            anyhow::ensure!(progress_only, ENTRY_REPLACED);
+            if forced {
+                anyhow::ensure!(!self.review_target_changed(current), ENTRY_REPLACED);
+                anyhow::ensure!(
+                    self.blocked_progress(total, Some(progress)).is_none()
+                        && patch.automatic_completion.is_none(),
+                    FORCED_COMPLETION
+                );
+                // Reopening a completed snapshot infers CURRENT even for a saved rewatch.
+                let correction = Patch {
+                    status: self.patch.status.clone(),
+                    progress: Some(progress),
+                    score: patch.score,
+                    ..Default::default()
+                };
+                self.merge_entry_patch(&correction, None, total);
+            } else {
+                self.merge_entry_patch(patch, None, total);
+            }
+        } else {
+            anyhow::ensure!(
+                patch.score.is_some() && patch.status.is_none() && patch.repeat.is_none(),
+                ENTRY_REPLACED
+            );
+            self.patch.score = patch.score;
+        }
+        self.retry_error = None;
+        Ok(())
+    }
+
+    fn summary_error(&self, format: Option<&str>, total: Option<i64>) -> Option<String> {
+        let error = self.error.as_ref().or(self.retry_error.as_ref());
+        if self.deleting {
+            return Some(match (error.map(String::as_str), self.deletion_id) {
+                (Some(ENTRY_REPLACED), Some(id)) => format!(
+                    "Removal is pending. AniList replaced this entry. Send saved change removes the new entry #{id}. Keep AniList version cancels removal."
+                ),
+                (Some(message), _) if message.starts_with(REMOVAL_REVIEW) => message.to_owned(),
+                (Some(message), _) => format!("{REMOVAL_REVIEW} {message}"),
+                (None, _) => REMOVAL_REVIEW.into(),
+            });
+        }
+        let mut message = error.cloned().unwrap_or_default();
+        if message == ENTRY_REPLACED
+            && self
+                .patch
+                .review_target
+                .is_some_and(|t| t.entry_id.is_none())
+        {
+            message = "AniList no longer has this list entry. Send saved change adds it again. Keep AniList version leaves it removed.".into();
+        }
+        if self.needs_score_correction(format) && !message.contains(SCORE_FORMAT_ERROR) {
+            if !message.is_empty() {
+                message.push(' ');
+            }
+            message.push_str(SCORE_FORMAT_ERROR);
+        }
+        if self.error.as_deref() == Some(ENTRY_REPLACED) && self.excessive_progress(total) {
+            message.push(' ');
+            message.push_str(PROGRESS_EXCEEDS_TOTAL);
+        } else if self.forced_replacement_limit(total).is_some() {
+            message.push(' ');
+            message.push_str(FORCED_COMPLETION);
+        }
+        (!message.is_empty()).then_some(message)
     }
 
     pub(crate) fn saved_media(&self, total: Option<Option<i64>>) -> Option<crate::Media> {
@@ -728,8 +904,18 @@ impl Pending {
         total: Option<i64>,
         progress: Option<i64>,
     ) -> Option<&'static str> {
-        let rejected = self.rejected_progress.as_ref()?;
         let remote = remote?;
+        self.blocked_progress(total, progress)
+            .filter(|rejected| rejected.matches_entry(remote))
+            .map(|_| anilist::IncompatibleEntryWrite::MESSAGE)
+    }
+
+    fn blocked_progress(
+        &self,
+        total: Option<i64>,
+        progress: Option<i64>,
+    ) -> Option<&anilist::IncompatibleEntryWrite> {
+        let rejected = self.rejected_progress.as_ref()?;
         let total_increased = total
             .is_some_and(|total| total > rejected.total.flatten().unwrap_or(rejected.progress));
         let same_tuple = self.patch.status == rejected.requested_status
@@ -744,8 +930,7 @@ impl Pending {
                 .as_ref()
                 .is_some_and(|base| rejected.clamped_active_entry(base))
             && progress.is_some_and(|p| p > rejected.progress);
-        (rejected.matches_entry(remote) && (same_tuple || would_complete || exceeds_clamp))
-            .then_some(anilist::IncompatibleEntryWrite::MESSAGE)
+        (same_tuple || would_complete || exceeds_clamp).then_some(rejected)
     }
 
     fn progress_write_rejection(&self) -> Option<&anilist::IncompatibleEntryWrite> {
@@ -806,12 +991,65 @@ impl Pending {
     ) {
         rejected.total = rejected.total.or(total.map(Some));
         self.record_conflict(rejected.to_string());
+        self.patch.review_target = Some(ReviewTarget {
+            entry_id: Some(rejected.id),
+        });
         self.rejected_progress = (!rejected.score_or_repeat_only).then_some(rejected);
     }
 }
 
-fn parse_pending(payload: &str) -> Result<Pending> {
-    let mut pending: Pending = serde_json::from_str(payload)?;
+#[derive(Debug)]
+pub(crate) struct DamagedPending;
+
+impl std::fmt::Display for DamagedPending {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("This saved change is damaged. Choose Keep AniList version to discard it.")
+    }
+}
+
+impl std::error::Error for DamagedPending {}
+
+pub(crate) fn parse_pending(media_id: i64, payload: &[u8]) -> Result<Pending, DamagedPending> {
+    let mut pending: Pending = serde_json::from_slice(payload).map_err(|_| DamagedPending)?;
+    if pending.media_id != media_id
+        || pending
+            .base
+            .as_ref()
+            .is_some_and(|entry| entry.media_id != media_id)
+    {
+        return Err(DamagedPending);
+    }
+    let patch = &mut pending.patch;
+    let (rejected, requested) = match &mut pending.rejected_progress {
+        Some(write) => (Some(&mut write.status), write.requested_status.as_mut()),
+        None => (None, None),
+    };
+    for status in [
+        patch.status.as_mut(),
+        pending.base.as_mut().map(|entry| &mut entry.status),
+        patch
+            .automatic_completion
+            .as_mut()
+            .and_then(|c| c.status.as_mut()),
+        patch
+            .playback
+            .as_mut()
+            .and_then(|p| p.prior_status.as_mut()),
+        patch.completion_baseline.as_mut().map(|b| &mut b.status),
+        patch.review_status.as_mut().and_then(|r| r.status.as_mut()),
+        rejected,
+        requested,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let canonical = crate::commands::parse_status(status)
+            .map_err(|_| DamagedPending)?
+            .as_str();
+        if status != canonical {
+            *status = canonical.into();
+        }
+    }
     pending.patch.legacy_completion_review |= match pending.error.as_deref() {
         Some(LEGACY_COMPLETION_UNKNOWN) => true,
         // Older rows could replace their completion review with a score error.
@@ -823,18 +1061,30 @@ fn parse_pending(payload: &str) -> Result<Pending> {
     Ok(pending)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AbsentCorrection {
+    pub episodes: Option<i64>,
+    pub score_format: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct PendingChange {
     pub account_id: i64,
     pub media_id: i64,
+    pub target_entry_id: Option<i64>,
+    pub absent_correction: Option<AbsentCorrection>,
     pub revision: String,
     pub title: String,
     pub progress: Option<i64>,
+    pub needs_progress_correction: bool,
     pub status: Option<String>,
     pub score: Option<f64>,
+    pub needs_score_correction: bool,
     pub repeat: Option<i64>,
     pub error: Option<String>,
     pub conflict: bool,
+    pub deleting: bool,
+    pub damaged: bool,
     pub missing_media: bool,
 }
 
@@ -842,10 +1092,17 @@ impl PendingChange {
     pub fn matches_action(&self, displayed: &Self, keep_local: bool) -> bool {
         self.account_id == displayed.account_id
             && self.media_id == displayed.media_id
+            && self.target_entry_id == displayed.target_entry_id
             && self.revision == displayed.revision
+            && self.deleting == displayed.deleting
+            && self.damaged == displayed.damaged
             && self.conflict
             && (!keep_local
                 || !self.missing_media
+                    && !self.damaged
+                    && self.absent_correction == displayed.absent_correction
+                    && self.needs_progress_correction == displayed.needs_progress_correction
+                    && self.needs_score_correction == displayed.needs_score_correction
                     && (self.progress, &self.status, self.score, self.repeat)
                         == (
                             displayed.progress,
@@ -912,8 +1169,9 @@ const HISTORY_BEFORE_PAGE: &str = "SELECT h.id,h.path,h.media_id,h.episode,h.wat
 impl Db {
     pub(crate) fn write_completion_baselines(tx: &rusqlite::Transaction<'_>) -> Result<()> {
         // The remote snapshot and the fields hidden by its local overlay must land together.
-        let baselines = "WITH baselines AS MATERIALIZED (
-                SELECT p.media_id, p.account_id,
+        let mut candidates = tx.prepare(
+            "WITH baselines AS MATERIALIZED (
+                SELECT p.media_id, p.account_id, CAST(p.payload AS BLOB) AS raw,
                     COALESCE(p.payload -> '$.patch.completion_baseline', 'null') AS previous,
                     CASE WHEN e.entry_id IS NOT NULL THEN json_object(
                         'id', e.entry_id, 'updated_at', e.updated_at,
@@ -931,27 +1189,26 @@ impl Db {
                           AND json_extract(p.payload, '$.patch.status') = 'COMPLETED'
                       )
                   END
-             ), changed AS (
-                SELECT media_id, account_id, baseline FROM baselines WHERE previous IS NOT baseline
-             )";
-        let expected = tx.query_row(
-            &format!("{baselines} SELECT count(*) FROM changed"),
-            [],
-            |row| row.get::<_, i64>(0),
+             )
+             SELECT media_id, account_id, raw, baseline FROM baselines WHERE previous IS NOT baseline",
         )?;
-        if expected != 0 {
-            let written = tx.execute(
-                &format!(
-                    "{baselines} UPDATE pending_change AS p
-                     SET payload = json_set(p.payload, '$.patch.completion_baseline', json(b.baseline),
-                                            '$.revision', lower(hex(randomblob(16))))
-                     FROM changed b
-                     WHERE p.media_id = b.media_id AND p.account_id = b.account_id"
-                ),
-                [],
-            )?;
+        let mut rows = candidates.query([])?;
+        let mut updates = Vec::new();
+        while let Some(row) = rows.next()? {
+            let media_id = row.get(0)?;
+            // Replacing a damaged baseline could turn an unreadable row into a live edit.
+            if parse_pending(media_id, row.get_ref(2)?.as_blob()?).is_ok() {
+                updates.push((row.get::<_, String>(3)?, row.get::<_, i64>(1)?, media_id));
+            }
+        }
+        let mut update = tx.prepare_cached(
+            "UPDATE pending_change SET payload = json_set(payload,
+                '$.patch.completion_baseline', json(?), '$.revision', lower(hex(randomblob(16))))
+             WHERE account_id = ? AND media_id = ?",
+        )?;
+        for change in updates {
             anyhow::ensure!(
-                written == usize::try_from(expected)?,
+                update.execute(change)? == 1,
                 "A saved completion baseline was not updated"
             );
         }
@@ -961,9 +1218,15 @@ impl Db {
     pub(crate) fn pending(&self, account: i64) -> Result<Vec<Pending>> {
         let conn = self.0.lock();
         let mut stmt = conn
-            .prepare("SELECT payload FROM pending_change WHERE account_id = ? ORDER BY media_id")?;
-        let rows = stmt.query_map([account], |r| r.get::<_, String>(0))?;
-        rows.map(|r| parse_pending(&r?)).collect()
+            .prepare("SELECT media_id, CAST(payload AS BLOB) FROM pending_change WHERE account_id = ? ORDER BY media_id")?;
+        let mut rows = stmt.query([account])?;
+        let mut pending = Vec::new();
+        while let Some(row) = rows.next()? {
+            if let Ok(change) = parse_pending(row.get(0)?, row.get_ref(1)?.as_blob()?) {
+                pending.push(change);
+            }
+        }
+        Ok(pending)
     }
 
     fn pending_background_ids(&self, account: i64, after: Option<i64>) -> Result<Vec<i64>> {
@@ -971,11 +1234,11 @@ impl Db {
         let mut ids = Vec::with_capacity(10);
         let queries: &[&str] = if after.is_some() {
             &[
-                "SELECT payload FROM pending_change WHERE account_id = ? AND media_id > ? ORDER BY media_id",
-                "SELECT payload FROM pending_change WHERE account_id = ? AND media_id <= ? ORDER BY media_id",
+                "SELECT media_id, CAST(payload AS BLOB) FROM pending_change WHERE account_id = ? AND media_id > ? ORDER BY media_id",
+                "SELECT media_id, CAST(payload AS BLOB) FROM pending_change WHERE account_id = ? AND media_id <= ? ORDER BY media_id",
             ]
         } else {
-            &["SELECT payload FROM pending_change WHERE account_id = ? ORDER BY media_id"]
+            &["SELECT media_id, CAST(payload AS BLOB) FROM pending_change WHERE account_id = ? ORDER BY media_id"]
         };
         for query in queries {
             let mut stmt = conn.prepare(query)?;
@@ -983,7 +1246,9 @@ impl Db {
                 [account].into_iter().chain(after),
             ))?;
             while let Some(row) = rows.next()? {
-                let pending = parse_pending(&row.get::<_, String>(0)?)?;
+                let Ok(pending) = parse_pending(row.get(0)?, row.get_ref(1)?.as_blob()?) else {
+                    continue;
+                };
                 if !pending.conflict {
                     ids.push(pending.media_id);
                     if ids.len() == 10 {
@@ -1006,12 +1271,14 @@ impl Db {
     ) -> Result<Option<Pending>> {
         let payload = conn
             .query_row(
-                "SELECT payload FROM pending_change WHERE account_id = ? AND media_id = ?",
+                "SELECT CAST(payload AS BLOB) FROM pending_change WHERE account_id = ? AND media_id = ?",
                 [account, media_id],
-                |row| row.get::<_, String>(0),
+                |row| row.get::<_, Vec<u8>>(0),
             )
             .optional()?;
-        payload.map(|payload| parse_pending(&payload)).transpose()
+        Ok(payload
+            .map(|payload| parse_pending(media_id, &payload))
+            .transpose()?)
     }
 
     pub(crate) fn put_pending(&self, account: i64, pending: &Pending) -> Result<()> {
@@ -1222,6 +1489,13 @@ impl Db {
 pub(crate) const SCORE_FORMAT_ERROR: &str = "The saved score format is unknown or changed. Re-enter the score in your current AniList format before syncing.";
 const SCORE_BASELINE_ERROR: &str = "The saved score baseline cannot be compared in the current AniList format. Choose which version to keep.";
 
+fn known_score_format(format: Option<&str>) -> bool {
+    matches!(
+        format,
+        Some("POINT_100" | "POINT_10_DECIMAL" | "POINT_10" | "POINT_5" | "POINT_3")
+    )
+}
+
 fn comparable_base_score(pending: &Pending, target_format: Option<&str>) -> Option<f64> {
     let score = pending.base.as_ref()?.score?;
     if score == 0.0 {
@@ -1322,17 +1596,29 @@ fn prepare_entry_inner(
         )?);
     }
     if pending.deleting {
-        anyhow::bail!("Removal is pending. Retry it or keep the AniList version before editing.");
+        anyhow::bail!(REMOVAL_PENDING);
     }
     if pending.missing_media {
         return Err(anyhow::anyhow!(
             "This anime was removed from AniList. Resolve its saved change before continuing."
         ));
     }
-    if pending.error.as_deref() == Some(ENTRY_REPLACED) {
-        anyhow::bail!(ENTRY_REPLACED);
-    }
+    let total = state.db.episode_total(media_id)?;
     let current = local_current.as_deref().or(remote_current);
+    if pending.error.as_deref() == Some(ENTRY_REPLACED) {
+        anyhow::ensure!(
+            pending.conflict && playback_episode.is_none(),
+            ENTRY_REPLACED
+        );
+        let format = state.db.cached_user()?.and_then(|user| user.score_format);
+        pending.correct_replacement(&patch, format, total, current)?;
+        return Ok(Some((account, pending, true)));
+    }
+    if pending.patch.review_target.is_none() {
+        pending.patch.review_target = Some(ReviewTarget {
+            entry_id: pending.original_entry_id(),
+        });
+    }
     let entering_dynamic_completion = (patch.automatic_completion.is_some()
         || patch.explicit_completion.is_some()
         || playback_episode.is_some()
@@ -1373,7 +1659,6 @@ fn prepare_entry_inner(
             pending.retry_error = None;
         }
     }
-    let total = state.db.episode_total(media_id)?;
     let previous = already_pending.then(|| {
         let mut previous = pending.clone();
         previous.apply_playback_total(total);
@@ -1536,7 +1821,11 @@ pub(crate) fn validate_progress_edit(
             if state
                 .db
                 .pending_change(account, media_id)?
-                .is_some_and(|pending| pending.has_progress_conflict())
+                .is_some_and(|pending| {
+                    pending.has_progress_conflict()
+                        || pending.error.as_deref() == Some(ENTRY_REPLACED)
+                            && pending.excessive_progress(total)
+                })
             {
                 anyhow::bail!(error);
             }
@@ -1733,10 +2022,18 @@ pub(crate) fn overlay_allowed(
     if pending.needs_cleanup_only() {
         return Ok(true);
     }
-    if pending.error.as_deref() == Some(ENTRY_REPLACED) && pending.conflict {
-        return Ok(false);
-    }
-    if !pending.identity_replaced_by(stored) {
+    if pending.conflict && !pending.deleting && !pending.missing_media {
+        if !pending.review_target_changed(stored) {
+            return Ok(pending.error.as_deref() != Some(ENTRY_REPLACED));
+        }
+        // An initial conflict with a removed entry may still display the original local edit.
+        if pending.error.as_deref() != Some(ENTRY_REPLACED)
+            && pending.target_entry_id().is_none()
+            && !pending.identity_replaced_by(stored)
+        {
+            return Ok(true);
+        }
+    } else if !pending.identity_replaced_by(stored) {
         return Ok(true);
     }
     let origin = state.origin();
@@ -1745,7 +2042,7 @@ pub(crate) fn overlay_allowed(
         .auth_intent_guard(origin.generation)
         .map_err(anyhow::Error::msg)?;
     let mut retained = pending.clone();
-    retained.mark_entry_replaced();
+    retained.mark_entry_replaced(stored);
     state.db.put_pending(account, &retained)?;
     drop(intent);
     entry_changed_from(state, origin, pending.media_id);
@@ -1760,22 +2057,36 @@ pub(crate) fn cache_entry_replacement(
     pending: &Pending,
     entry: Option<&ListEntry>,
 ) -> Result<bool, String> {
-    let Some(entry) = entry.filter(|entry| pending.identity_replaced_by(Some(entry))) else {
-        return Ok(false);
+    let replaced = if pending.deleting {
+        entry.is_some_and(|entry| entry.id != pending.deletion_id)
+    } else if pending.conflict {
+        pending.review_target_changed(entry)
+    } else {
+        pending.identity_replaced_by(entry)
     };
+    if !replaced {
+        return Ok(false);
+    }
     let intent = crate::commands::write_origin_guard(state, origin, token)?;
     let mut retained = pending.clone();
-    retained.mark_entry_replaced();
+    retained.mark_entry_replaced(entry);
     state
         .db
         .durable_write(|tx| {
             Db::write_pending(tx, account, &retained)?;
-            Db::write_entry(tx, entry)?;
-            anyhow::ensure!(tx.changes() == 1, "the replacement entry was not cached");
+            if let Some(entry) = entry {
+                Db::write_entry(tx, entry)?;
+                anyhow::ensure!(tx.changes() == 1, "the replacement entry was not cached");
+            } else {
+                Db::delete_entry_from(tx, pending.media_id)?;
+            }
             Ok(())
         })
         .map_err(|err| err.to_string())?;
     drop(intent);
+    if entry.is_none() {
+        state.clear_tracking_prompt_for_media(origin, pending.media_id);
+    }
     state.refresh_matchers();
     entry_changed_from(state, origin, pending.media_id);
     Ok(true)
@@ -1803,6 +2114,16 @@ pub(crate) fn commit_pending_projection(
     pending: &Pending,
     current: Option<ListEntry>,
 ) -> Result<ListEntry, String> {
+    if pending.error.as_deref() == Some(ENTRY_REPLACED) {
+        let entry = current.ok_or(ENTRY_REPLACED)?;
+        state
+            .db
+            .put_pending(account, pending)
+            .map_err(|e| e.to_string())?;
+        drop(intent);
+        entry_changed_from(state, origin, pending.media_id);
+        return Ok(entry);
+    }
     let entry = projected_entry(state, pending, current).map_err(|e| e.to_string())?;
     state
         .db
@@ -2272,8 +2593,7 @@ async fn flush_one_unlocked(
         return Ok(());
     }
     if pending.deleting {
-        return crate::commands::delete_entry_unlocked(pending.media_id, false, state, origin)
-            .await;
+        return crate::commands::delete_entry_unlocked(&pending, false, state, origin).await;
     }
     {
         let _guard = state.entry_lock.lock().await;
@@ -2407,6 +2727,9 @@ async fn flush_one_unlocked(
     ) {
         let intent = crate::commands::write_origin_guard(state, origin, &token)?;
         pending.conflict = true;
+        pending.patch.review_target = Some(ReviewTarget {
+            entry_id: remote.as_ref().and_then(|entry| entry.id),
+        });
         pending.error = Some(
             "AniList changed while this update was waiting. Choose which version to keep.".into(),
         );
@@ -2736,19 +3059,8 @@ pub(crate) async fn check_score_format_detailed(
     if pending.patch.score.is_none_or(|score| score == 0.0) {
         return Ok(());
     }
-    let Some(format) = pending.score_format.as_deref() else {
-        return Err(ScoreFormatError {
-            message: SCORE_FORMAT_ERROR.into(),
-            format_mismatch: true,
-            retryable: false,
-            auth_rejected: false,
-            account_changed: false,
-        });
-    };
-    if !matches!(
-        format,
-        "POINT_100" | "POINT_10_DECIMAL" | "POINT_10" | "POINT_5" | "POINT_3"
-    ) {
+    let format = pending.score_format.as_deref();
+    if !known_score_format(format) {
         return Err(ScoreFormatError {
             message: SCORE_FORMAT_ERROR.into(),
             format_mismatch: true,
@@ -2799,7 +3111,7 @@ pub(crate) async fn check_score_format_detailed(
             account_changed: true,
         });
     }
-    let matches = user.score_format.as_deref() == Some(format);
+    let matches = user.score_format.as_deref() == format;
     state
         .db
         .replace_account(token.as_deref().expect("validated session token"), &user)
@@ -3119,9 +3431,11 @@ fn pending_summaries(
     let conn = state.db.0.lock();
     let mut stmt = conn
         .prepare(
-            "SELECT p.payload,m.title_english,m.title_romaji,m.title_native,m.episodes,
-                    CASE WHEN json_valid(p.payload) THEN COALESCE(json_extract(p.payload, '$.revision'), '') END
+            "SELECT CAST(p.payload AS BLOB),m.title_english,m.title_romaji,m.title_native,m.episodes,
+                    CASE WHEN json_valid(p.payload) THEN CAST(json_extract(p.payload, '$.revision') AS TEXT) END, p.media_id,
+                    e.media_id IS NULL
              FROM pending_change p LEFT JOIN media m ON m.id = p.media_id
+             LEFT JOIN list_entry e ON e.media_id = p.media_id
              WHERE p.account_id = ? AND p.media_id BETWEEN ? AND ? ORDER BY p.media_id",
         )
         .map_err(|e| e.to_string())?;
@@ -3134,20 +3448,42 @@ fn pending_summaries(
             ],
             |row| {
                 Ok((
-                    row.get::<_, String>(0)?,
+                    row.get::<_, Vec<u8>>(0)?,
                     cached_title(row, 1)?,
                     row.get::<_, Option<i64>>(4)?,
                     row.get::<_, Option<String>>(5)?,
+                    row.get::<_, i64>(6)?,
+                    row.get::<_, bool>(7)?,
                 ))
             },
         )
         .map_err(|e| e.to_string())?;
     rows.map(|row| {
-        let (payload, cached_title, episodes, revision) = row.map_err(|e| e.to_string())?;
+        let (payload, cached_title, episodes, revision, media_id, absent) = row.map_err(|e| e.to_string())?;
         let episodes = episodes.filter(|total| *total > 0);
-        let mut p = parse_pending(&payload)
-            .map_err(|e| e.to_string())?
-            .replay_at_total(None, None, episodes);
+        let Ok(p) = parse_pending(media_id, &payload) else {
+            use sha2::{Digest, Sha256};
+            return Ok(PendingChange {
+                account_id: account,
+                media_id,
+                target_entry_id: None,
+                absent_correction: None,
+                revision: format!("damaged-{:x}", Sha256::digest(&payload)),
+                title: cached_title.unwrap_or_else(|| format!("#{media_id}")),
+                progress: None,
+                needs_progress_correction: false,
+                status: None,
+                score: None,
+                needs_score_correction: false,
+                repeat: None,
+                error: Some(DamagedPending.to_string()),
+                conflict: true,
+                deleting: false,
+                damaged: true,
+                missing_media: false,
+            });
+        };
+        let mut p = p.replay_at_total(None, None, episodes);
         if let Some(review) = p.patch.review_status.take().filter(|review| review.total == episodes) {
             p.patch.status = review.status;
         }
@@ -3165,19 +3501,39 @@ fn pending_summaries(
         let progress = (!p.deleting)
             .then(|| p.progress_for_total(episodes))
             .flatten();
+        let error = p.summary_error(score_format.as_deref(), episodes);
+        let needs_score_correction = p.needs_score_correction(score_format.as_deref());
+        let forced_limit = p.forced_replacement_limit(episodes);
+        let needs_progress_correction = p.excessive_progress(episodes) || forced_limit.is_some();
+        let absent_correction = (absent
+            && revision.as_ref().is_some_and(|value| !value.is_empty())
+            && p.conflict
+            && !p.deleting
+            && !p.missing_media
+            && p.error.as_deref() == Some(ENTRY_REPLACED)
+            && p.patch.review_target.is_some_and(|target| target.entry_id.is_none())
+            && (needs_progress_correction || needs_score_correction))
+            .then(|| AbsentCorrection {
+                episodes: forced_limit.or(episodes).or(p.rejected_total),
+                score_format: score_format.clone(),
+            });
         Ok(PendingChange {
             account_id: account,
             media_id: p.media_id,
+            target_entry_id: p.target_entry_id(),
+            absent_correction,
             revision: revision.unwrap_or_default(),
             title,
             progress,
+            needs_progress_correction,
             status: (!p.deleting).then_some(p.patch.status).flatten(),
-            score: p.patch.score.filter(|_| !p.deleting).filter(|score| *score == 0.0 || (p.score_format.is_some() && p.score_format == score_format)),
+            score: p.patch.score.filter(|_| !p.deleting && !needs_score_correction),
+            needs_score_correction,
             repeat: (!p.deleting).then_some(p.patch.repeat).flatten(),
-            error: p.error.or(p.retry_error).or_else(|| p.deleting.then(|| "Removal is pending. Send saved change retries removal. Keep AniList version cancels it.".into())).or_else(|| (p.patch.score.is_some_and(|score| score != 0.0)
-                && (p.score_format.is_none() || p.score_format != score_format))
-                .then(|| format!("Saved score {} has an unknown or changed format. Re-enter it in the current AniList format.", p.patch.score.unwrap()))),
+            error,
             conflict: p.conflict,
+            deleting: p.deleting,
+            damaged: false,
             missing_media: p.missing_media,
         })
     })
@@ -3200,6 +3556,53 @@ pub async fn sync_pending_changes(state: &AppState) -> Result<Vec<PendingChange>
         return Err("Account changed".into());
     }
     summaries(state)
+}
+
+pub(crate) async fn correct_absent_pending_change(
+    displayed: &PendingChange,
+    progress: Option<i64>,
+    score: Option<f64>,
+    state: &AppState,
+) -> Result<(), String> {
+    let origin = state.origin();
+    let token = state.anilist.lock().token();
+    let _remote = state.remote_lock.lock().await;
+    let _guard = state.entry_lock.lock().await;
+    let intent = crate::commands::write_origin_guard(state, origin, &token)?;
+    let account = origin.account_id.ok_or("Not signed in")?;
+    let media_id = displayed.media_id;
+    let current = pending_summaries(state, Some(media_id))?
+        .pop()
+        .filter(|current| current.matches_action(displayed, true))
+        .ok_or(PENDING_CHANGED)?;
+    let correction = current.absent_correction.ok_or(PENDING_CHANGED)?;
+    let mut pending = state
+        .db
+        .pending_change(account, media_id)
+        .map_err(|e| e.to_string())?
+        .ok_or(PENDING_CHANGED)?;
+    let total = state
+        .db
+        .episode_total(media_id)
+        .map_err(|e| e.to_string())?;
+    let (status, _) = crate::commands::complete_progress_edit(None, progress, None, total, None);
+    let patch = Patch {
+        automatic_completion: status.as_ref().map(|_| AutomaticCompletion::new(None)),
+        status,
+        progress,
+        score,
+        ..Default::default()
+    };
+    pending
+        .correct_replacement(&patch, correction.score_format, total, None)
+        .map_err(|e| e.to_string())?;
+    state
+        .db
+        .put_pending(account, &pending)
+        .map_err(|e| e.to_string())?;
+    drop(intent);
+    entry_changed_from(state, origin, media_id);
+    Ok(())
 }
 
 pub async fn resolve_displayed_pending_change(
@@ -3253,23 +3656,27 @@ async fn resolve_pending_target(
         Ok(())
     };
     check_displayed()?;
-    let Some(mut pending) = state
-        .db
-        .pending_change(account, media_id)
-        .map_err(|e| e.to_string())?
-    else {
-        return Ok(());
+    let to_send = match state.db.pending_change(account, media_id) {
+        Ok(Some(pending)) => {
+            if displayed.is_some() && !pending.conflict {
+                return Err(PENDING_CHANGED.into());
+            }
+            if pending.needs_cleanup_only() {
+                return remove_acknowledged_pending(state, origin, &token, account, media_id);
+            }
+            if !keep_local && pending.missing_media {
+                return keep_anilist_entry(state, origin, &token, account, media_id, None, None);
+            }
+            keep_local.then_some(pending)
+        }
+        Ok(None) => return Ok(()),
+        Err(error) if error.is::<DamagedPending>() && !keep_local => None,
+        Err(error) => return Err(error.to_string()),
     };
-    if displayed.is_some() && !pending.conflict {
-        return Err(PENDING_CHANGED.into());
-    }
-    if pending.needs_cleanup_only() {
-        return remove_acknowledged_pending(state, origin, &token, account, media_id);
-    }
-    if keep_local {
+    if let Some(mut pending) = to_send {
         if pending.deleting {
             drop(_guard);
-            return crate::commands::delete_entry_unlocked(media_id, true, state, origin)
+            return crate::commands::delete_entry_unlocked(&pending, true, state, origin)
                 .await
                 .map_err(String::from);
         }
@@ -3303,6 +3710,10 @@ async fn resolve_pending_target(
             }
         };
         cache_reported_episodes(state, origin, &token, media_id, reported_episodes)?;
+        let remote = remote.map(|entry| remote_entry(media_id, entry));
+        if cache_entry_replacement(state, origin, &token, account, &pending, remote.as_ref())? {
+            return Err(PENDING_CHANGED.into());
+        }
         let remote_episodes = reported_episodes.flatten();
         if !reconcile_queued_playback(
             state,
@@ -3314,7 +3725,6 @@ async fn resolve_pending_target(
         )? {
             return Err(crate::commands::EPISODE_EXCEEDS_TOTAL.into());
         }
-        let remote = remote.map(|entry| remote_entry(media_id, entry));
         if displayed.is_some() || pending.rejected_progress.is_some() {
             let total = pending.replay_total(&state.db, reported_episodes)?;
             let replay = pending.replay_at_total(remote.as_ref(), remote_episodes, total);
@@ -3368,9 +3778,6 @@ async fn resolve_pending_target(
         .await?
         .map_or(Ok(()), Err);
     }
-    if pending.missing_media {
-        return keep_anilist_entry(state, origin, &token, account, media_id, None, None);
-    }
     let al = state
         .anilist
         .lock()
@@ -3418,6 +3825,7 @@ mod tests {
             last_auth_expired: Mutex::new(None),
             last_now_playing: Mutex::new(None),
             last_tracking_prompt: Mutex::new(None),
+            staged_progress: Mutex::new(None),
         }
     }
 

@@ -54,6 +54,23 @@ $key = 'HKCU:\Software\CateDesu\Kurisu'
 function Get-ProductDirectory {
     [Microsoft.Win32.Registry]::GetValue('HKEY_CURRENT_USER\Software\CateDesu\Kurisu', '', $null)
 }
+$collisionDirectory = Join-Path $env:RUNNER_TEMP 'Unrelated files'
+New-Item -ItemType Directory -Path $collisionDirectory | Out-Null
+foreach ($name in 'LICENSE', 'uninstall.exe', 'kurisu.exe', 'kurisu.ico', 'THIRD_PARTY_NOTICES.txt', '.kurisu-install.tmp\LICENSE') {
+    $existing = Join-Path $collisionDirectory $name
+    $parent = Split-Path -Parent $existing
+    New-Item -ItemType Directory -Path $parent -Force | Out-Null
+    Set-Content -LiteralPath $existing 'Preserve this file'
+    $before = (Get-FileHash -LiteralPath $existing).Hash
+    $failed = Start-Process -FilePath $installer[0].FullName -ArgumentList "/S /D=$collisionDirectory" -Wait -PassThru
+    if ($failed.ExitCode -ne 1 -or (Get-ProductDirectory) -or
+        (Get-FileHash -LiteralPath $existing).Hash -ne $before) {
+        throw "Fresh installation failed to protect $name"
+    }
+    Remove-Item -LiteralPath $existing
+    if ($parent -ne $collisionDirectory) { Remove-Item -LiteralPath $parent }
+}
+Remove-Item -LiteralPath $collisionDirectory
 $initial = Start-Process -FilePath $installer[0].FullName -ArgumentList "/S /D=$installDirectory" -Wait -PassThru
 if ($initial.ExitCode -ne 0) { throw "Native installer exited $($initial.ExitCode)" }
 if ((Get-ProductDirectory) -ne $installDirectory) { throw 'Installation identity differs' }
@@ -127,12 +144,14 @@ function Assert-RejectedInstall {
 function Invoke-WithUninstallWriteDenied {
     param(
         [scriptblock]$Check,
-        [Security.AccessControl.RegistryRights]$DeniedRight = [Security.AccessControl.RegistryRights]::SetValue
+        [Security.AccessControl.RegistryRights]$DeniedRight = [Security.AccessControl.RegistryRights]::SetValue,
+        [Microsoft.Win32.RegistryKey]$Base = [Microsoft.Win32.Registry]::CurrentUser,
+        [string]$SubKey = $uninstallSubKey
     )
     $rights = [Security.AccessControl.RegistryRights]::ReadPermissions -bor
         [Security.AccessControl.RegistryRights]::ChangePermissions
-    $registration = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey(
-        $uninstallSubKey, [Microsoft.Win32.RegistryKeyPermissionCheck]::ReadWriteSubTree, $rights
+    $registration = $Base.OpenSubKey(
+        $SubKey, [Microsoft.Win32.RegistryKeyPermissionCheck]::ReadWriteSubTree, $rights
     )
     if ($null -eq $registration) { throw 'Uninstall registration is missing' }
     try {
@@ -155,6 +174,23 @@ New-Item -ItemType Directory -Path $uninstaller | Out-Null
 Assert-RejectedInstall -UninstallerIsDirectory
 Remove-Item $uninstaller
 Copy-Item $savedUninstaller $uninstaller
+$installedVersion = (Get-ItemProperty $uninstallKey).DisplayVersion
+$parts = [int[]]($installedVersion.Split('.'))
+if ($parts.Length -eq 3) { $parts += 0 }
+for ($index = 3; $index -ge 0; $index--) {
+    if ($parts[$index] -lt 65535) {
+        $parts[$index]++
+        try {
+            Set-ItemProperty -LiteralPath $uninstallKey -Name DisplayVersion -Value ($parts -join '.')
+            $registrationBefore = Get-ItemProperty $uninstallKey | ConvertTo-Json -Compress
+            Assert-RejectedInstall
+        } finally {
+            Set-ItemProperty -LiteralPath $uninstallKey -Name DisplayVersion -Value $installedVersion
+            $registrationBefore = Get-ItemProperty $uninstallKey | ConvertTo-Json -Compress
+        }
+        break
+    }
+}
 $mutexName = 'Local\Kurisu-Installer-Lock'
 $mutex = [Threading.Mutex]::new($true, $mutexName)
 try { Assert-RejectedInstall } finally { $mutex.ReleaseMutex(); $mutex.Dispose() }
@@ -289,6 +325,15 @@ try {
         }
         if ((Get-FileHash -LiteralPath $candidateShortcut).Hash -ne $candidateShortcutBefore) {
             throw "$reason changed the candidate shortcut"
+        }
+    }
+    foreach ($blockedKey in "$uninstallSubKey Native", 'Software\Kurisu Native') {
+        Invoke-WithUninstallWriteDenied -Base $registry32 -SubKey $blockedKey -DeniedRight Delete -Check {
+            $process = Start-Process -FilePath $installer[0].FullName -ArgumentList '/S' -Wait -PassThru
+            if ($process.ExitCode -ne 0) { throw 'Blocked candidate registration prevented the active upgrade' }
+            Assert-CandidateRetained "Blocked deletion of $blockedKey" @(
+                $candidateBinary, $candidateUninstaller, $candidateLicense, $candidateNotices, $candidateShortcut
+            )
         }
     }
     $savedCandidate = Join-Path $env:RUNNER_TEMP 'kurisu-candidate-retained.exe'

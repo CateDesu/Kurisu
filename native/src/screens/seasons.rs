@@ -283,14 +283,20 @@ impl Workspace {
         self.replace_reads("seasons", vec![job.abort_handle()]);
         cx.spawn_in(window, async move |this, cx| {
             let result = joined(job.await);
-            let _ = this.update_in(cx, |this, _window, cx| {
-                if !this.read_scope_current(generation, account) || this.seasons.request != request
-                {
+            let _ = this.update_in(cx, |this, window, cx| {
+                if !this.read_scope_current(generation, account) {
+                    return;
+                }
+                if this.seasons.request != request {
+                    if let Ok(media) = &result {
+                        this.refresh_cached_catalog(media, window, cx);
+                    }
                     return;
                 }
                 this.seasons.loading = false;
                 match result {
                     Ok(media) => {
+                        this.apply_catalog_totals(&media, window, cx);
                         this.seasons.media = media;
                         this.seasons.loaded_once = true;
                         this.refresh_season_visible();
